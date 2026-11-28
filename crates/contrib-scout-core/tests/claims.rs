@@ -380,3 +380,85 @@ fn expired_leases_are_released() {
         ClaimOutcome::Acquired { .. }
     ));
 }
+
+#[test]
+fn ended_claims_are_ordered_by_when_they_ended() {
+    let mut store = Store::memory().unwrap();
+    let t0 = chrono::Utc::now() - chrono::TimeDelta::hours(1);
+    let at = |s: i64| t0 + chrono::TimeDelta::seconds(s);
+    let a = agent("a1");
+
+    // Released: by release time, whatever lease the claim had left.
+    store
+        .claim_issue(&issue(1), &a, at(0), at(1000), None)
+        .unwrap();
+    store
+        .claim_issue(&issue(2), &a, at(0), at(100), None)
+        .unwrap();
+    assert!(store.release_claim(&issue(1), &a, at(10)).unwrap());
+    assert!(store.release_claim(&issue(2), &a, at(20)).unwrap());
+
+    // Expired: by lease end. #11 and #12 are rewritten to 'expired' by the
+    // same later write (equal updated_at); #13 lapsed and was never rewritten.
+    store
+        .claim_issue(&issue(11), &a, at(0), at(50), None)
+        .unwrap();
+    store
+        .claim_issue(&issue(12), &a, at(0), at(30), None)
+        .unwrap();
+    assert_eq!(store.expire_claims(at(200)).unwrap(), 2);
+    store
+        .claim_issue(&issue(13), &a, at(60), at(70), None)
+        .unwrap();
+
+    let now = at(300);
+    let numbers = |status: ClaimStatus| -> Vec<u64> {
+        store
+            .claims_by_status(None, &status, now)
+            .unwrap()
+            .iter()
+            .map(|c| c.issue.number)
+            .collect()
+    };
+    assert_eq!(numbers(ClaimStatus::Released), [2, 1]);
+    assert_eq!(numbers(ClaimStatus::Expired), [13, 11, 12]);
+}
+
+#[test]
+fn gate_log_tolerates_a_non_text_error_in_a_snapshot() {
+    let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!(
+            "gate-log-odd-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ))
+        .join("scout.db");
+    let store = Store::open(&path).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    for (snapshot, kind) in [
+        (r#"{"error":7}"#, "start"),
+        (r#"{"error":{"code":"x"}}"#, "pr"),
+        (r#"{"error":null}"#, "start"),
+        ("not json", "start"),
+    ] {
+        conn.execute(
+            "INSERT INTO gate_log (kind, issue_ref, agent_id, verdict, reasons_json, snapshot_json, as_of)
+             VALUES (?1, 'o/r#1', 'a1', 'error', '[]', ?2, 0)",
+            rusqlite::params![kind, snapshot],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    for full in [false, true] {
+        let entries = store.gate_log(None, 20, full).unwrap();
+        let errors: Vec<Option<&str>> = entries.iter().map(|e| e.error.as_deref()).collect();
+        assert_eq!(
+            errors,
+            [None, None, Some(r#"{"code":"x"}"#), Some("7")],
+            "full={full}"
+        );
+        // The corrupt snapshot lists without a report; the others carry theirs.
+        let reports: Vec<bool> = entries.iter().map(|e| e.report.is_some()).collect();
+        assert_eq!(reports, [false, full, full, full], "full={full}");
+    }
+}

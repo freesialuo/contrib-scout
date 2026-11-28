@@ -46,7 +46,7 @@ pub enum ClaimCommand {
         /// owner/repo#N or an issue URL
         #[arg(value_name = "REF")]
         reference: IssueRef,
-        /// The pull request URL, https://github.com/owner/repo/pull/N
+        /// The pull request URL (https on github.com, path /owner/repo/pull/N)
         #[arg(long = "pr", value_name = "URL")]
         pr_url: String,
     },

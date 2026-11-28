@@ -196,6 +196,20 @@ fn log_lines(entry: &GateLogEntry) -> Vec<String> {
     if let Some(error) = &entry.error {
         lines.push(format!("  error: {error}"));
     }
+    // `--full`: the stored report, rendered as `gate start` / `gate pr` print
+    // it, or as indented JSON when it is not a report this version can read.
+    // Every line is sanitised by `render::write` like all human output.
+    if let Some(report) = &entry.report {
+        let rendered = match serde_json::from_value::<GateReport>(report.clone()) {
+            Ok(gate) => human_lines(&gate),
+            Err(_) => serde_json::to_string_pretty(report)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect(),
+        };
+        lines.extend(rendered.into_iter().map(|line| format!("    {line}")));
+    }
     lines
 }
 

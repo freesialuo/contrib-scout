@@ -460,3 +460,40 @@ fn new_subcommands_have_help() {
         assert!(stdout(&output).contains("Usage:"), "{args:?}");
     }
 }
+
+#[test]
+fn gate_log_full_renders_the_stored_report_in_human_mode() {
+    let fixture = Fixture::new("gate-log-human-full");
+    {
+        let mut store = fixture.store();
+        let mut blocked = report(GateKind::Start, "a/b#1", "a2", GateVerdict::Blocked, 1);
+        blocked.viewer = Some("me\x1b]0;pwned\x07\x1b[2J".into());
+        store.log_gate(&blocked).unwrap();
+    }
+
+    let plain = stdout(&fixture.run(&["gate", "log"]));
+    assert!(!plain.contains("Raw data"), "{plain}");
+    let full = fixture.run(&["gate", "log", "--full"]);
+    assert!(full.status.success(), "{full:?}");
+    let text = stdout(&full);
+    assert_ne!(text, plain);
+    assert!(!text.contains('\x1b') && !text.contains('\x07'), "{text:?}");
+    // The decision line, then the stored report rendered as `gate start` does, indented.
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.contains("gate start a/b#1: BLOCKED (agent a2)"))
+        .unwrap_or_else(|| panic!("{text}"));
+    let rest = &lines[at + 1..];
+    assert!(rest[0].starts_with("  ✗ claimed_by_other: "), "{text}");
+    assert!(
+        rest.iter().any(|l| l
+            .starts_with("    gate start a/b#1: BLOCKED (agent a2, GitHub user me]0;pwned[2J)")),
+        "{text}"
+    );
+    assert!(
+        rest.iter().any(|l| l.starts_with("    Claim: not held")),
+        "{text}"
+    );
+    assert!(rest.iter().any(|l| l.starts_with("    Raw data")), "{text}");
+}

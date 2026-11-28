@@ -1,7 +1,7 @@
 //! `claims`, `gate_log` (§6, §8, §9). Step 6 owns this file.
 //!
 //! A claim is *live* while its status is `active` or `submitted` (see
-//! [`LIVE`]) and its lease has not lapsed. The partial unique index
+//! [`ClaimStatus::is_live`]) and its lease has not lapsed. The partial unique index
 //! `claims_one_active` (widened to both live statuses by schema V2) guarantees
 //! at most one live claim per issue across processes; writes run in an
 //! IMMEDIATE transaction that first expires stale leases.
@@ -262,18 +262,20 @@ impl Store {
     /// The status is the effective one at `now`: a live claim whose lease
     /// lapsed counts as `expired` even before a write marks it so. Live
     /// statuses are ordered by `lease_until` (like [`Store::claims`]);
-    /// `released` / `expired` newest first (by when they ended).
+    /// `released` newest first by release time, `expired` by lease end.
     pub fn claims_by_status(
         &self,
         agent: Option<&AgentId>,
         status: &ClaimStatus,
         now: DateTime<Utc>,
     ) -> Result<Vec<Claim>> {
-        // A lapsed-but-unmarked claim ended at `lease_until`, not its last write.
-        let order = if status.is_live() {
-            "lease_until, issue_ref"
-        } else {
-            "MAX(updated_at, lease_until) DESC, id DESC"
+        // Ended claims, newest end first. A release ends at its write
+        // (`updated_at`). An expiry ends at `lease_until`, whether the row was
+        // already rewritten to 'expired' (later) or not yet.
+        let order = match status {
+            status if status.is_live() => "lease_until, issue_ref",
+            ClaimStatus::Expired => "lease_until DESC, id DESC",
+            _ => "updated_at DESC, id DESC",
         };
         let mut statement = self.conn.prepare(&format!(
             "SELECT issue_ref, agent_id, claimed_at, lease_until, effective, branch, pr_url
@@ -341,7 +343,8 @@ impl Store {
 
     /// `gate log`: the newest `limit` gate decisions for `issue` (or all),
     /// newest first. The evidence snapshot is read and attached only when
-    /// `full`; otherwise only its `error` field is extracted (in SQL).
+    /// `full`; otherwise only its `error` field is extracted (in SQL, as text
+    /// whatever its JSON type, so one odd row never fails the listing).
     pub fn gate_log(
         &self,
         issue: Option<&IssueRef>,
@@ -357,7 +360,7 @@ impl Store {
         let mut statement = self.conn.prepare(&format!(
             "SELECT id, kind, issue_ref, agent_id, verdict, reasons_json, as_of,
                     CASE WHEN json_valid(snapshot_json)
-                         THEN json_extract(snapshot_json, '$.error') END,
+                         THEN CAST(json_extract(snapshot_json, '$.error') AS TEXT) END,
                     {snapshot}
              FROM gate_log
              WHERE (?1 IS NULL OR issue_ref = ?1)
