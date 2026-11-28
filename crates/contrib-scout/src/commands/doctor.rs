@@ -394,10 +394,25 @@ fn check_db(ctx: &Context<'_>) -> (DbCheck, Option<Store>) {
         }
         return (check, None);
     }
-    let read_only = std::fs::metadata(&path).is_ok_and(|m| m.permissions().readonly());
+    // Before `Store::open`, so our own connection cannot be the one in the way.
+    let writable = match write_access(&path) {
+        Access::Allowed => Some(true),
+        Access::Denied(error) => {
+            check.error = Some(format!("{} is not writable: {error}", path.display()));
+            Some(false)
+        }
+        Access::Unverified(error) => {
+            check.detail = Some(format!(
+                "could not verify that {} is writable: {error}",
+                path.display()
+            ));
+            None
+        }
+    };
+    let read_only = writable == Some(false);
     match Store::open(&path) {
         Ok(store) => {
-            check.writable = Some(!read_only);
+            check.writable = writable;
             match store.schema_version() {
                 Ok(version) => check.schema_version = Some(version),
                 Err(error) => check.error = Some(format!("{error:#}")),
@@ -405,9 +420,114 @@ fn check_db(ctx: &Context<'_>) -> (DbCheck, Option<Store>) {
             (check, Some(store))
         }
         Err(error) => {
-            check.writable = (read_only).then_some(false);
-            check.error = Some(format!("cannot open {}: {error:#}", path.display()));
+            check.writable = read_only.then_some(false);
+            let open = format!("cannot open {}: {error:#}", path.display());
+            check.error = Some(match check.error.take() {
+                Some(denied) => format!("{denied}; {open}"),
+                None => open,
+            });
             (check, None)
+        }
+    }
+}
+
+/// The outcome of an effective access check.
+#[derive(Debug, PartialEq, Eq)]
+enum Access {
+    Allowed,
+    /// A real access failure: a problem.
+    Denied(String),
+    /// Something else got in the way (e.g. a Windows sharing violation): unknown.
+    Unverified(String),
+}
+
+/// Effective write access to an existing file: opens it for writing without
+/// creating or truncating it, writes nothing, and closes it at once. Unlike
+/// the permission bits, this answers for this process (root,
+/// `CAP_DAC_OVERRIDE`, ACLs). SQLite opens its files with read and write
+/// sharing, so another connection does not block this open; if something
+/// does (`ERROR_SHARING_VIOLATION` / `ERROR_LOCK_VIOLATION`), it is
+/// unverified, not denied.
+fn write_access(path: &Path) -> Access {
+    match std::fs::OpenOptions::new().write(true).open(path) {
+        Ok(file) => {
+            drop(file);
+            Access::Allowed
+        }
+        Err(error) => classify_access_error(&error),
+    }
+}
+
+fn classify_access_error(error: &std::io::Error) -> Access {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    let sharing = cfg!(windows)
+        && matches!(
+            error.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+        );
+    if sharing {
+        return Access::Unverified(error.to_string());
+    }
+    match error.kind() {
+        std::io::ErrorKind::PermissionDenied
+        | std::io::ErrorKind::ReadOnlyFilesystem
+        | std::io::ErrorKind::NotADirectory => Access::Denied(error.to_string()),
+        _ => Access::Unverified(error.to_string()),
+    }
+}
+
+/// A unique name for a probe entry in `dir`.
+fn probe_path(dir: &Path, suffix: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    dir.join(format!(
+        ".contrib-scout-doctor-{}-{nanos}.{suffix}",
+        std::process::id()
+    ))
+}
+
+/// Creates and removes a probe file in `dir`. `Err` is the creation failure;
+/// a failed removal is returned in `Ok(Some(note))`.
+fn probe_file(dir: &Path) -> std::io::Result<Option<String>> {
+    let probe = probe_path(dir, "probe");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)?;
+    drop(file);
+    Ok(std::fs::remove_file(&probe).err().map(|error| {
+        format!(
+            "could not remove the probe file {}: {error}",
+            probe.display()
+        )
+    }))
+}
+
+/// Creates a probe directory in `dir` (as `create_dir_all` would), a file
+/// inside it (as `Store::open` would), and removes both.
+fn probe_dir(dir: &Path) -> std::io::Result<Option<String>> {
+    let probe = probe_path(dir, "probedir");
+    std::fs::create_dir(&probe)?;
+    let inner = probe_file(&probe);
+    let removed = std::fs::remove_dir(&probe).err().map(|error| {
+        format!(
+            "could not remove the probe directory {}: {error}",
+            probe.display()
+        )
+    });
+    match inner {
+        Ok(note) => Ok(note.or(removed)),
+        Err(error) => {
+            // Report the creation failure; a leftover directory as well.
+            if let Some(removed) = removed {
+                return Err(std::io::Error::new(
+                    error.kind(),
+                    format!("{error}; {removed}"),
+                ));
+            }
+            Err(error)
         }
     }
 }
@@ -416,9 +536,12 @@ fn check_db(ctx: &Context<'_>) -> (DbCheck, Option<Store>) {
 /// creates the missing directories under the nearest existing ancestor and
 /// then the file, so that ancestor must be a directory we can create entries
 /// in. Directory permission attributes are unreliable (Windows ignores the
-/// read-only bit), so this creates and removes a uniquely named file there;
-/// no directory is created and nothing is left behind. Sets `writable`, and
-/// `error` (a problem) or `detail` (could not verify).
+/// read-only bit), so this probes what will actually happen there: when
+/// parent directories are missing, it creates and removes a uniquely named
+/// temporary subdirectory (with a file inside); otherwise a uniquely named
+/// file. The real directories and the database are never created, and
+/// nothing is left behind (a failed cleanup is noted in `detail`). Sets
+/// `writable`, and `error` (a problem) or `detail` (could not verify).
 fn probe_creatable(path: &Path, check: &mut DbCheck) {
     // A bare file name has the empty path as parent: the current directory.
     let ancestor = path
@@ -448,48 +571,37 @@ fn probe_creatable(path: &Path, check: &mut DbCheck) {
         ));
         return;
     }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let probe = ancestor.join(format!(
-        ".contrib-scout-doctor-{}-{nanos}.probe",
-        std::process::id()
-    ));
-    let created = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe);
-    match created {
-        Ok(file) => {
-            drop(file);
+    // Missing parents: `create_dir_all` must add a directory here first, which
+    // an ACL can deny while still allowing files.
+    let parent_missing = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .is_some_and(|p| p != ancestor);
+    let probed = if parent_missing {
+        probe_dir(ancestor)
+    } else {
+        probe_file(ancestor)
+    };
+    match probed {
+        Ok(note) => {
             check.writable = Some(true);
-            if let Err(error) = std::fs::remove_file(&probe) {
-                check.detail = Some(format!(
-                    "could not remove the probe file {}: {error}",
-                    probe.display()
+            check.detail = note;
+        }
+        Err(error) => match classify_access_error(&error) {
+            Access::Denied(error) => {
+                check.writable = Some(false);
+                check.error = Some(format!(
+                    "cannot create the database under {}: {error}",
+                    ancestor.display()
                 ));
             }
-        }
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::PermissionDenied
-                    | std::io::ErrorKind::ReadOnlyFilesystem
-                    | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            check.writable = Some(false);
-            check.error = Some(format!(
-                "cannot create the database under {}: {error}",
-                ancestor.display()
-            ));
-        }
-        Err(error) => {
-            check.detail = Some(format!(
-                "could not verify that the database can be created under {}: {error}",
-                ancestor.display()
-            ));
-        }
+            Access::Allowed | Access::Unverified(_) => {
+                check.detail = Some(format!(
+                    "could not verify that the database can be created under {}: {error}",
+                    ancestor.display()
+                ));
+            }
+        },
     }
 }
 
@@ -639,4 +751,92 @@ fn human_lines(
         }
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn access_errors_are_denied_only_for_real_access_failures() {
+        assert!(matches!(
+            classify_access_error(&Error::from(ErrorKind::PermissionDenied)),
+            Access::Denied(_)
+        ));
+        assert!(matches!(
+            classify_access_error(&Error::from(ErrorKind::ReadOnlyFilesystem)),
+            Access::Denied(_)
+        ));
+        assert!(matches!(
+            classify_access_error(&Error::from(ErrorKind::Interrupted)),
+            Access::Unverified(_)
+        ));
+        assert!(matches!(
+            classify_access_error(&Error::other("odd")),
+            Access::Unverified(_)
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sharing_violations_are_unverified_not_denied() {
+        for code in [32, 33] {
+            assert!(
+                matches!(
+                    classify_access_error(&Error::from_raw_os_error(code)),
+                    Access::Unverified(_)
+                ),
+                "os error {code}"
+            );
+        }
+        // ERROR_ACCESS_DENIED stays a real denial.
+        assert!(matches!(
+            classify_access_error(&Error::from_raw_os_error(5)),
+            Access::Denied(_)
+        ));
+    }
+
+    #[test]
+    fn write_access_neither_creates_nor_truncates() {
+        let dir = std::env::temp_dir().join(format!(
+            "contrib-scout-doctor-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.db");
+        assert!(matches!(write_access(&missing), Access::Unverified(_)));
+        assert!(!missing.exists(), "must not create");
+        let existing = dir.join("existing.db");
+        std::fs::write(&existing, b"data").unwrap();
+        assert_eq!(write_access(&existing), Access::Allowed);
+        assert_eq!(
+            std::fs::read(&existing).unwrap(),
+            b"data",
+            "must not truncate"
+        );
+        std::fs::remove_file(&existing).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn directory_probe_leaves_nothing_behind() {
+        let dir = std::env::temp_dir().join(format!(
+            "contrib-scout-doctor-probe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(probe_dir(&dir).unwrap(), None);
+        assert_eq!(probe_file(&dir).unwrap(), None);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir(&dir).unwrap();
+    }
 }

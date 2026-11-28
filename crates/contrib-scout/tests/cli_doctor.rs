@@ -506,3 +506,97 @@ fn doctor_reports_a_database_under_a_write_denied_directory() {
     );
     assert!(entries(&locked).is_empty());
 }
+
+#[cfg(windows)]
+#[test]
+fn doctor_probes_directory_creation_when_parent_directories_are_missing() {
+    /// Files may be added, subdirectories may not (deny AD only).
+    struct Deny<'a>(&'a Path);
+    impl Drop for Deny<'_> {
+        fn drop(&mut self) {
+            let _ = Command::new("icacls")
+                .arg(self.0)
+                .args(["/remove:d", "*S-1-1-0"])
+                .output();
+        }
+    }
+    let fixture = Fixture::new("doctor-db-no-subdirs");
+    fixture.use_gh(&fake_gh());
+    let locked = fixture.root.join("locked");
+    fs::create_dir(&locked).unwrap();
+    let denied = Command::new("icacls")
+        .arg(&locked)
+        .args(["/deny", "*S-1-1-0:(AD)"])
+        .output();
+    let Ok(denied) = denied else { return };
+    if !denied.status.success() {
+        return;
+    }
+    let guard = Deny(&locked);
+    // Directly in `locked`: only a file is needed, which is allowed.
+    let direct = fixture.run_with_db(&locked.join("scout.db"), &["--json", "doctor"]);
+    // Under a missing `sub`: Store::open would have to create a directory.
+    let nested = fixture.run_with_db(&locked.join("sub").join("scout.db"), &["--json", "doctor"]);
+    drop(guard);
+
+    assert_eq!(direct.status.code(), Some(0), "{direct:?}");
+    assert_eq!(envelope(&direct)["data"]["db"]["writable"], true);
+    assert_eq!(nested.status.code(), Some(1), "{nested:?}");
+    let envelope = envelope(&nested);
+    assert_eq!(envelope["data"]["db"]["writable"], false, "{envelope}");
+    assert!(
+        problems(&envelope)
+            .iter()
+            .any(|p| p.contains("cannot create the database")),
+        "{envelope}"
+    );
+    assert!(entries(&locked).is_empty(), "{:?}", entries(&locked));
+}
+
+#[test]
+fn doctor_existing_database_open_elsewhere_is_writable() {
+    let fixture = Fixture::new("doctor-db-shared");
+    fixture.use_gh(&fake_gh());
+    drop(Store::open(fixture.db_path()).unwrap());
+    // Another process-like holder of the database with SQLite's normal sharing.
+    let other = rusqlite::Connection::open(fixture.db_path()).unwrap();
+    other
+        .query_row("SELECT COUNT(*) FROM tracked_repos", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap();
+    let output = fixture.run(&["--json", "doctor"]);
+    drop(other);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let envelope = envelope(&output);
+    assert_eq!(envelope["data"]["db"]["writable"], true, "{envelope}");
+    assert!(envelope["data"]["db"].get("detail").is_none(), "{envelope}");
+}
+
+#[test]
+fn doctor_existing_database_writable_is_the_effective_access() {
+    let fixture = Fixture::new("doctor-db-read-only-file");
+    fixture.use_gh(&fake_gh());
+    drop(Store::open(fixture.db_path()).unwrap());
+    let db = fixture.db_path();
+    let mut permissions = fs::metadata(&db).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&db, permissions.clone()).unwrap();
+    // What this user can actually do (root on Unix writes a 0444 file anyway).
+    let can_write = fs::OpenOptions::new().write(true).open(&db).is_ok();
+
+    let output = fixture.run(&["--json", "doctor"]);
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    fs::set_permissions(&db, permissions).unwrap();
+
+    let envelope = envelope(&output);
+    assert_eq!(envelope["data"]["db"]["writable"], can_write, "{envelope}");
+    if !can_write {
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            problems(&envelope).iter().any(|p| p.contains("writable")),
+            "{envelope}"
+        );
+    }
+}
