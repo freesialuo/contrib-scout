@@ -58,6 +58,22 @@
 //! with `Gateway::get_live` for gates. Timeline `Link` pages must stay on
 //! `https://api.github.com` and end in `/timeline` (dwave `safe_api_url`);
 //! anything else is refused, since a gate cannot vouch for linked PRs it did not read.
+//!
+//! # Issues that left the repository
+//! A transferred, deleted, or discussion-converted issue drops out of the
+//! repository's listing, so no sync ever closes its row. A detail read is
+//! where GitHub says so: a 404 or 410, a 301 (transfer; `HttpTransport` does
+//! not follow redirects), or, through `gh`, which follows them, an issue
+//! with another number (a transfer; a renamed repository keeps its numbers
+//! and is not treated as gone). The row becomes a tombstone
+//! ([`crate::store::issues::GONE_STATE`]) unless it was fetched after that
+//! answer, and leaves `candidates`; the read fails with
+//! [`ScoutError::NotFound`] naming the reason, as a 404 always did. A
+//! network detail read showing the number is a pull request tombstones the
+//! row too (the detail is still returned). Issue marks and their history are
+//! untouched. Transient failures (5xx, rate limits, network) change nothing.
+//! A tombstone is kept rather than deleted so a listing page fetched before
+//! it cannot resurrect the issue; GitHub listing it again later does.
 
 use crate::config::Config;
 use crate::error::{Result, ScoutError};
@@ -66,6 +82,7 @@ use crate::gateway::Gateway;
 use crate::models::{
     IssueComment, IssueDetail, IssueRef, IssueRow, IssueState, LinkedPr, RepoName,
 };
+use crate::store::issues::GONE_STATE;
 use crate::store::{ScopeLock, SharedStore, Store, SyncState};
 use crate::transport::{ApiRequest, ApiResponse};
 use anyhow::{anyhow, bail, Context};
@@ -684,22 +701,51 @@ impl GitHubIndexer {
             warnings.extend(stale);
         };
 
-        let (page, stale) = self.read(&base, read, ttl)?;
-        note(&page, stale, &mut warnings);
-        if page.response.status == 404 {
-            return Err(ScoutError::NotFound {
-                what: format!("issue {issue}"),
+        let (page, stale) = match self.read(&base, read, ttl) {
+            Ok(read) => read,
+            // A definitive answer that the issue left the repository. Every
+            // other failure (5xx, rate limit, network) is transient and
+            // changes nothing.
+            Err(error) => {
+                let why = match ScoutError::find(&error) {
+                    Some(ScoutError::HttpStatus { status: 410, .. }) => "HTTP 410: deleted",
+                    Some(ScoutError::HttpStatus { status: 301, .. }) => {
+                        "HTTP 301: transferred, or the repository was renamed"
+                    }
+                    _ => return Err(error),
+                };
+                return Err(self.gone(issue, why.to_owned(), Utc::now())?);
             }
-            .into());
+        };
+        note(&page, stale, &mut warnings);
+        // Only an answer GitHub just gave refreshes the index.
+        let confirmed = (page.origin != Origin::Cache).then_some(page.fetched_at);
+        if page.response.status == 404 {
+            // A cached 404 is still GitHub's answer as of its `fetched_at`
+            // (it may predate this rule, or the row may have been indexed
+            // after it); `mark_issue_gone` leaves rows fetched later alone.
+            let why = "HTTP 404: deleted, transferred, or converted to a discussion";
+            return Err(self.gone(issue, why.to_owned(), page.fetched_at)?);
         }
         let body: Value = page
             .response
             .json_body()
             .with_context(|| format!("issue {issue}"))?;
+        if let Some(moved) = moved_to(issue, &body) {
+            // `gh` follows the 301 of a transferred issue to its new home.
+            let why = format!("now {moved}: transferred");
+            return Err(self.gone(issue, why, page.fetched_at)?);
+        }
         let row = parse_issue_row(&issue.repo, &body, page.fetched_at)?;
-        if body.get("pull_request").is_none() && page.origin != Origin::Cache {
-            // Keep the index current; `save_issues` ignores older copies.
-            self.store().save_issues(&[(row.clone(), body.clone())])?;
+        if let Some(at) = confirmed {
+            let mut store = self.store();
+            if body.get("pull_request").is_none() {
+                // Keep the index current; `save_issues` ignores older copies.
+                store.save_issues(&[(row.clone(), body.clone())])?;
+            } else {
+                // The number is a pull request: never an open issue candidate.
+                store.mark_issue_gone(issue, at)?;
+            }
         }
 
         // The last `gate_comments` comments: at most the last two pages of size N.
@@ -776,6 +822,42 @@ impl GitHubIndexer {
         })
     }
 
+    /// The error for an issue GitHub says is no longer in its repository
+    /// (`why` names the evidence). The indexed row becomes a tombstone
+    /// unless it was fetched after `confirmed` (when GitHub gave that
+    /// answer), which takes it out of `candidates`; issue marks and their
+    /// history are kept. The error is
+    /// [`ScoutError::NotFound`], as a plain 404 always was, so exit codes and
+    /// the gates' fail-closed handling are unchanged.
+    fn gone(
+        &self,
+        issue: &IssueRef,
+        why: String,
+        confirmed: DateTime<Utc>,
+    ) -> Result<anyhow::Error> {
+        let removed = {
+            let mut store = self.store();
+            store.mark_issue_gone(issue, confirmed)?;
+            store
+                .issue(issue)?
+                .is_some_and(|row| row.data.state.as_str() == GONE_STATE)
+        };
+        // Without a tombstone the issue was never indexed, or was indexed
+        // after this answer; do not claim it left.
+        let message = if removed {
+            format!(
+                "issue {issue} no longer exists in {} ({why}); it is no longer offered as a candidate",
+                issue.repo
+            )
+        } else {
+            format!("issue {issue} was not found in {} ({why})", issue.repo)
+        };
+        Ok(anyhow::Error::new(ScoutError::NotFound {
+            what: format!("issue {issue}"),
+        })
+        .context(message))
+    }
+
     /// [`IssueIndexer::issue`] with the stale-cache warnings and `as_of` the
     /// envelope needs. Also refreshes the issue's index row when the read
     /// reached the network.
@@ -791,6 +873,32 @@ impl GitHubIndexer {
             warnings: read.warnings,
         })
     }
+}
+
+/// `owner/repo#N` of the issue in `body` when GitHub answered a request for
+/// `issue` with another issue: a followed transfer redirect. A transfer gives
+/// the issue the destination's next number, so only a different `number`
+/// counts. The same number under another repository name is a renamed
+/// repository, whose listing `gh` also follows; tombstoning it would flip
+/// the row between gone and open on every sync.
+fn moved_to(issue: &IssueRef, body: &Value) -> Option<String> {
+    let number = body["number"].as_u64()?;
+    if number == issue.number {
+        return None;
+    }
+    let from_api = body["repository_url"]
+        .as_str()
+        .and_then(|url| url.split_once("/repos/"))
+        .map(|(_, repo)| repo.trim_end_matches('/').to_owned());
+    let from_html = || {
+        let path = body["html_url"].as_str()?.split_once("://")?.1;
+        let mut parts = path.split('/').skip(1);
+        Some(format!("{}/{}", parts.next()?, parts.next()?))
+    };
+    let repo = from_api
+        .or_else(from_html)
+        .unwrap_or_else(|| issue.repo.to_string());
+    Some(format!("{repo}#{number}"))
 }
 
 fn parse_comment(value: &Value) -> Option<IssueComment> {

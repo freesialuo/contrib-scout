@@ -1,0 +1,63 @@
+# cargo-deny policy: https://embarkstudios.github.io/cargo-deny/
+# CI runs `cargo deny check` on every pull request, on main, and weekly (.github/workflows/cargo-deny.yml).
+
+[graph]
+# Check the dependency graph of the five targets that ship (see native-build.yml), not every
+# platform a transitive crate supports.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+
+[advisories]
+version = 2
+# Vulnerabilities are always errors. An ignore needs the advisory ID, a reason, and evidence that
+# no fixed version exists and the affected code path is not reachable from this tool.
+ignore = [
+    # chrono is unmaintained (all versions; no fixed release exists). This is not a vulnerability
+    # advisory; the workspace uses chrono only for UTC timestamps, durations, and their serde
+    # encoding (no time-zone database). Remove this entry once the workspace migrates to `jiff`
+    # or `time`; cargo-deny warns when an ignore no longer matches anything.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained with no fixed version; UTC-only use; migrate to jiff or time" },
+]
+# Unmaintained advisories are errors for crates the workspace depends on directly (we can replace
+# those), and ignored for transitive crates, which only their direct dependent can drop.
+unmaintained = "workspace"
+unsound = "all"
+yanked = "warn"
+
+[licenses]
+version = 2
+# Every license the shipped dependency graph needs, and no more; all are compatible with
+# distributing this project as MIT OR Apache-2.0.
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.93
+
+[bans]
+multiple-versions = "warn"
+# Intended to be "deny". Until both workspace crates set `publish = false` (they ship through the
+# GitHub Release and npm, not crates.io), cargo-deny counts the version-less path dependency
+# contrib-scout -> contrib-scout-core as a wildcard, so this stays "warn" for now. Every
+# crates.io dependency in Cargo.toml has a version requirement.
+wildcards = "warn"
+# Path dependencies of private (publish = false) workspace crates are not wildcards.
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
