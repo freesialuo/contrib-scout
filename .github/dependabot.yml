@@ -20,3 +20,10 @@ updates:
       cargo:
         patterns: ['*']
         update-types: [minor, patch]
+
+  # The exact toolchain CI lints with and builds release binaries with; see the file's comment.
+  - package-ecosystem: rust-toolchain
+    directory: /.github/rust-toolchain
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
