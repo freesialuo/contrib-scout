@@ -34,7 +34,7 @@ Every command that touches a repository returns `meta.reminders`. Read them befo
    ```
    Prefer `candidates` first; use `discover` when the local index has too little. Shortlisted issues sort first and carry their note.
    - Always pass `--agent ID`: issues with a live claim held by another agent are hidden from `candidates` (the count is in `excluded_claimed`), and your own claims stay listed with `claim: {agent, lease_until, status, pr_url?}` (`status` is `active` or `submitted`). Do not use `--include-claimed` to take over another agent's issue.
-   - Narrow `candidates` with `--repo owner/repo` (repeatable, any of), `--label L` (repeatable, the issue must have every label) and `--min-score N` (0-100). `discover` also takes `--topic T`, and `--explain` to see why repositories were dropped.
+   - Narrow `candidates` with `--repo owner/repo` (repeatable, any of), `--label L` (repeatable, the issue must have every label) and `--min-score N` (0-100). `discover` also takes `--topic T`; `--explain` prints the request plan and an estimated request count without fetching anything. Repositories a run dropped, with the reason, are in `data.excluded`.
 
 2. **Mark the AI policy of an interesting, unmarked repository.**
    ```sh
