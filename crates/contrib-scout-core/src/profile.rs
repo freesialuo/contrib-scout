@@ -89,8 +89,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// A time in the future (the clock was wrong when it was written) counts as
+/// expired, not as age 0, as in the gateway's `needs_fetch`.
 fn age(at: DateTime<Utc>) -> Duration {
-    (Utc::now() - at).to_std().unwrap_or_default()
+    (Utc::now() - at).to_std().unwrap_or(Duration::MAX)
 }
 
 impl GitHubProfiler {
