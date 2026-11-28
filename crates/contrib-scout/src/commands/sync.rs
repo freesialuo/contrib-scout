@@ -63,6 +63,9 @@ pub enum ProfileStatus {
     Cached,
     /// Requested (200 stored, or 304 confirmed).
     Fetched,
+    /// The refresh failed (budget, quota, network, 403/429/5xx) and the
+    /// older stored copy was kept; `error` carries the gateway's note.
+    Stale,
     Skipped,
     Failed,
 }
@@ -137,7 +140,14 @@ pub(crate) fn sync_repos(
 
     let profiler = GitHubProfiler::new(gateway.clone(), store.clone(), config.clone());
     for report in &run.reports {
-        let refresh = refresh_profile(&profiler, gateway, store, &report.repo, freshness)?;
+        let refresh = refresh_profile(
+            &profiler,
+            gateway,
+            store,
+            &report.repo,
+            freshness,
+            &mut run.profile_warnings,
+        )?;
         match (&refresh.status, refresh.reason.as_deref()) {
             (ProfileStatus::Failed, _) => run.profile_warnings.push(format!(
                 "repository metadata for {} unavailable: {}",
@@ -152,7 +162,6 @@ pub(crate) fn sync_repos(
             }
             _ => {}
         }
-        run.profile_warnings.extend(profiler.take_warnings());
         run.profiles.push(refresh);
     }
     Ok(run)
@@ -167,6 +176,7 @@ fn refresh_profile(
     store: &SharedStore,
     repo: &RepoName,
     freshness: Freshness,
+    warnings: &mut Vec<String>,
 ) -> Result<ProfileRefresh> {
     if !freshness.allows_fetch() {
         return Ok(ProfileRefresh::skipped("offline"));
@@ -182,7 +192,18 @@ fn refresh_profile(
     let before = gateway.metrics().requests;
     let result = profiler.profile(repo, Freshness::Default);
     let requests = gateway.metrics().requests.saturating_sub(before);
+    // Served-stale notes: the refresh failed and the old stored copy was used.
+    let stale = profiler.take_warnings();
     Ok(match result {
+        Ok(_) if !stale.is_empty() => {
+            warnings.extend(stale.iter().cloned());
+            ProfileRefresh {
+                status: ProfileStatus::Stale,
+                requests,
+                reason: None,
+                error: Some(stale.join("; ")),
+            }
+        }
         Ok(_) => ProfileRefresh {
             status: if requests == 0 {
                 ProfileStatus::Cached
@@ -341,6 +362,9 @@ fn sync_line(sync: &SyncReport, profile: &ProfileRefresh) -> String {
             "; metadata skipped ({})",
             reason.unwrap_or_default()
         )),
+        (ProfileStatus::Stale, _) => {
+            line.push_str("; metadata not refreshed, older copy kept (see warnings)")
+        }
         (ProfileStatus::Failed, _) => line.push_str("; metadata failed (see warnings)"),
     }
     line
@@ -511,6 +535,44 @@ mod tests {
         assert!(run.profile_warnings[0].contains("o/r"));
         assert_eq!(stored_language(&h), None);
         assert_eq!(run.repos_json().unwrap()[0]["profile"]["status"], "failed");
+    }
+
+    #[test]
+    fn expired_profile_with_failed_refresh_is_reported_stale() {
+        let config = Config {
+            repo_ttl: "0s".into(),
+            ..Config::default()
+        };
+        let h = harness(10);
+        h.fixture.expect_get(ISSUES, issues_page());
+        h.fixture.expect_get(PROFILE, repo_body());
+        sync_repos(&h.gateway, &h.store, &config, &[repo()], Freshness::Default).unwrap();
+
+        let again = harness_on(h.store.clone(), 10);
+        again.fixture.expect_network_down(PROFILE);
+        let run = sync_repos(
+            &again.gateway,
+            &again.store,
+            &config,
+            &[repo()],
+            Freshness::Default,
+        )
+        .unwrap();
+        again.fixture.assert_drained();
+        assert_eq!(
+            run.profiles[0].status,
+            ProfileStatus::Stale,
+            "{:?}",
+            run.profiles
+        );
+        assert!(run.profiles[0].error.is_some());
+        assert_eq!(run.profile_warnings.len(), 1, "{:?}", run.profile_warnings);
+        assert_eq!(
+            stored_language(&again).as_deref(),
+            Some("Rust"),
+            "old copy kept"
+        );
+        assert_eq!(run.repos_json().unwrap()[0]["profile"]["status"], "stale");
     }
 
     #[test]
