@@ -1,0 +1,344 @@
+//! `doctor` and the sync-health fields of `track list`, on seeded databases.
+//! No test here reaches the network: `doctor` without `--live` sends no
+//! requests, and `gh_path` points at a missing file or at this binary.
+
+use chrono::{TimeDelta, Utc};
+use contrib_scout_core::models::{IssueRef, IssueRow, IssueState};
+use contrib_scout_core::store::{Store, SyncState};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+struct Fixture {
+    root: PathBuf,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("{name}-{}-{unique}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        Self { root }
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_contrib-scout"))
+            .current_dir(&self.root)
+            .env("CONTRIB_SCOUT_CONFIG", self.config_path())
+            .env("CONTRIB_SCOUT_DB", self.db_path())
+            .env_remove("CONTRIB_SCOUT_AGENT")
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .env("NO_COLOR", "1")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn config_path(&self) -> PathBuf {
+        self.root.join("config.toml")
+    }
+
+    fn db_path(&self) -> PathBuf {
+        self.root.join("scout.db")
+    }
+
+    fn write_config(&self, text: &str) {
+        fs::write(self.config_path(), text).unwrap();
+    }
+
+    /// `gh_path` as a TOML literal string (no escaping of Windows backslashes).
+    fn use_gh(&self, gh: &Path) {
+        self.write_config(&format!("gh_path = '{}'\n", gh.display()));
+    }
+
+    fn missing_gh(&self) -> PathBuf {
+        self.root.join("no-such-gh.exe")
+    }
+}
+
+/// A stand-in `gh`: this binary also answers `--version` and exits 0.
+fn fake_gh() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_contrib-scout"))
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn envelope(output: &Output) -> Value {
+    let envelope: Value = serde_json::from_str(stdout(output).trim())
+        .unwrap_or_else(|e| panic!("bad JSON ({e}): {output:?}"));
+    assert_eq!(envelope["schema"], "contrib-scout/v1", "{envelope}");
+    envelope
+}
+
+fn problems(envelope: &Value) -> Vec<String> {
+    envelope["data"]["problems"]
+        .as_array()
+        .unwrap_or_else(|| panic!("problems missing: {envelope}"))
+        .iter()
+        .map(|p| p.as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn row(repo: &str, number: u64, state: IssueState) -> (IssueRow, Value) {
+    let now = Utc::now();
+    (
+        IssueRow {
+            issue: IssueRef::new(repo.parse().unwrap(), number),
+            title: format!("Issue {number}"),
+            state,
+            labels: Vec::new(),
+            assignees: Vec::new(),
+            comments: 0,
+            created_at: Some(now),
+            updated_at: now,
+            fetched_at: now,
+        },
+        json!({ "number": number }),
+    )
+}
+
+/// Tracks `a/synced` (complete pass 5 minutes ago, 2 open issues and 1 closed)
+/// and `a/never` (no sync state).
+fn seed_tracked(fixture: &Fixture) {
+    let mut store = Store::open(fixture.db_path()).unwrap();
+    let now = Utc::now();
+    for repo in ["a/synced", "a/never"] {
+        store
+            .add_tracked(&repo.parse().unwrap(), Some(&"a1".parse().unwrap()), now)
+            .unwrap();
+    }
+    let at = now - TimeDelta::minutes(5);
+    store
+        .save_sync_state(
+            &"a/synced".parse().unwrap(),
+            &SyncState {
+                since: Some(at),
+                last_full_at: Some(at),
+                last_sync_at: Some(at),
+                partial: false,
+                pass_started_at: None,
+            },
+        )
+        .unwrap();
+    store
+        .save_issues(&[
+            row("a/synced", 1, IssueState::Open),
+            row("a/synced", 2, IssueState::Open),
+            row("a/synced", 3, IssueState::Closed),
+        ])
+        .unwrap();
+}
+
+#[test]
+fn doctor_reports_missing_gh_and_missing_db_without_requests() {
+    let fixture = Fixture::new("doctor-no-gh");
+    fixture.use_gh(&fixture.missing_gh());
+
+    let output = fixture.run(&["--json", "doctor"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let envelope = envelope(&output);
+    assert!(
+        envelope.get("error").is_none_or(Value::is_null),
+        "{envelope}"
+    );
+    assert_eq!(envelope["meta"]["requests"], 0);
+    let data = &envelope["data"];
+    assert_eq!(data["gh"]["found"], false, "{data}");
+    assert_eq!(data["gh"]["required"], true, "{data}");
+    assert!(data["gh"].get("version").is_none_or(Value::is_null));
+    assert_eq!(data["auth"]["checked"], false, "{data}");
+    assert_eq!(data["db"]["exists"], false, "{data}");
+    assert_eq!(
+        data["db"]["path"].as_str().map(PathBuf::from),
+        Some(fixture.db_path())
+    );
+    assert_eq!(data["config"]["exists"], true);
+    assert_eq!(data["config"]["valid"], true);
+    assert_eq!(
+        data["tracked"],
+        json!({"total": 0, "stale": 0, "never_synced": 0})
+    );
+    assert_eq!(data["quota"], Value::Null);
+    let problems = problems(&envelope);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("gh"), "{problems:?}");
+    assert!(
+        !fixture.db_path().exists(),
+        "doctor must not create the database"
+    );
+
+    let human = fixture.run(&["doctor"]);
+    assert_eq!(human.status.code(), Some(1), "{human:?}");
+    let text = stdout(&human);
+    assert!(text.contains("[FAIL] gh"), "{text}");
+    assert!(text.contains("not created yet"), "{text}");
+    assert!(text.contains("1 problem"), "{text}");
+}
+
+#[test]
+fn doctor_passes_with_a_working_gh_and_reports_tracked_counts() {
+    let fixture = Fixture::new("doctor-ok");
+    fixture.use_gh(&fake_gh());
+    seed_tracked(&fixture);
+
+    let output = fixture.run(&["--json", "doctor"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let envelope = envelope(&output);
+    assert_eq!(envelope["meta"]["requests"], 0);
+    let data = &envelope["data"];
+    assert_eq!(problems(&envelope), Vec::<String>::new(), "{data}");
+    assert_eq!(data["gh"]["found"], true, "{data}");
+    assert!(
+        data["gh"]["version"]
+            .as_str()
+            .is_some_and(|v| v.starts_with("contrib-scout ")),
+        "{data}"
+    );
+    assert!(data["gh"]["path"].is_string(), "{data}");
+    assert_eq!(data["auth"]["checked"], false);
+    assert!(data["auth"].get("ok").is_none_or(Value::is_null));
+    assert_eq!(data["db"]["exists"], true);
+    assert_eq!(data["db"]["schema_version"], 1);
+    assert_eq!(data["db"]["writable"], true);
+    assert_eq!(
+        data["tracked"],
+        json!({"total": 2, "stale": 1, "never_synced": 1})
+    );
+    let resources = data["quota"]["resources"].as_array().expect("quota shape");
+    assert_eq!(resources.len(), 3, "{data}");
+    assert!(data["quota"]["windows"]["per_hour"]["limit"].is_number());
+
+    let text = stdout(&fixture.run(&["doctor"]));
+    assert!(text.contains("[ok]   gh"), "{text}");
+    assert!(
+        text.contains("2 tracked, 1 stale, 1 never synced"),
+        "{text}"
+    );
+    assert!(text.contains("No problems found"), "{text}");
+}
+
+#[test]
+fn doctor_reports_an_invalid_config_file() {
+    let fixture = Fixture::new("doctor-bad-config");
+    fixture.write_config(&format!(
+        "gh_path = '{}'\nmax_requests = 0\n",
+        fake_gh().display()
+    ));
+    let output = fixture.run(&["--json", "doctor"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let envelope = envelope(&output);
+    let data = &envelope["data"];
+    assert_eq!(data["config"]["exists"], true);
+    assert_eq!(data["config"]["valid"], false);
+    assert!(
+        data["config"]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("max_requests")),
+        "{data}"
+    );
+    let problems = problems(&envelope);
+    assert!(
+        problems.iter().any(|p| p.contains("config")),
+        "{problems:?}"
+    );
+
+    fixture.write_config("not = [valid");
+    let output = fixture.run(&["--json", "doctor"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(envelope_of_doctor(&output)["config"]["valid"], false);
+}
+
+fn envelope_of_doctor(output: &Output) -> Value {
+    envelope(output)["data"].clone()
+}
+
+#[test]
+fn doctor_live_is_skipped_offline() {
+    let fixture = Fixture::new("doctor-live-offline");
+    fixture.use_gh(&fake_gh());
+    let output = fixture.run(&["--json", "--offline", "doctor", "--live"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let envelope = envelope(&output);
+    assert_eq!(envelope["meta"]["requests"], 0);
+    let auth = &envelope["data"]["auth"];
+    assert_eq!(auth["checked"], false, "{auth}");
+    assert!(
+        auth["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("offline")),
+        "{auth}"
+    );
+}
+
+#[test]
+fn doctor_live_reports_an_auth_failure_instead_of_crashing() {
+    // The stand-in gh rejects `gh api ...` (usage error, no HTTP envelope),
+    // so the live check fails locally without touching the network.
+    let fixture = Fixture::new("doctor-live-fails");
+    fixture.use_gh(&fake_gh());
+    let output = fixture.run(&["--json", "doctor", "--live"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let envelope = envelope(&output);
+    assert!(
+        envelope.get("error").is_none_or(Value::is_null),
+        "{envelope}"
+    );
+    let auth = &envelope["data"]["auth"];
+    assert_eq!(auth["checked"], true, "{auth}");
+    assert_eq!(auth["ok"], false, "{auth}");
+    assert!(auth["detail"].is_string(), "{auth}");
+    let problems = problems(&envelope);
+    assert!(
+        problems.iter().any(|p| p.contains("authentication")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn track_list_reports_sync_health() {
+    let fixture = Fixture::new("track-health");
+    seed_tracked(&fixture);
+
+    let output = fixture.run(&["--json", "track", "list"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let envelope = envelope(&output);
+    let entries = envelope["data"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+
+    let never = &entries[0];
+    assert_eq!(never["repo"], "a/never");
+    assert_eq!(never["added_by"], "a1");
+    assert!(never["added_at"].is_string());
+    assert_eq!(never["last_sync_at"], Value::Null);
+    assert_eq!(never["partial"], Value::Null);
+    assert_eq!(never["open_issues"], Value::Null);
+    assert_eq!(never["stale"], true);
+
+    let synced = &entries[1];
+    assert_eq!(synced["repo"], "a/synced");
+    assert!(synced["last_sync_at"].is_string(), "{synced}");
+    assert_eq!(synced["partial"], false);
+    assert_eq!(synced["open_issues"], 2);
+    assert_eq!(synced["stale"], false);
+
+    // A 1-minute issue-index TTL makes the 5-minute-old pass stale.
+    fixture.write_config("issue_index_ttl = '1m'\n");
+    let stale = self::envelope(&fixture.run(&["--json", "track", "list"]));
+    assert_eq!(stale["data"][1]["stale"], true);
+
+    let text = stdout(&fixture.run(&["track", "list"]));
+    assert!(text.contains("a/never  (added "), "{text}");
+    assert!(text.contains("never synced"), "{text}");
+    assert!(text.contains("2 open issues"), "{text}");
+}

@@ -20,6 +20,8 @@ pub enum Exit {
     Changes,
     /// A gate blocked.
     Blocked,
+    /// A successful report that found problems (`doctor`).
+    Problems,
 }
 
 impl Exit {
@@ -28,6 +30,7 @@ impl Exit {
             Self::Ok => 0,
             Self::Changes => 10,
             Self::Blocked => 20,
+            Self::Problems => 1,
         }
     }
 }

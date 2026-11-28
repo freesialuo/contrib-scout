@@ -1,0 +1,543 @@
+//! `doctor [--live]`: setup checks (gh, auth, database, config, tracked sync
+//! health, quota) reported as data, never as a failure.
+//!
+//! Without `--live` it sends zero network requests: `gh --version` is a local
+//! process, everything else is read from disk. It never creates the database.
+//! `--live` adds one authenticated `GET /user` through the normal gateway
+//! (budget, shared quota, request log as usual). Exit code 1 when `problems`
+//! is non-empty, with the normal success-shaped envelope.
+
+use super::{quota, Context};
+use crate::render::{Exit, Report};
+use anyhow::Result;
+use clap::Args;
+use contrib_scout_core::config::{Config, TransportKind};
+use contrib_scout_core::store::Store;
+use contrib_scout_core::transport::gh::{Invocation, ProcessRunner, SystemRunner};
+use contrib_scout_core::transport::ApiRequest;
+use contrib_scout_core::ScoutError;
+use serde::Serialize;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[derive(Args, Debug)]
+#[command(
+    after_help = "data: {gh: {found, required, configured, path?, version?, error?}, auth: {checked, ok?, viewer?, detail?}, db: {path, exists, schema_version?, writable?, error?}, config: {path, exists, valid, error?}, tracked: {total, stale, never_synced}, quota: <as `quota`> | null, problems: [string]}.\nExit 0 when problems is empty, 1 otherwise. Without --live no network request is made and the database is not created."
+)]
+pub struct DoctorArgs {
+    /// Also check authentication with one `GET /user` request (counts against budget and quota).
+    #[arg(long)]
+    pub live: bool,
+}
+
+/// Upper bound for `gh --version`.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Default, Serialize)]
+struct GhCheck {
+    found: bool,
+    /// gh is needed: the gh transport, or the HTTP transport without
+    /// `GH_TOKEN` / `GITHUB_TOKEN` (it then asks `gh auth token`).
+    required: bool,
+    /// `gh_path` from the configuration.
+    configured: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct AuthCheck {
+    /// A live `GET /user` was sent (`--live`).
+    checked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ok: Option<bool>,
+    /// The authenticated login.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    viewer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct DbCheck {
+    path: Option<PathBuf>,
+    exists: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schema_version: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    writable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct ConfigCheck {
+    path: Option<PathBuf>,
+    exists: bool,
+    valid: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct TrackedCheck {
+    total: usize,
+    /// Includes never-synced ones: a scheduled sync would refresh them.
+    stale: usize,
+    never_synced: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct Doctor {
+    gh: GhCheck,
+    auth: AuthCheck,
+    db: DbCheck,
+    config: ConfigCheck,
+    tracked: TrackedCheck,
+    quota: Value,
+    problems: Vec<String>,
+}
+
+pub fn run(ctx: &mut Context<'_>, args: &DoctorArgs) -> Result<Report> {
+    let mut problems = Vec::new();
+    let (config_check, config) = check_config(ctx);
+    if let Some(error) = &config_check.error {
+        problems.push(format!("config file is invalid: {error}"));
+    }
+    let config = config.unwrap_or_default();
+
+    let gh = check_gh(&config);
+    if gh.required && !gh.found {
+        problems.push(format!(
+            "gh executable not found ({:?}): install the GitHub CLI or set gh_path",
+            gh.configured
+        ));
+    } else if gh.required && gh.version.is_none() {
+        problems.push(format!(
+            "gh --version failed: {}",
+            gh.error.as_deref().unwrap_or("no output")
+        ));
+    }
+
+    // Before the database check: `--live` builds the gateway, which opens
+    // (and if needed creates) the database like every networked command.
+    let mut requests = (0, 0);
+    let auth = if args.live {
+        live_auth(ctx, &config_check, &gh, &mut requests)
+    } else {
+        AuthCheck::default()
+    };
+    if auth.checked && auth.ok != Some(true) {
+        problems.push(format!(
+            "GitHub authentication check failed: {}",
+            auth.detail.as_deref().unwrap_or("unknown error")
+        ));
+    }
+
+    let (db, store) = check_db(ctx);
+    if let Some(error) = &db.error {
+        problems.push(format!("database: {error}"));
+    }
+    if db.writable == Some(false) {
+        problems.push("database is not writable".into());
+    }
+
+    let mut tracked = TrackedCheck::default();
+    let mut quota_data = Value::Null;
+    let mut quota_snapshots = Vec::new();
+    if let Some(store) = &store {
+        match store.tracked_status(ctx.now, config.ttls().issue_index) {
+            Ok(status) => {
+                tracked.total = status.len();
+                tracked.stale = status.iter().filter(|s| s.stale).count();
+                tracked.never_synced = status.iter().filter(|s| s.never_synced()).count();
+            }
+            Err(error) => problems.push(format!("cannot read tracked repositories: {error:#}")),
+        }
+        if config_check.valid {
+            match quota::run(ctx) {
+                Ok(report) => {
+                    quota_data = report.data;
+                    quota_snapshots = report.meta.quota;
+                }
+                Err(error) => problems.push(format!("cannot read quota: {error:#}")),
+            }
+        }
+    }
+
+    let doctor = Doctor {
+        gh,
+        auth,
+        db,
+        config: config_check,
+        tracked,
+        quota: quota_data,
+        problems,
+    };
+    let human = human_lines(&doctor, &quota_snapshots);
+    let exit = if doctor.problems.is_empty() {
+        Exit::Ok
+    } else {
+        Exit::Problems
+    };
+    let mut report = Report::new(serde_json::to_value(&doctor)?).human(human);
+    report.exit = exit;
+    report.meta.quota = quota_snapshots;
+    report.meta.requests = requests.0;
+    report.meta.served_304 = requests.1;
+    Ok(report)
+}
+
+fn check_config(ctx: &Context<'_>) -> (ConfigCheck, Option<Config>) {
+    let file = match ctx.config_file() {
+        Ok(file) => file,
+        Err(error) => {
+            let check = ConfigCheck {
+                error: Some(format!("{error:#}")),
+                ..ConfigCheck::default()
+            };
+            return (check, None);
+        }
+    };
+    let mut check = ConfigCheck {
+        path: Some(file.path().to_owned()),
+        exists: file.path().is_file(),
+        ..ConfigCheck::default()
+    };
+    match file.load() {
+        Ok(config) => {
+            check.valid = true;
+            (check, Some(config))
+        }
+        Err(error) => {
+            check.error = Some(format!("{error:#}"));
+            (check, None)
+        }
+    }
+}
+
+fn check_gh(config: &Config) -> GhCheck {
+    let token_in_env = ["GH_TOKEN", "GITHUB_TOKEN"]
+        .iter()
+        .any(|key| std::env::var(key).is_ok_and(|v| !v.trim().is_empty()));
+    let mut check = GhCheck {
+        required: config.transport == TransportKind::Gh || !token_in_env,
+        configured: config.gh_path.clone(),
+        path: locate(&config.gh_path),
+        ..GhCheck::default()
+    };
+    let invocation = Invocation {
+        program: PathBuf::from(&config.gh_path),
+        args: vec!["--version".into()],
+        env: vec![("GH_PROMPT_DISABLED".into(), "1".into())],
+        env_remove: Vec::new(),
+        stdin: None,
+        timeout: VERSION_TIMEOUT,
+    };
+    match SystemRunner.run(&invocation) {
+        Ok(output) => {
+            check.found = true;
+            let text = String::from_utf8_lossy(&output.stdout);
+            let first = text.lines().map(str::trim).find(|l| !l.is_empty());
+            if output.success() && first.is_some() {
+                check.version = first.map(str::to_owned);
+            } else {
+                check.error = Some(match output.exit_code {
+                    Some(code) => format!("gh --version exited with code {code}"),
+                    None => "gh --version was terminated".into(),
+                });
+            }
+        }
+        Err(error) => {
+            check.path = None;
+            check.error = Some(error.to_string());
+        }
+    }
+    check
+}
+
+/// The executable `Command::new(program)` would start, if it can be found:
+/// `program` itself when it names a path, else the first match on `PATH`.
+fn locate(program: &str) -> Option<PathBuf> {
+    let path = Path::new(program);
+    if path.is_absolute() || path.components().count() > 1 {
+        return with_extensions(path).into_iter().find(|p| p.is_file());
+    }
+    let dirs = std::env::var_os("PATH")?;
+    std::env::split_paths(&dirs)
+        .flat_map(|dir| with_extensions(&dir.join(program)))
+        .find(|p| p.is_file())
+}
+
+/// On Windows a name without an extension also resolves to `name.exe`.
+fn with_extensions(path: &Path) -> Vec<PathBuf> {
+    let mut candidates = vec![path.to_owned()];
+    if cfg!(windows) && path.extension().is_none() {
+        candidates.insert(0, path.with_extension("exe"));
+    }
+    candidates
+}
+
+fn live_auth(
+    ctx: &Context<'_>,
+    config: &ConfigCheck,
+    gh: &GhCheck,
+    requests: &mut (u32, u32),
+) -> AuthCheck {
+    let skipped = |why: &str| AuthCheck {
+        detail: Some(format!("skipped: {why}")),
+        ..AuthCheck::default()
+    };
+    if ctx.cli.offline {
+        return skipped("--offline forbids the live check");
+    }
+    if !config.valid {
+        return skipped("the configuration file is invalid");
+    }
+    if gh.required && !gh.found {
+        return skipped("the gh executable was not found");
+    }
+    let mut auth = AuthCheck {
+        checked: true,
+        ok: Some(false),
+        ..AuthCheck::default()
+    };
+    let services = match ctx.services() {
+        Ok(services) => services,
+        Err(error) => {
+            auth.detail = Some(format!("{error:#}"));
+            return auth;
+        }
+    };
+    let result = services.gateway.send(&ApiRequest::get("/user"));
+    let metrics = services.gateway.metrics();
+    *requests = (metrics.requests, metrics.served_304);
+    match result {
+        Ok(response) if response.is_success() => {
+            let login = response
+                .json_body::<Value>()
+                .ok()
+                .and_then(|body| body.get("login").and_then(Value::as_str).map(str::to_owned));
+            match login {
+                Some(login) => {
+                    auth.ok = Some(true);
+                    auth.viewer = Some(login);
+                }
+                None => auth.detail = Some("GET /user returned no login".into()),
+            }
+        }
+        Ok(response) => {
+            auth.detail = Some(format!("GET /user returned HTTP {}", response.status));
+        }
+        Err(error) => {
+            auth.detail = Some(match ScoutError::find(&error) {
+                Some(ScoutError::HttpStatus { status: 401, .. }) => {
+                    "not authenticated (HTTP 401); ask the user to run `gh auth login`".into()
+                }
+                _ => format!("{error:#}"),
+            });
+        }
+    }
+    auth
+}
+
+/// Opens the database only if it already exists; never creates it.
+fn check_db(ctx: &Context<'_>) -> (DbCheck, Option<Store>) {
+    let path = match ctx.db_path() {
+        Ok(path) => path,
+        Err(error) => {
+            let check = DbCheck {
+                error: Some(format!("{error:#}")),
+                ..DbCheck::default()
+            };
+            return (check, None);
+        }
+    };
+    let mut check = DbCheck {
+        exists: path.is_file(),
+        path: Some(path.clone()),
+        ..DbCheck::default()
+    };
+    if !check.exists {
+        if path.exists() {
+            check.error = Some(format!("{} exists but is not a file", path.display()));
+        } else if let Some(blocker) = path
+            .ancestors()
+            .skip(1)
+            .find(|p| p.exists())
+            .filter(|p| !p.is_dir())
+        {
+            check.error = Some(format!(
+                "cannot create the database: {} is not a directory",
+                blocker.display()
+            ));
+        }
+        return (check, None);
+    }
+    let read_only = std::fs::metadata(&path).is_ok_and(|m| m.permissions().readonly());
+    match Store::open(&path) {
+        Ok(store) => {
+            check.writable = Some(!read_only);
+            match store.schema_version() {
+                Ok(version) => check.schema_version = Some(version),
+                Err(error) => check.error = Some(format!("{error:#}")),
+            }
+            (check, Some(store))
+        }
+        Err(error) => {
+            check.writable = (read_only).then_some(false);
+            check.error = Some(format!("cannot open {}: {error:#}", path.display()));
+            (check, None)
+        }
+    }
+}
+
+fn line(ok: Option<bool>, name: &str, text: impl AsRef<str>) -> String {
+    let tag = match ok {
+        Some(true) => "[ok]",
+        Some(false) => "[FAIL]",
+        None => "[--]",
+    };
+    format!("{tag:<6} {name}: {}", text.as_ref())
+}
+
+fn display(path: Option<&PathBuf>) -> String {
+    path.map_or_else(|| "-".into(), |p| p.display().to_string())
+}
+
+fn human_lines(
+    doctor: &Doctor,
+    quota: &[contrib_scout_core::coordinator::QuotaSnapshot],
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let gh = &doctor.gh;
+    lines.push(match (&gh.version, gh.found) {
+        (Some(version), _) => line(
+            Some(true),
+            "gh",
+            format!(
+                "{version} ({})",
+                gh.path
+                    .as_ref()
+                    .map_or_else(|| gh.configured.clone(), |p| p.display().to_string())
+            ),
+        ),
+        (None, _) if !gh.required => line(
+            None,
+            "gh",
+            "not usable, not needed (http transport with a token in the environment)",
+        ),
+        (None, true) => line(
+            Some(false),
+            "gh",
+            gh.error.as_deref().unwrap_or("gh --version failed"),
+        ),
+        (None, false) => line(
+            Some(false),
+            "gh",
+            format!(
+                "not found ({:?}); install the GitHub CLI or set gh_path",
+                gh.configured
+            ),
+        ),
+    });
+
+    let config = &doctor.config;
+    lines.push(match (&config.error, config.exists) {
+        (Some(error), _) => line(
+            Some(false),
+            "config",
+            format!("{}: {error}", display(config.path.as_ref())),
+        ),
+        (None, true) => line(Some(true), "config", display(config.path.as_ref())),
+        (None, false) => line(
+            Some(true),
+            "config",
+            format!("{} (not present; defaults)", display(config.path.as_ref())),
+        ),
+    });
+
+    let db = &doctor.db;
+    let db_path = display(db.path.as_ref());
+    lines.push(match (&db.error, db.exists, db.writable) {
+        (Some(error), _, _) => line(Some(false), "database", format!("{db_path}: {error}")),
+        (None, true, Some(false)) => {
+            line(Some(false), "database", format!("{db_path} (not writable)"))
+        }
+        (None, true, _) => line(
+            Some(true),
+            "database",
+            format!(
+                "{db_path} (schema {})",
+                db.schema_version.map_or("-".into(), |v| v.to_string())
+            ),
+        ),
+        (None, false, _) => line(
+            None,
+            "database",
+            format!("{db_path} (not created yet; created on first use)"),
+        ),
+    });
+
+    let auth = &doctor.auth;
+    lines.push(match (auth.checked, auth.ok, &auth.viewer) {
+        (true, Some(true), Some(viewer)) => {
+            line(Some(true), "auth", format!("authenticated as {viewer}"))
+        }
+        (true, _, _) => line(
+            Some(false),
+            "auth",
+            auth.detail
+                .as_deref()
+                .unwrap_or("authentication check failed"),
+        ),
+        (false, _, _) => line(
+            None,
+            "auth",
+            auth.detail
+                .as_deref()
+                .unwrap_or("not checked (run `contrib-scout doctor --live`)"),
+        ),
+    });
+
+    let tracked = &doctor.tracked;
+    lines.push(line(
+        Some(true),
+        "tracked",
+        format!(
+            "{} tracked, {} stale, {} never synced",
+            tracked.total, tracked.stale, tracked.never_synced
+        ),
+    ));
+
+    lines.push(if doctor.quota.is_null() {
+        line(None, "quota", "not read")
+    } else if quota.is_empty() {
+        line(Some(true), "quota", "no quota observed yet")
+    } else {
+        line(
+            Some(true),
+            "quota",
+            quota
+                .iter()
+                .map(|s| format!("{} {}/{}", s.resource.as_str(), s.remaining, s.limit))
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+    });
+
+    lines.push(String::new());
+    match doctor.problems.len() {
+        0 => lines.push("No problems found.".into()),
+        n => {
+            lines.push(format!("{n} problem{}:", if n == 1 { "" } else { "s" }));
+            lines.extend(doctor.problems.iter().map(|p| format!("  - {p}")));
+        }
+    }
+    lines
+}
