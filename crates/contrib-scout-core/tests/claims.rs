@@ -1,9 +1,11 @@
 //! Claim service: acquire, renew, release, list, expiry (§9).
 
+use chrono::Utc;
 use contrib_scout_core::claims::ClaimService;
 use contrib_scout_core::config::Config;
 use contrib_scout_core::coordinator::SqliteCoordinator;
-use contrib_scout_core::models::{ClaimOutcome, ClaimStatus};
+use contrib_scout_core::models::{Claim, ClaimOutcome, ClaimStatus};
+use contrib_scout_core::store::claims::Recovery;
 use contrib_scout_core::store::{SharedStore, Store};
 use contrib_scout_core::{AgentId, IssueRef, ScoutError};
 use std::sync::Arc;
@@ -305,6 +307,183 @@ fn submitted_claim_expires_after_its_lease() {
     let expired = normal.list_status(None, &ClaimStatus::Expired).unwrap();
     assert_eq!(expired.len(), 1);
     assert_eq!(expired[0].agent, agent("a1"));
+}
+
+#[test]
+fn lapsed_submission_is_only_the_latest_claim_of_the_same_agent() {
+    let store = Store::memory().unwrap().shared();
+    let normal = service(&store, DAY);
+    let lapsing = service(&store, Duration::ZERO);
+    let a1 = agent("a1");
+    assert!(normal.lapsed_submission(&issue(1), &a1).unwrap().is_none());
+
+    // Live (active, then submitted): not lapsed.
+    normal.acquire(&issue(1), &a1).unwrap();
+    assert!(normal.lapsed_submission(&issue(1), &a1).unwrap().is_none());
+    normal.submit(&issue(1), &a1, PR).unwrap();
+    assert!(normal.lapsed_submission(&issue(1), &a1).unwrap().is_none());
+
+    // Lapsed after `claim submit`: found, for that agent only, read-only.
+    lapsing.submit(&issue(1), &a1, PR).unwrap();
+    let lapsed = normal
+        .lapsed_submission(&issue(1), &a1)
+        .unwrap()
+        .expect("lapsed submission");
+    assert_eq!(lapsed.status, ClaimStatus::Expired);
+    assert_eq!(lapsed.pr_url.as_deref(), Some(PR));
+    assert!(normal
+        .lapsed_submission(&issue(1), &agent("a2"))
+        .unwrap()
+        .is_none());
+    assert!(normal.lapsed_submission(&issue(2), &a1).unwrap().is_none());
+
+    // A later claim by another agent hides it, even once that one lapses.
+    lapsing.acquire(&issue(1), &agent("a2")).unwrap();
+    assert!(normal.lapsed_submission(&issue(1), &a1).unwrap().is_none());
+
+    // A released submission is not a lapse.
+    normal.acquire(&issue(3), &a1).unwrap();
+    normal.submit(&issue(3), &a1, PR).unwrap();
+    assert!(normal.release(&issue(3), &a1).unwrap());
+    assert!(normal.lapsed_submission(&issue(3), &a1).unwrap().is_none());
+
+    // A lapsed claim that never recorded a PR is not a submission.
+    lapsing.acquire(&issue(4), &a1).unwrap();
+    assert!(normal.lapsed_submission(&issue(4), &a1).unwrap().is_none());
+}
+
+/// Every stored claim, in every effective status (to see that nothing was written).
+fn every_claim(claims: &ClaimService) -> Vec<contrib_scout_core::models::Claim> {
+    [
+        ClaimStatus::Active,
+        ClaimStatus::Submitted,
+        ClaimStatus::Released,
+        ClaimStatus::Expired,
+    ]
+    .iter()
+    .flat_map(|status| claims.list_status(None, status).unwrap())
+    .collect()
+}
+
+/// `agent` submits `pr` on `issue` and lets the lease lapse; returns that claim
+/// as `lapsed_submission` reads it.
+fn lapse(store: &SharedStore, issue: &IssueRef, agent: &AgentId, pr: &str) -> Claim {
+    let normal = service(store, DAY);
+    let lapsing = service(store, Duration::ZERO);
+    normal.acquire(issue, agent).unwrap();
+    lapsing.submit(issue, agent, pr).unwrap();
+    normal
+        .lapsed_submission(issue, agent)
+        .unwrap()
+        .expect("lapsed submission")
+}
+
+#[test]
+fn recover_restores_the_expected_lapsed_submission_in_one_write() {
+    let store = Store::memory().unwrap().shared();
+    let claims = service(&store, DAY);
+    let a1 = agent("a1");
+    let lapsed = lapse(&store, &issue(1), &a1, PR);
+
+    let Recovery::Recovered { claim } = claims.recover(&issue(1), &a1, &lapsed).unwrap() else {
+        panic!("expected a recovery")
+    };
+    assert_eq!(claim.status, ClaimStatus::Submitted);
+    assert_eq!(claim.pr_url.as_deref(), Some(PR));
+    assert!(claim.lease_until > Utc::now());
+    assert_eq!(claims.list(None).unwrap(), [claim]);
+
+    // A second attempt with the same (now superseded) identity writes nothing.
+    let before = every_claim(&claims);
+    assert!(matches!(
+        claims.recover(&issue(1), &a1, &lapsed).unwrap(),
+        Recovery::Held { .. }
+    ));
+    assert_eq!(every_claim(&claims), before);
+}
+
+#[test]
+fn recover_refuses_when_another_claim_came_in_between() {
+    let store = Store::memory().unwrap().shared();
+    let claims = service(&store, DAY);
+    let a1 = agent("a1");
+    let a2 = agent("a2");
+    let lapsed = lapse(&store, &issue(1), &a1, PR);
+
+    // Another agent takes and releases the issue after the lapse was read.
+    claims.acquire(&issue(1), &a2).unwrap();
+    assert!(claims.release(&issue(1), &a2).unwrap());
+    let before = every_claim(&claims);
+    assert_eq!(
+        claims.recover(&issue(1), &a1, &lapsed).unwrap(),
+        Recovery::Superseded
+    );
+    assert_eq!(every_claim(&claims), before, "nothing written");
+
+    // Another agent holds it now: reported as held, nothing written.
+    let lapsed = lapse(&store, &issue(2), &a1, PR);
+    claims.acquire(&issue(2), &a2).unwrap();
+    let before = every_claim(&claims);
+    let Recovery::Held { claim } = claims.recover(&issue(2), &a1, &lapsed).unwrap() else {
+        panic!("expected held")
+    };
+    assert_eq!(claim.agent, a2);
+    assert_eq!(every_claim(&claims), before);
+
+    // An identity that does not match the latest row (another agent's, a
+    // different PR, a still-live claim) is superseded too.
+    let lapsed = lapse(&store, &issue(3), &a1, PR);
+    for expected in [
+        Claim {
+            agent: a2.clone(),
+            ..lapsed.clone()
+        },
+        Claim {
+            pr_url: Some("https://github.com/a/b/pull/99".into()),
+            ..lapsed.clone()
+        },
+        Claim {
+            claimed_at: lapsed.claimed_at - chrono::TimeDelta::seconds(1),
+            ..lapsed.clone()
+        },
+        Claim {
+            pr_url: None,
+            ..lapsed.clone()
+        },
+    ] {
+        let before = every_claim(&claims);
+        assert_eq!(
+            claims.recover(&issue(3), &a1, &expected).unwrap(),
+            Recovery::Superseded,
+            "{expected:?}"
+        );
+        assert_eq!(every_claim(&claims), before);
+    }
+    // The caller must be the lapsed claim's agent.
+    assert_eq!(
+        claims.recover(&issue(3), &a2, &lapsed).unwrap(),
+        Recovery::Superseded
+    );
+}
+
+#[test]
+fn recover_never_rewrites_a_live_claim_of_the_same_agent() {
+    let store = Store::memory().unwrap().shared();
+    let claims = service(&store, DAY);
+    let a1 = agent("a1");
+    let lapsed = lapse(&store, &issue(1), &a1, PR);
+
+    // The same agent re-took the issue and submitted a newer PR meanwhile.
+    claims.acquire(&issue(1), &a1).unwrap();
+    let newer = claims
+        .submit(&issue(1), &a1, "https://github.com/a/b/pull/3")
+        .unwrap();
+    let before = every_claim(&claims);
+    let Recovery::Held { claim } = claims.recover(&issue(1), &a1, &lapsed).unwrap() else {
+        panic!("expected held")
+    };
+    assert_eq!(claim, newer, "pr_url and lease unchanged");
+    assert_eq!(every_claim(&claims), before);
 }
 
 #[test]

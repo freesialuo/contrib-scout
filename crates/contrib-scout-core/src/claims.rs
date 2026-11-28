@@ -4,10 +4,17 @@
 //! extends it; expired leases are released automatically (marked `expired` on
 //! the next write). `active` and `submitted` claims are both live: they hold
 //! the issue against other agents until released or lapsed.
+//!
+//! A submitted claim that lapsed while its PR was under review can be
+//! recovered: `gate start` does not count the agent's own open PR (the
+//! lapsed claim's `pr_url`, authored by the authenticated GitHub user) as
+//! `pr_exists`, re-acquires the claim and restores it to `submitted` with the
+//! same `pr_url` ([`ClaimService::lapsed_submission`]).
 
 use crate::coordinator::Coordinator;
 use crate::error::{Result, ScoutError};
 use crate::models::{AgentId, Claim, ClaimOutcome, ClaimStatus, IssueRef, RepoName};
+use crate::store::claims::Recovery;
 use crate::store::{SharedStore, Store};
 use chrono::{DateTime, TimeDelta, Utc};
 use std::sync::{Arc, MutexGuard, PoisonError};
@@ -103,6 +110,37 @@ impl ClaimService {
     /// The unexpired claim on `issue`, whoever holds it.
     pub fn active(&self, issue: &IssueRef) -> Result<Option<Claim>> {
         self.store().active_claim(issue, Utc::now())
+    }
+
+    /// `gate start` recovery: the claim `agent` recorded a PR on with `claim
+    /// submit` and then let lapse, when it is the most recent claim on
+    /// `issue` (no other claim, by anyone, came after it). A released claim,
+    /// a lapsed claim without a PR, or one superseded by another claim is not
+    /// returned. Read-only.
+    pub fn lapsed_submission(&self, issue: &IssueRef, agent: &AgentId) -> Result<Option<Claim>> {
+        Ok(self
+            .store()
+            .latest_claim(issue, Utc::now())?
+            .filter(|claim| {
+                &claim.agent == agent
+                    && claim.status == ClaimStatus::Expired
+                    && claim.pr_url.is_some()
+            }))
+    }
+
+    /// `gate start` recovery of `expected` (as [`ClaimService::lapsed_submission`]
+    /// returned it): re-validated and restored to `submitted` with its
+    /// `pr_url` in one transaction, or nothing is written; see
+    /// [`Store::recover_submitted_claim`].
+    pub fn recover(&self, issue: &IssueRef, agent: &AgentId, expected: &Claim) -> Result<Recovery> {
+        let now = Utc::now();
+        self.store().recover_submitted_claim(
+            issue,
+            agent,
+            expected,
+            now,
+            lease_end(now, self.lease),
+        )
     }
 
     /// `gate pr`: the unexpired claim held by `agent`, if any.
