@@ -14,7 +14,7 @@ dwave（`freesialuo/dwave`）已经验证过一套做法：本地 SQLite 共享�
 - 发现阶段可以用缓存；**开工前和提 PR 前必须看 GitHub 上的原始实时数据**。
 - 复用 `gh`。
 
-状态：设计已确认（2026-11-25）。v0.1.0 实现了最初确认的设计。之后在 main 上加入、尚未发布的部分（v0.2）：`doctor`、`claim submit`、`claim list --status`、`gate log`、`policy list`、`cache prune --gate-log-older-than`、`candidates` 的认领感知与 `--repo` / `--label`、`track list` 的同步状态、`sync` 刷新仓库元数据。§10 的命令列表描述的是 main。
+状态：设计已确认（2026-11-25）。v0.1.0 实现了最初确认的设计。之后在 main 上加入、尚未发布的部分（v0.2）：`doctor`、`claim submit`、`claim list --status`、`gate log`、`policy list`、`cache prune --gate-log-older-than`、`candidates` 的认领感知与 `--repo` / `--label`、`track list` 的同步状态、`sync` 刷新仓库元数据、跨进程共享的服务端退避（`rate_pauses`）、已离开仓库的 issue 的 `gone` 标记、`gate start` 恢复自己已提交 PR 的过期认领、`--ndjson` 对带记录列表的对象结果逐条输出。§10 的命令列表描述的是 main。
 
 目标是做到四点：发现阶段尽量不访问网络；关卡（gate）阶段一定访问网络，并且失败即拒绝（fail closed）；多个 Agent 共用同一份数据、同一份配额和同一张认领表；不另起服务。
 
@@ -192,10 +192,11 @@ struct IssueMark {
 - `issue_marks`：即 `IssueMark`，主键为 issue_ref；`verdict` 建索引
 - `issue_mark_history`：每次 mark、unmark 追加一行
 - `repo_activity`：外部 PR 合并率、首次回复中位时间、维护者最近活跃时间、样本量、`computed_at`
-- `issues`：仓库、编号、状态、标签、assignee、评论数、`updated_at`、`raw_json`、`fetched_at`（只存索引字段，正文按需拉取）
+- `issues`：仓库、编号、状态、标签、assignee、评论数、`updated_at`、`raw_json`、`fetched_at`（只存索引字段，正文按需拉取）。状态为 `open`、`closed` 或 `gone`：`gone` 表示详情读取确认该 issue 已离开仓库（404、410、被转移），或这个编号其实是 PR。行会保留，这样先前抓到的旧列表页不会把它重新写成 open；GitHub 之后再次列出它时会恢复
 - `sync_state`：每个仓库的 `since` 水位线、上次全量同步时间
 - `http_cache`：URL 键、etag、last_modified、状态码、正文、`fetched_at`（只缓存实际读过的内容）
 - `quota`：资源（core、search、graphql）、上限、剩余、重置时间、观测时间
+- `rate_pauses`（schema V3）：resource（主键）、blocked_until、status、set_at。GitHub 要求退避时每个资源至多一行，所有 Agent 共同遵守
 - `request_log`：时间、资源、agent_id，用于计算全局时间窗口预算，定期裁剪
 - `claims`：issue_ref、agent_id、claimed_at、lease_until、状态（active、released、expired、submitted）、branch、pr_url（schema V2）。active 和 submitted 都算有效认领，每个 issue 最多一条有效认领
 - `gate_log`：关卡类型、issue_ref、agent_id、结论、原因列表、证据快照、`as_of`
@@ -216,6 +217,8 @@ struct IssueMark {
 | 搜索结果 | 24 小时 | 只用于发现 |
 | **关卡读取** | **不使用 TTL（`Live`）** | 条件请求，304 视为实时确认 |
 
+缓存时间如果在未来（时钟后来被校正过），一律按已过期处理，不会被当作新鲜数据。
+
 **发现流水线（从便宜到贵，一旦淘汰就停止）**：
 搜索 → **查本地政策标记（零请求；标记为 Bans 的仓库直接排除，并在结果里注明）** → 仓库元数据（1 次请求，排除归档仓库和 fork）→ 活跃度指标 → issue 索引 → 本地打分。未标记的仓库照常列出，同时附 `unmarked` 提醒。
 
@@ -230,7 +233,7 @@ struct IssueMark {
 | issue 仍是 open | ✓ | ✓ |
 | issue 未被标为 Skip（否则 `blocked: issue_skipped`） | ✓ | ✓ |
 | 未被指派，或指派给我 | ✓ | ✓ |
-| timeline 中没有别人的关联 PR（cross-referenced / connected 事件），以及 GraphQL `closedByPullRequestsReferences`（Development 侧栏关联的 PR 可能不出现在 timeline 里） | ✓ | ✓（排除我自己的分支） |
+| timeline 中没有别人的关联 PR（cross-referenced / connected 事件），以及 GraphQL `closedByPullRequestsReferences`（Development 侧栏关联的 PR 可能不出现在 timeline 里） | ✓（恢复过期认领时排除我自己已提交的 PR，见 §9） | ✓（排除我自己的分支） |
 | 最近评论里没有人认领（启发式判断，只报告不裁决） | ✓ | ✓ |
 | 仓库未归档 | ✓ | ✓ |
 | 仓库或组织已有政策标记（没有标记则 `blocked: policy_unmarked`） | ✓ | ✓ |
@@ -243,6 +246,8 @@ struct IssueMark {
 
 结论分三档：`pass`；`blocked`（附原因，例如 `policy_unmarked`、`policy_bans`、`human_required`、`claimed_by_other`、`pr_exists`）；`error`（网络或配额问题，按失败即拒绝处理）。
 
+`issue show` 或关卡发现 issue 已离开仓库（HTTP 404/410/301，或被转移到另一个编号）时，错误为 `not_found`（退出码 1）并说明原因；该 issue 不再出现在 `candidates` 里，它的 issue 标记和历史保留。5xx、限流和网络失败不会移除任何东西。
+
 `GateReport` 包含**原始数据**：issue 正文、最近 N 条评论原文、timeline 中的 PR 链接、政策标记的提醒（note、证据摘录、永久链接），以及政策候选文件的当前原文。Agent 依据原文做判断，不依赖 CLI 的摘要。
 
 当标记里的 scope 包含 `pr_text` 或 `comments` 为 `HumanWritten` / `Forbidden`、`autonomous_agents: Forbidden`、`code: Forbidden`，或 requirements 含 `HumanWrittenDescription` / `HumanWrittenReplies` 时，`gate pr` 的结论是 `blocked: human_required`。`code: Forbidden`（立场不是 Bans 时）在 `gate start` 也给出 `blocked: human_required`，因为 AI Agent 根本不能写代码。skill 规定 Agent 遇到这个结论必须停下，把工作交给人。
@@ -251,8 +256,10 @@ struct IssueMark {
 
 - **只拉一次**：按缓存键（URL 或仓库加数据类型的哈希）加文件锁，沿用 dwave 的 `lock_scope` 做法。第二个进程等一小段时间，然后读第一个进程写入的结果。
 - **共享配额**：每个响应都把 `x-ratelimit-*` 头写入 `quota` 表。发请求前先 `reserve`：剩余低于保留阈值（默认 core 500、search 5）就拒绝，或者等到重置时间。`request_log` 再加一层全局上限，比如每小时 N 次、每分钟 M 次，所有 Agent 合计，用来防次级限流。
+- **共享服务端退避**：GitHub 要求某个 Agent 退避时（`Retry-After`、配额耗尽直到 `x-ratelimit-reset`、或没有任何头的 429 / 次级限流 403 之后的一分钟），退避截止时间按资源写入 `rate_pauses`，后来更短的退避不会缩短它。每个 Agent 在预留请求的同一个 IMMEDIATE 事务里读到它，并当作自己的退避处理：不超过 `max_retry_wait` 的等到结束，更长的立即以同样的 HTTP 错误失败且不发请求。精度为一秒、向上取整，较晚的截止时间总是生效，所以 Agent 可能比 GitHub 要求的多等至多一秒。超过当前时间 1 小时 5 分钟的值（时钟偏移或损坏的行）会被忽略并清除。`quota` 用 `blocked_until` / `blocked_status` 显示生效中的退避。
 - **认领租约**：`agent_id` 来自 `--agent` 参数或 `CONTRIB_SCOUT_AGENT` 环境变量；两者都没有时，需要 agent 的命令报用法错误。默认租约 48 小时，再次执行 `gate start` 或 `claim renew` 续租，过期自动释放。认领只在本机生效，不写到 GitHub。
 - **提交 PR 之后**：持有者执行 `claim submit <ref> --pr <URL>`，认领变为 `submitted`，租约重新计时，继续阻止其他 Agent；仍可续租、释放，到期照常失效（实时关卡本来就能看到关联的 PR）。
+- **恢复过期的已提交认领**：`submitted` 认领过期而 PR 仍然 open 时，`gate start` 可以恢复它。条件必须全部满足，否则仍然 `pr_exists`：issue 上没有有效认领；issue 上最近的一条认领属于同一个 agent、已过期、且带 `claim submit` 写入的 `pr_url`；关联 PR 的 URL 与它相同；两次实时读取都没有把该 PR 报告为非 open；PR 作者是当前认证的 GitHub 用户。通过时直接以 `submitted` 和原 `pr_url` 重新取得认领，并给出 `claim_recovered` 观察项。写入时会在事务内重新校验：读取之后如果有任何新的认领，就不写入并以 `pr_exists` 阻止。
 - **候选列表感知认领**：`candidates` 默认隐藏由其他 Agent 持有有效认领的 issue；没有 agent id 时隐藏所有被认领的 issue；自己的认领照常列出并附带 `claim: {agent, lease_until, status, pr_url?}`。结果里的 `excluded_claimed` 给出隐藏数量，`--include-claimed` 可以显示它们。
 - **计划任务**作为唯一的后台写入者：`contrib-scout sync --all-tracked` 定时运行。`sync` 在 issue 索引之后用 `Default` 刷新仓库元数据（不含活跃度指标；首次每仓库多 1 次请求，TTL 内为 0），供 `candidates` 的仓库分和 `--lang` 使用。Agent 平时用 `Default` 或 `Offline`，只有关卡阶段用 `Live`。
 
@@ -288,7 +295,7 @@ contrib-scout cache stats | prune [--older-than D] [--gate-log-older-than D]
 contrib-scout config get|set <key> [value]
 ```
 
-全局选项：`--json`、`--ndjson`、`--db`、`--config`、`--offline`、`--fresh`、`--max-requests`、`-v`、`--agent`、`--no-color`。带 `--json` 或 `--ndjson` 时，包括参数错误在内的所有失败都以 `error` 信封输出到 stdout。例外：`doctor` 发现问题时退出码为 1，但输出的仍是正常信封，问题列在 `data.problems` 里，没有 `error`。
+全局选项：`--json`、`--ndjson`、`--db`、`--config`、`--offline`、`--fresh`、`--max-requests`、`-v`、`--agent`、`--no-color`。`--ndjson` 每条记录输出一个信封：`data` 是顶层数组的命令逐元素输出；`data` 是带记录列表的对象的命令（`candidates`、`discover`、`sync`）先逐条输出记录，最后输出一个汇总信封（即 `--json` 的 data，但该列表为空，计数器如 `excluded_claimed` 保留）；空列表仍输出一个信封。带 `--json` 或 `--ndjson` 时，包括参数错误在内的所有失败都以 `error` 信封输出到 stdout。例外：`doctor` 发现问题时退出码为 1，但输出的仍是正常信封，问题列在 `data.problems` 里，没有 `error`。
 
 JSON 信封沿用 dwave 的格式：`{ "schema": "contrib-scout/v1", "meta": {as_of, requests, served_304, partial, warnings, quota, reminders}, "data": … }`。所有涉及仓库的命令都会填充 `meta.reminders`。
 

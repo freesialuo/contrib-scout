@@ -72,7 +72,7 @@ Every command that touches a repository returns `meta.reminders`. Read them befo
    ```sh
    contrib-scout --json --agent ID gate start 'owner/repo#123'
    ```
-   Exit `0` / `verdict: "pass"`: you now hold a local claim (lease, renew with `claim renew`). Read the returned raw data (`raw.issue` body, recent comments, linked PRs; `raw.policy_mark`; the policy file list) and `observations` yourself. Observations never block, but act on them: `comment_claim` means a comment looks like someone taking the issue (a phrase heuristic; read it and back off if they are on it), `approval_required` means `gate pr` will need `--approval-url`, `mark_review_due` means re-read the policy and re-mark. `requirements` previews what the PR must do.
+   Exit `0` / `verdict: "pass"`: you now hold a local claim (lease, renew with `claim renew`). Read the returned raw data (`raw.issue` body, recent comments, linked PRs; `raw.policy_mark`; the policy file list) and `observations` yourself. Observations never block, but act on them: `comment_claim` means a comment looks like someone taking the issue (a phrase heuristic; read it and back off if they are on it), `approval_required` means `gate pr` will need `--approval-url`, `mark_review_due` means re-read the policy and re-mark. `requirements` previews what the PR must do. `claim_recovered` means your claim had lapsed while your PR was under review and was restored to `submitted`; continue with `gate pr --branch`.
    Exit `20` / `verdict: "blocked"`: stop and act on `blocked_by`:
    - `policy_unmarked` → do step 2, then gate again.
    - `policy_bans` → drop the repository.
@@ -99,7 +99,7 @@ Every command that touches a repository returns `meta.reminders`. Read them befo
    ```sh
    contrib-scout --json --agent ID claim submit 'owner/repo#123' --pr https://github.com/owner/repo/pull/456
    ```
-   The claim becomes `submitted` and keeps the issue reserved for you while maintainers review; the lease restarts. Renew with `claim renew` before the lease runs out if review takes longer. Exit `1` with `error.code: "not_found"` means you no longer hold the claim (released or lapsed). You cannot take it back once your PR is linked to the issue, because `gate start` then blocks with `pr_exists`; tell the user instead of retrying. Exit `2` means the URL is not a github.com pull request URL.
+   The claim becomes `submitted` and keeps the issue reserved for you while maintainers review; the lease restarts. Renew with `claim renew` before the lease runs out if review takes longer. If a submitted claim lapses anyway while your PR is still open, `gate start` restores it (observation `claim_recovered`); this works only for the PR you recorded here, authored by the authenticated GitHub user, and only while nobody else has claimed the issue since. Exit `1` with `error.code: "not_found"` from `claim submit` means you do not hold a claim on the issue: if you never recorded the PR and it is already linked, `gate start` blocks with `pr_exists`, so tell the user instead of retrying. Exit `2` means the URL is not a github.com pull request URL.
 
 7. **Release what you will not finish:** `contrib-scout --json --agent ID claim release 'owner/repo#123'`, and leave a `skip` or `shortlist` mark with what you learned.
 
@@ -108,7 +108,8 @@ Every command that touches a repository returns `meta.reminders`. Read them befo
 - Prefer the cache. Use `--offline` for reads when the cached data is enough (`candidates` is always local). Never loop `--fresh`; use it once, only when you need data newer than its TTL.
 - Do not fetch `policy files` for every discovered repository — only for ones you intend to work on.
 - `meta.partial: true` or non-empty `meta.warnings` mean some data is stale or missing; say so instead of presenting results as complete.
-- Watch `meta.quota`. If quota is low or a command reports a quota error, stop making requests and continue from cache or later. Do not raise `--max-requests` repeatedly to push through.
+- `issue show` or a gate failing with `error.code: "not_found"` and a message that the issue no longer exists means it was deleted, transferred or converted; it is dropped from `candidates`. Pick another issue.
+- Watch `meta.quota`. In `quota` output, a non-null `blocked_until` on a resource means GitHub has asked all agents to pause it: do not retry that resource before then. If quota is low or a command reports a quota error, stop making requests and continue from cache or later. Do not raise `--max-requests` repeatedly to push through.
 - The scheduled `sync --all-tracked` refreshes the index; agents normally should not run broad syncs themselves. Use `track add owner/repo` to include a repository you care about; `track list` shows each one's `last_sync_at`, `open_issues` and `stale`. `sync` also stores the repository metadata that `candidates` needs for scoring and `--lang` (one extra request per repository on its first sync, none within the 7-day TTL).
 
 ## Other commands
