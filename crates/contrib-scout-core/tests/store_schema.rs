@@ -23,7 +23,10 @@ fn file_store_reopens_without_remigrating() {
     ));
     let path = dir.join("nested").join("scout.db");
     let first = Store::open(&path).unwrap();
-    assert_eq!(first.schema_version().unwrap(), 1);
+    assert_eq!(
+        first.schema_version().unwrap() as usize,
+        schema::MIGRATIONS.len()
+    );
     assert!(first.path().is_some());
     let guard = first
         .lock_scope("https://api.github.com/x", Duration::ZERO)
@@ -31,7 +34,10 @@ fn file_store_reopens_without_remigrating() {
     assert!(guard.is_some());
     // A second handle in the same process uses a separate file handle, so the lock is contended.
     let second = Store::open(&path).unwrap();
-    assert_eq!(second.schema_version().unwrap(), 1);
+    assert_eq!(
+        second.schema_version().unwrap() as usize,
+        schema::MIGRATIONS.len()
+    );
     assert!(second
         .lock_scope("https://api.github.com/x", Duration::from_millis(50))
         .unwrap()
@@ -83,4 +89,145 @@ fn scope_locks_share_a_fixed_pool_of_files() {
     assert!(other.lock_scope(&b, Duration::ZERO).unwrap().is_none());
     drop(held);
     assert!(other.lock_scope(&b, Duration::ZERO).unwrap().is_some());
+}
+
+fn temp_db(name: &str) -> std::path::PathBuf {
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "{name}-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("scout.db")
+}
+
+/// A database exactly as v0.1.0 left it: only [`schema::V1`] applied.
+fn v1_database(path: &std::path::Path, rows: &[(&str, &str, i64, &str)]) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(schema::V1).unwrap();
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('schema_version', '1')",
+        [],
+    )
+    .unwrap();
+    conn.pragma_update(None, "user_version", 1).unwrap();
+    for (issue, agent, lease_until, status) in rows {
+        conn.execute(
+            "INSERT INTO claims (issue_ref, agent_id, claimed_at, lease_until, status, branch, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'fix-1', ?3)",
+            rusqlite::params![issue, agent, lease_until - 3600, lease_until, status],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn v1_database_upgrades_in_place_and_keeps_claims() {
+    use contrib_scout_core::models::{ClaimOutcome, ClaimStatus};
+    let path = temp_db("v1-upgrade");
+    let now = chrono::Utc::now();
+    let live = now.timestamp() + 86_400;
+    v1_database(
+        &path,
+        &[
+            ("o/r#1", "a1", live, "active"),
+            ("o/r#2", "a2", now.timestamp() - 10, "released"),
+        ],
+    );
+
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 2);
+    let mut expected: Vec<String> = schema::TABLES.iter().map(|t| t.to_string()).collect();
+    expected.sort();
+    assert_eq!(store.tables().unwrap(), expected);
+
+    // The old claim reads as before; it has no PR.
+    let issue = "o/r#1".parse().unwrap();
+    let claim = store.active_claim(&issue, now).unwrap().unwrap();
+    assert_eq!(claim.agent.as_str(), "a1");
+    assert_eq!(claim.status, ClaimStatus::Active);
+    assert_eq!(claim.branch.as_deref(), Some("fix-1"));
+    assert_eq!(claim.pr_url, None);
+    assert_eq!(claim.lease_until.timestamp(), live);
+    assert_eq!(
+        store.claims(None, now).unwrap(),
+        std::slice::from_ref(&claim)
+    );
+    let released = store
+        .claims_by_status(None, &ClaimStatus::Released, now)
+        .unwrap();
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].agent.as_str(), "a2");
+
+    // The upgraded claim can be submitted, and still blocks another agent.
+    let agent = "a1".parse().unwrap();
+    let lease = now + chrono::TimeDelta::days(2);
+    let pr = "https://github.com/o/r/pull/3";
+    let submitted = store
+        .submit_claim(&issue, &agent, now, lease, pr)
+        .unwrap()
+        .unwrap();
+    assert_eq!(submitted.status, ClaimStatus::Submitted);
+    assert!(matches!(
+        store
+            .claim_issue(&issue, &"a2".parse().unwrap(), now, lease, None)
+            .unwrap(),
+        ClaimOutcome::HeldByOther { .. }
+    ));
+    drop(store);
+
+    // `meta` and `user_version` both record V2; reopening runs nothing again.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let meta: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(meta, "2");
+    // The widened unique index rejects a second live row, whatever its status.
+    for status in ["active", "submitted"] {
+        let error = conn
+            .execute(
+                "INSERT INTO claims (issue_ref, agent_id, claimed_at, lease_until, status, updated_at)
+                 VALUES ('O/R#1', 'a3', 0, ?1, ?2, 0)",
+                rusqlite::params![live, status],
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("UNIQUE"), "{status}: {error}");
+    }
+    drop(conn);
+    let reopened = Store::open(&path).unwrap();
+    assert_eq!(reopened.schema_version().unwrap(), 2);
+    assert_eq!(
+        reopened
+            .active_claim(&issue, now)
+            .unwrap()
+            .unwrap()
+            .pr_url
+            .as_deref(),
+        Some(pr)
+    );
+}
+
+#[test]
+fn newer_schema_is_rejected() {
+    let path = temp_db("newer-schema");
+    drop(Store::open(&path).unwrap());
+    let newer = schema::MIGRATIONS.len() + 1;
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.pragma_update(None, "user_version", newer as i64)
+        .unwrap();
+    drop(conn);
+    let error = Store::open(&path)
+        .err()
+        .expect("a newer schema must be refused");
+    assert!(
+        error.to_string().contains(&format!(
+            "database schema version {newer} is newer than supported version {}",
+            schema::MIGRATIONS.len()
+        )),
+        "{error:#}"
+    );
 }

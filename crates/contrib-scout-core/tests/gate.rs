@@ -1013,3 +1013,97 @@ fn helpers() {
     assert_eq!(pull_api_path("https://github.com/o/r/issues/12"), None);
     assert_eq!(pull_api_path("https://evil.example/o/r/pull/12"), None);
 }
+
+#[test]
+fn submitted_claim_blocks_other_agents_and_gate_pr_keeps_working() {
+    let h = harness();
+    put_mark(&h, |_| {});
+    assert_eq!(start(&h, &Spec::default(), "a1").verdict, GateVerdict::Pass);
+    let pr_url = "https://github.com/o/r/pull/9";
+    h.gate
+        .claims()
+        .submit(&issue_ref(), &agent("a1"), pr_url)
+        .unwrap();
+
+    // Another agent still gets the existing claimed-by-other reason.
+    let other = start(&h, &Spec::default(), "a2");
+    assert_eq!(reasons(&other), [BlockReason::ClaimedByOther]);
+    assert!(other.claim.is_none());
+    let other_pr = pr(&h, &Spec::default(), "a2", &PrOptions::default());
+    assert_eq!(reasons(&other_pr), [BlockReason::ClaimedByOther]);
+
+    // The holder's `gate pr` still finds the held claim, and keeps it submitted.
+    let mine = pr(&h, &Spec::default(), "a1", &branch("fix-7"));
+    assert_eq!(mine.verdict, GateVerdict::Pass, "{:?}", mine.blocked_by);
+    let claim = mine.claim.as_ref().expect("held claim");
+    assert_eq!(claim.status, ClaimStatus::Submitted);
+    assert_eq!(claim.pr_url.as_deref(), Some(pr_url));
+    assert_eq!(claim.branch.as_deref(), Some("fix-7"));
+
+    // A repeated `gate start` by the holder renews without un-submitting.
+    let again = start(&h, &Spec::default(), "a1");
+    assert_eq!(again.verdict, GateVerdict::Pass, "{:?}", again.blocked_by);
+    assert_eq!(again.claim.unwrap().status, ClaimStatus::Submitted);
+}
+
+#[test]
+fn gate_log_lists_newest_first_with_filter_limit_and_full() {
+    let h = harness();
+    put_mark(&h, |_| {});
+    start(&h, &Spec::default(), "a1");
+    start(&h, &Spec::default(), "a2");
+    pr(&h, &Spec::default(), "a1", &PrOptions::default());
+    h.fixture.expect_network_down("/user");
+    assert!(h.gate.start(&issue_ref(), &agent("a3")).is_err());
+    h.fixture.assert_drained();
+    let requests = h.fixture.request_count();
+
+    let entries = store(&h).gate_log(None, 20, false).unwrap();
+    let summary: Vec<_> = entries
+        .iter()
+        .map(|e| (e.kind.as_str(), e.agent.as_str(), e.verdict.as_str()))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("start", "a3", "error"),
+            ("pr", "a1", "pass"),
+            ("start", "a2", "blocked"),
+            ("start", "a1", "pass"),
+        ]
+    );
+    assert!(entries.windows(2).all(|w| w[0].id > w[1].id));
+    assert!(entries.iter().all(|e| e.issue == issue_ref()));
+    assert!(entries.iter().all(|e| e.report.is_none()));
+    assert_eq!(entries[2].reasons.len(), 1);
+    assert_eq!(entries[2].reasons[0].reason, BlockReason::ClaimedByOther);
+    assert!(entries[0].error.as_deref().unwrap().contains("network"));
+    assert_eq!(entries[1].error, None);
+
+    // Limit keeps the newest; the filter matches the issue case-insensitively.
+    let newest = store(&h).gate_log(None, 2, false).unwrap();
+    assert_eq!(newest, entries[..2]);
+    let upper: IssueRef = "O/R#7".parse().unwrap();
+    assert_eq!(
+        store(&h).gate_log(Some(&upper), 20, false).unwrap(),
+        entries
+    );
+    let elsewhere: IssueRef = "o/r#8".parse().unwrap();
+    assert!(store(&h)
+        .gate_log(Some(&elsewhere), 20, false)
+        .unwrap()
+        .is_empty());
+
+    // `full` adds the stored snapshot: the whole report.
+    let full = store(&h).gate_log(None, 20, true).unwrap();
+    let logged = store(&h).gate_reports(None).unwrap();
+    for (entry, report) in full.iter().zip(logged.iter().rev()) {
+        let snapshot: GateReport =
+            serde_json::from_value(entry.report.clone().expect("snapshot")).unwrap();
+        assert_eq!(&snapshot, report);
+        // The listed `as_of` is the indexed column (whole seconds).
+        assert_eq!(entry.as_of.timestamp(), report.as_of.timestamp());
+    }
+    // Reading the log sends nothing.
+    assert_eq!(h.fixture.request_count(), requests);
+}

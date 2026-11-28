@@ -56,7 +56,8 @@ pub struct PruneStats {
 /// `(table, DELETE statement)` run by [`Store::prune`]; `?1` is the cutoff.
 ///
 /// Not pruned: `policy_marks`, `policy_mark_history`, `tracked_repos`, `gate_log`
-/// (audit trails; `gate_log` only on request, see [`Store::prune_gate_log`]), active claims, and `issues` / `sync_state` (deleting indexed
+/// (audit trails; `gate_log` only on request, see [`Store::prune_gate_log`]),
+/// live (active or submitted) claims, and `issues` / `sync_state` (deleting indexed
 /// issues behind an incremental `since` watermark would silently lose them).
 const PRUNE: &[(&str, &str)] = &[
     ("http_cache", "DELETE FROM http_cache WHERE fetched_at < ?1"),
@@ -84,7 +85,7 @@ const PRUNE: &[(&str, &str)] = &[
     ("repos", "DELETE FROM repos WHERE fetched_at < ?1"),
     (
         "claims",
-        "DELETE FROM claims WHERE status <> 'active' AND updated_at < ?1",
+        "DELETE FROM claims WHERE status NOT IN ('active', 'submitted') AND updated_at < ?1",
     ),
 ];
 
@@ -253,7 +254,8 @@ impl Store {
     }
 
     /// Deletes cached data fetched before `older_than`. Never touches
-    /// `policy_marks`, `policy_mark_history`, active claims, or `tracked_repos`.
+    /// `policy_marks`, `policy_mark_history`, live (active or submitted)
+    /// claims, or `tracked_repos`.
     /// See `PRUNE` for exactly which tables are pruned.
     pub fn prune(&mut self, older_than: DateTime<Utc>) -> Result<PruneStats> {
         let cutoff = older_than.timestamp();
