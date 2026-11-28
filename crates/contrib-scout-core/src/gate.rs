@@ -24,7 +24,7 @@
 //! or quota failure ⇒ `Err` (the CLI exits 1); the attempt is still written to
 //! `gate_log` with verdict `error`. Nothing falls back to the cache.
 
-use crate::claims::ClaimService;
+use crate::claims::{canonical_pr_url, ClaimService};
 use crate::config::Config;
 use crate::coordinator::Coordinator;
 use crate::error::{Result, ScoutError};
@@ -33,7 +33,7 @@ use crate::gateway::Gateway;
 use crate::index::{GitHubIndexer, IssueIndexer};
 use crate::issue_marks::{IssueMarkStatus, IssueVerdict};
 use crate::models::{
-    normalize_label, AgentId, BlockReason, Claim, ClaimOutcome, GateFinding, GateKind,
+    normalize_label, AgentId, BlockReason, Claim, ClaimOutcome, ClaimStatus, GateFinding, GateKind,
     GateObservation, GateRaw, GateReport, GateVerdict, IssueDetail, IssueRef, IssueState, LinkedPr,
     ObservationKind, ObservationSeverity, PolicyFile, PolicyMark, RepoName, RepoProfile,
     Requirement, Restriction, Stance,
@@ -122,6 +122,11 @@ pub struct GateInputs {
     pub issue_mark: Option<IssueMarkStatus>,
     /// The live (active or submitted) claim on the issue, whoever holds it (before any acquire).
     pub claim: Option<Claim>,
+    /// `gate start` with no live claim: the agent's own lapsed `claim submit`
+    /// claim, when it is the most recent claim on the issue
+    /// ([`ClaimService::lapsed_submission`]). Its `pr_url` is the one linked
+    /// PR that may be recovered instead of blocking with `pr_exists`.
+    pub lapsed_submission: Option<Claim>,
 }
 
 /// `pass` with no findings, else `blocked`.
@@ -214,6 +219,45 @@ fn same_login(a: Option<&str>, viewer: &str) -> bool {
 /// Closed-unmerged PRs do not block; open, merged, or unknown state does (fail closed).
 fn pr_blocks(pr: &LinkedPr) -> bool {
     pr.state.as_deref() != Some("closed")
+}
+
+/// Whether two PR URLs name the same pull request: both canonicalise as
+/// `claim submit` does ([`canonical_pr_url`]) and match, ignoring the case of
+/// owner and repository (GitHub treats them case-insensitively).
+fn same_pr_url(a: &str, b: &str) -> bool {
+    match (canonical_pr_url(a), canonical_pr_url(b)) {
+        (Ok(a), Ok(b)) => a.eq_ignore_ascii_case(&b),
+        _ => false,
+    }
+}
+
+/// `gate start` claim recovery (§9): whether `pr` is demonstrably the
+/// caller's own submitted PR, so it does not block with `pr_exists`. All of:
+/// no live claim on the issue; `lapsed` is the caller's own lapsed claim that
+/// recorded a PR with `claim submit` (the most recent claim on the issue); the
+/// PR is open; its URL equals that `pr_url`; and its author is the
+/// authenticated GitHub user. Anything unknown fails closed.
+fn is_recoverable_pr(
+    kind: GateKind,
+    live_claim: Option<&Claim>,
+    lapsed: Option<&Claim>,
+    agent: &AgentId,
+    viewer: &str,
+    pr: &LinkedPr,
+) -> bool {
+    let Some(lapsed) = lapsed else {
+        return false;
+    };
+    kind == GateKind::Start
+        && live_claim.is_none()
+        && &lapsed.agent == agent
+        && lapsed.status == ClaimStatus::Expired
+        && pr.state.as_deref() == Some("open")
+        && same_login(pr.author.as_deref(), viewer)
+        && lapsed
+            .pr_url
+            .as_deref()
+            .is_some_and(|url| same_pr_url(&pr.url, url))
 }
 
 fn observe(
@@ -373,6 +417,23 @@ pub fn evaluate(
                     "your own PR from branch {} is excluded",
                     pr.head_ref.as_deref().unwrap_or_default()
                 ),
+                Some(pr.url.clone()),
+            ));
+            continue;
+        }
+        if is_recoverable_pr(
+            kind,
+            inputs.claim.as_ref(),
+            inputs.lapsed_submission.as_ref(),
+            agent,
+            &viewer,
+            pr,
+        ) {
+            observations.push(observe(
+                ObservationKind::OwnPrExcluded,
+                ObservationSeverity::Info,
+                "your own PR, recorded with `claim submit` on your lapsed claim, is excluded"
+                    .into(),
                 Some(pr.url.clone()),
             ));
             continue;
@@ -697,9 +758,13 @@ fn merge_linked_prs(detail: Live<IssueDetail>, closing: Live<Vec<LinkedPr>>) -> 
                 }
                 // Fail closed: a blocking GraphQL state (merged, open) beats
                 // a timeline `closed` that may predate the merge.
+                // A GraphQL `merged` also beats a timeline `open` (merged is
+                // final), so the own-PR recovery never takes a merged PR as open.
                 let reopened_or_merged = pr.state.as_deref().is_some_and(|s| s != "closed");
+                let merged = pr.state.as_deref() == Some("merged");
                 if known.state.is_none()
                     || (known.state.as_deref() == Some("closed") && reopened_or_merged)
+                    || (known.state.as_deref() == Some("open") && merged)
                 {
                     known.state = pr.state;
                 }
@@ -813,6 +878,7 @@ impl LiveGatekeeper {
         &self,
         kind: GateKind,
         issue: &IssueRef,
+        agent: &AgentId,
         options: &PrOptions,
         now: DateTime<Utc>,
     ) -> Result<GateInputs> {
@@ -851,6 +917,11 @@ impl LiveGatekeeper {
             )
         };
         let claim = self.claims.active(issue)?;
+        let lapsed_submission = if kind == GateKind::Start && claim.is_none() {
+            self.claims.lapsed_submission(issue, agent)?
+        } else {
+            None
+        };
         Ok(GateInputs {
             viewer,
             issue: detail,
@@ -860,30 +931,71 @@ impl LiveGatekeeper {
             mark,
             issue_mark,
             claim,
+            lapsed_submission,
         })
     }
 
-    /// Acquires the claim on a passing `start`; records the branch on a passing `pr`.
+    /// Acquires the claim on a passing `start` (restoring a recovered
+    /// submission, see [`is_recoverable_pr`]); records the branch on a passing `pr`.
     fn settle_claim(
         &self,
         report: &mut GateReport,
         issue: &IssueRef,
         agent: &AgentId,
         options: &PrOptions,
+        lapsed: Option<&Claim>,
     ) -> Result<()> {
         if report.verdict != GateVerdict::Pass {
             return Ok(());
         }
         match report.kind {
-            GateKind::Start => match self.claims.acquire(issue, agent)? {
-                ClaimOutcome::Acquired { claim } | ClaimOutcome::Renewed { claim } => {
-                    report.claim = Some(claim);
+            GateKind::Start => {
+                // The same decision `evaluate` made: a linked PR was
+                // excluded as this agent's own lapsed submission.
+                let viewer = report.viewer.as_deref().unwrap_or_default();
+                let recovered = lapsed.and_then(|lapsed| {
+                    let prs = &report.raw.issue.as_ref()?.linked_prs;
+                    prs.iter()
+                        .any(|pr| {
+                            is_recoverable_pr(
+                                GateKind::Start,
+                                None,
+                                Some(lapsed),
+                                agent,
+                                viewer,
+                                pr,
+                            )
+                        })
+                        .then(|| lapsed.pr_url.clone())
+                        .flatten()
+                });
+                // Recovery acquires straight into `submitted` in one
+                // transaction, so no `active` claim without its PR is left.
+                let outcome = match &recovered {
+                    Some(pr_url) => self.claims.recover(issue, agent, pr_url)?,
+                    None => self.claims.acquire(issue, agent)?,
+                };
+                match outcome {
+                    ClaimOutcome::Acquired { claim } | ClaimOutcome::Renewed { claim } => {
+                        if recovered.is_some() {
+                            report.observations.push(observe(
+                                ObservationKind::ClaimRecovered,
+                                ObservationSeverity::Info,
+                                format!(
+                                    "your claim lapsed while your PR was open; it was re-acquired and restored to submitted (lease until {})",
+                                    claim.lease_until.to_rfc3339()
+                                ),
+                                claim.pr_url.clone(),
+                            ));
+                        }
+                        report.claim = Some(claim);
+                    }
+                    ClaimOutcome::HeldByOther { claim } => {
+                        report.blocked_by.push(claimed_by_other(&claim));
+                        report.verdict = GateVerdict::Blocked;
+                    }
                 }
-                ClaimOutcome::HeldByOther { claim } => {
-                    report.blocked_by.push(claimed_by_other(&claim));
-                    report.verdict = GateVerdict::Blocked;
-                }
-            },
+            }
             GateKind::Pr => {
                 if let Some(branch) = &options.branch {
                     report.claim = Some(self.claims.record_branch(issue, agent, branch)?);
@@ -901,11 +1013,14 @@ impl LiveGatekeeper {
         options: &PrOptions,
     ) -> Result<GateReport> {
         let now = Utc::now();
-        let result = self.gather(kind, issue, options, now).and_then(|inputs| {
-            let mut report = evaluate(kind, issue, agent, options, inputs, now);
-            self.settle_claim(&mut report, issue, agent, options)?;
-            Ok(report)
-        });
+        let result = self
+            .gather(kind, issue, agent, options, now)
+            .and_then(|inputs| {
+                let lapsed = inputs.lapsed_submission.clone();
+                let mut report = evaluate(kind, issue, agent, options, inputs, now);
+                self.settle_claim(&mut report, issue, agent, options, lapsed.as_ref())?;
+                Ok(report)
+            });
         match result {
             Ok(report) => {
                 self.store().log_gate(&report)?;

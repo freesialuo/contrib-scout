@@ -201,6 +201,78 @@ impl Store {
         Ok(claim)
     }
 
+    /// `gate start` claim recovery: acquires (or renews) `agent`'s claim on
+    /// `issue` directly as `submitted` with `pr_url` and the lease set to
+    /// `lease_until`, in one IMMEDIATE transaction, so a failure never
+    /// leaves an `active` claim without its PR. Another agent's live claim
+    /// is reported as [`ClaimOutcome::HeldByOther`] and nothing is written.
+    pub fn recover_submitted_claim(
+        &mut self,
+        issue: &IssueRef,
+        agent: &AgentId,
+        now: DateTime<Utc>,
+        lease_until: DateTime<Utc>,
+        pr_url: &str,
+    ) -> Result<ClaimOutcome> {
+        let issue_ref = issue.to_string();
+        let now_s = now.timestamp();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        expire_stale(&tx, now_s)?;
+        let current = tx
+            .query_row(
+                &format!(
+                    "SELECT {CLAIM_COLUMNS}, id FROM claims WHERE issue_ref = ?1 AND status IN {LIVE}"
+                ),
+                params![issue_ref],
+                |row| Ok((claim_from_row(row)?, row.get::<_, i64>(7)?)),
+            )
+            .optional()?;
+        let (id, renewed) = match current {
+            Some((row, id)) if row.agent == agent.as_str() => {
+                tx.execute(
+                    "UPDATE claims SET status = 'submitted', pr_url = ?2, lease_until = ?3, updated_at = ?4
+                     WHERE id = ?1",
+                    params![id, pr_url, lease_until.timestamp(), now_s],
+                )?;
+                (id, true)
+            }
+            Some((row, _)) => {
+                let claim = row.into_claim()?;
+                tx.commit()?;
+                return Ok(ClaimOutcome::HeldByOther { claim });
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO claims (issue_ref, agent_id, claimed_at, lease_until, status, pr_url, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 'submitted', ?5, ?3)",
+                    params![
+                        issue_ref,
+                        agent.as_str(),
+                        now_s,
+                        lease_until.timestamp(),
+                        pr_url
+                    ],
+                )?;
+                (tx.last_insert_rowid(), false)
+            }
+        };
+        let claim = tx
+            .query_row(
+                &format!("SELECT {CLAIM_COLUMNS} FROM claims WHERE id = ?1"),
+                params![id],
+                claim_from_row,
+            )?
+            .into_claim()?;
+        tx.commit()?;
+        Ok(if renewed {
+            ClaimOutcome::Renewed { claim }
+        } else {
+            ClaimOutcome::Acquired { claim }
+        })
+    }
+
     /// Releases `agent`'s live (active or submitted) claim. Returns false if it
     /// held none. An already expired lease counts as not held (it is marked expired).
     pub fn release_claim(
@@ -294,6 +366,27 @@ impl Store {
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter().map(ClaimRow::into_claim).collect()
+    }
+
+    /// The most recent claim on `issue` (largest id), whoever held it, with
+    /// its effective status at `now` (a lapsed live lease counts as
+    /// `expired`, as in [`Store::claims_by_status`]). Read-only.
+    pub fn latest_claim(&self, issue: &IssueRef, now: DateTime<Utc>) -> Result<Option<Claim>> {
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT issue_ref, agent_id, claimed_at, lease_until,
+                            CASE WHEN status IN {LIVE} AND lease_until <= ?2 THEN 'expired'
+                                 ELSE status END,
+                            branch, pr_url
+                     FROM claims WHERE issue_ref = ?1 ORDER BY id DESC LIMIT 1"
+                ),
+                params![issue.to_string(), now.timestamp()],
+                claim_from_row,
+            )
+            .optional()?
+            .map(ClaimRow::into_claim)
+            .transpose()
     }
 
     /// Marks live leases past `lease_until` as expired; returns how many.

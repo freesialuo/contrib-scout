@@ -308,6 +308,88 @@ fn submitted_claim_expires_after_its_lease() {
 }
 
 #[test]
+fn lapsed_submission_is_only_the_latest_claim_of_the_same_agent() {
+    let store = Store::memory().unwrap().shared();
+    let normal = service(&store, DAY);
+    let lapsing = service(&store, Duration::ZERO);
+    let a1 = agent("a1");
+    assert!(normal.lapsed_submission(&issue(1), &a1).unwrap().is_none());
+
+    // Live (active, then submitted): not lapsed.
+    normal.acquire(&issue(1), &a1).unwrap();
+    assert!(normal.lapsed_submission(&issue(1), &a1).unwrap().is_none());
+    normal.submit(&issue(1), &a1, PR).unwrap();
+    assert!(normal.lapsed_submission(&issue(1), &a1).unwrap().is_none());
+
+    // Lapsed after `claim submit`: found, for that agent only, read-only.
+    lapsing.submit(&issue(1), &a1, PR).unwrap();
+    let lapsed = normal
+        .lapsed_submission(&issue(1), &a1)
+        .unwrap()
+        .expect("lapsed submission");
+    assert_eq!(lapsed.status, ClaimStatus::Expired);
+    assert_eq!(lapsed.pr_url.as_deref(), Some(PR));
+    assert!(normal
+        .lapsed_submission(&issue(1), &agent("a2"))
+        .unwrap()
+        .is_none());
+    assert!(normal.lapsed_submission(&issue(2), &a1).unwrap().is_none());
+
+    // A later claim by another agent hides it, even once that one lapses.
+    lapsing.acquire(&issue(1), &agent("a2")).unwrap();
+    assert!(normal.lapsed_submission(&issue(1), &a1).unwrap().is_none());
+
+    // A released submission is not a lapse.
+    normal.acquire(&issue(3), &a1).unwrap();
+    normal.submit(&issue(3), &a1, PR).unwrap();
+    assert!(normal.release(&issue(3), &a1).unwrap());
+    assert!(normal.lapsed_submission(&issue(3), &a1).unwrap().is_none());
+
+    // A lapsed claim that never recorded a PR is not a submission.
+    lapsing.acquire(&issue(4), &a1).unwrap();
+    assert!(normal.lapsed_submission(&issue(4), &a1).unwrap().is_none());
+}
+
+#[test]
+fn recover_acquires_straight_into_submitted() {
+    let store = Store::memory().unwrap().shared();
+    let claims = service(&store, DAY);
+    let a1 = agent("a1");
+
+    // No live claim: one new submitted row with the canonical PR.
+    let ClaimOutcome::Acquired { claim } = claims
+        .recover(&issue(1), &a1, &format!("{PR}/files"))
+        .unwrap()
+    else {
+        panic!("expected a new claim")
+    };
+    assert_eq!(claim.status, ClaimStatus::Submitted);
+    assert_eq!(claim.pr_url.as_deref(), Some(PR));
+    assert_eq!(claims.list(None).unwrap(), [claim]);
+
+    // Held by the same agent: renewed, still submitted.
+    claims.acquire(&issue(2), &a1).unwrap();
+    let ClaimOutcome::Renewed { claim } = claims.recover(&issue(2), &a1, PR).unwrap() else {
+        panic!("expected a renewal")
+    };
+    assert_eq!(claim.status, ClaimStatus::Submitted);
+    assert_eq!(claim.pr_url.as_deref(), Some(PR));
+
+    // Held by another agent: reported, nothing written.
+    claims.acquire(&issue(3), &agent("a2")).unwrap();
+    let before = claims.list(None).unwrap();
+    assert!(matches!(
+        claims.recover(&issue(3), &a1, PR).unwrap(),
+        ClaimOutcome::HeldByOther { .. }
+    ));
+    assert_eq!(claims.list(None).unwrap(), before);
+
+    // An invalid PR URL is a usage error.
+    assert!(claims.recover(&issue(4), &a1, "not a url").is_err());
+    assert!(claims.held_by(&issue(4), &a1).unwrap().is_none());
+}
+
+#[test]
 fn list_by_status() {
     let store = Store::memory().unwrap().shared();
     let claims = service(&store, DAY);
