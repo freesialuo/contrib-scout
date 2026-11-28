@@ -26,9 +26,10 @@
 //!   ([`Reservation::pause`]) and the agent treats it exactly like one it
 //!   received itself — waits up to `max_retry_wait`, fails fast with the same
 //!   [`ScoutError::HttpStatus`] beyond that, and never sends meanwhile. The
-//!   store keeps the pause at one-second resolution (rounded up), so a peer's
-//!   pause may run up to a second past `max_retry_wait` and still be waited
-//!   out; it bounds it by [`crate::coordinator::MAX_SHARED_PAUSE`].
+//!   store keeps the pause at one-second resolution (rounded up), so a pause
+//!   read back from it may run up to a second past `max_retry_wait` and still
+//!   be waited out; the later deadline always wins. The store bounds pauses by
+//!   [`crate::coordinator::MAX_SHARED_PAUSE`].
 //!   Transport errors ([`ScoutError::NetworkUnavailable`], e.g. timeouts) are
 //!   retried too.
 //! - A full all-agent *per-minute* window gets one bounded wait
@@ -785,12 +786,13 @@ impl Gateway {
         Ok(())
     }
 
-    /// Adopts a shared pause read with a reservation. The store keeps whole
-    /// seconds rounded up, so a stored pause ending less than a second after
-    /// this process's own is that same pause and does not replace it; an
-    /// adopted one may exceed `max_retry_wait` by that rounding and still be
-    /// waited out, so a peer's pause of exactly `max_retry_wait` is waited
-    /// for, as it would be had this process received it.
+    /// Adopts a shared pause read with a reservation. The later deadline
+    /// always wins, even by a fraction of a second: a peer's extension must
+    /// never be dropped. Because the store keeps whole seconds rounded up, an
+    /// adopted pause may exceed `max_retry_wait` by up to that rounding and
+    /// still be waited out, so a pause of exactly `max_retry_wait` (this
+    /// process's own read back, or a peer's) is waited for, as it would be
+    /// had this process received it.
     fn adopt_pause(&self, resource: Resource, pause: &RatePause) {
         let Ok(remaining) = (pause.blocked_until - Utc::now()).to_std() else {
             return; // already over
@@ -800,19 +802,23 @@ impl Gateway {
         }
     }
 
-    /// Sets the bucket's pause to `until` unless the current one ends at or
-    /// after `until - rounding`. `rounding` is also the tolerance the new
-    /// pause gets over `max_retry_wait` (see [`Bucket::retry_at`]).
-    fn pause_until(&self, resource: Resource, until: Instant, status: u16, rounding: Duration) {
+    /// Sets the bucket's pause to `until` if it ends later than the current
+    /// one (a pause is never shortened). `tolerance` is how far the new pause
+    /// may exceed `max_retry_wait` and still be waited out (see
+    /// [`Bucket::retry_at`]); it only affects that decision, never which
+    /// deadline is kept.
+    fn pause_until(&self, resource: Resource, until: Instant, status: u16, tolerance: Duration) {
         let mut buckets = lock(&self.buckets);
         let now = Instant::now();
         let policy = self.policy_for(resource);
         let bucket = buckets
             .entry(resource)
             .or_insert_with(|| Bucket::new(policy, now));
-        let later = |current: Instant| current.checked_add(rounding).is_some_and(|c| c < until);
-        if bucket.retry_at.is_none_or(|(current, _, _)| later(current)) {
-            bucket.retry_at = Some((until, status, rounding));
+        if bucket
+            .retry_at
+            .is_none_or(|(current, _, _)| current < until)
+        {
+            bucket.retry_at = Some((until, status, tolerance));
         }
     }
 }

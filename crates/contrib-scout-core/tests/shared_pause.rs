@@ -182,10 +182,12 @@ fn a_pause_of_exactly_max_retry_wait_is_waited_by_every_agent() {
             .status,
         200
     );
+    // A waits rather than failing fast; it waits out the stored deadline
+    // (its own 30s rounded up to the next whole second, so at most 31s).
     let sleeps = a.sleeps();
     assert_eq!(sleeps.len(), 1, "{sleeps:?}");
     assert!(
-        sleeps[0].0 > secs(29) && sleeps[0].0 <= secs(30),
+        sleeps[0].0 > secs(29) && sleeps[0].0 <= secs(31),
         "{sleeps:?}"
     );
 
@@ -215,6 +217,51 @@ fn a_pause_of_exactly_max_retry_wait_is_waited_by_every_agent() {
     let error = b.gateway.send(&ApiRequest::get("/repos/o/r")).unwrap_err();
     assert_eq!(status_of(&error), Some(429), "{error:#}");
     assert_eq!(b.fixture.request_count(), 0);
+}
+
+#[test]
+fn a_peer_extension_under_a_second_is_still_honoured() {
+    // A holds a pause it adopted from the store (a whole second, S). A peer
+    // then extends it by half a second, stored rounded up to S + 1. A must
+    // not send before S + 1, although that is "only" one second later.
+    let path = temp_db("pause-sub-second");
+    let a = agent(&path, "agent-a", HostPolicy::default());
+    let peer = agent(&path, "agent-p", HostPolicy::default());
+    let stored = |agent: &Agent| {
+        agent
+            .store
+            .lock()
+            .unwrap()
+            .rate_pause(Resource::Core, Utc::now())
+            .unwrap()
+            .unwrap()
+            .blocked_until
+    };
+    peer.coordinator
+        .pause(Resource::Core, Utc::now() + TimeDelta::seconds(10), 429)
+        .unwrap();
+    let first = stored(&peer);
+    a.fixture.expect_any_get(ok());
+    a.gateway.send(&ApiRequest::get("/repos/o/r")).unwrap();
+    assert_eq!(a.sleeps().len(), 1, "{:?}", a.sleeps());
+
+    peer.coordinator
+        .pause(Resource::Core, first + TimeDelta::milliseconds(500), 403)
+        .unwrap();
+    let extended = stored(&peer);
+    assert_eq!(extended, first + TimeDelta::seconds(1));
+
+    a.fixture.expect_any_get(ok());
+    let before = Utc::now();
+    a.gateway.send(&ApiRequest::get("/repos/o/r")).unwrap();
+    let (slept, sent) = *a.sleeps().last().unwrap();
+    assert_eq!(a.sleeps().len(), 2, "{:?}", a.sleeps());
+    assert_eq!(sent, 1, "A slept before its second request");
+    let wakes = before + TimeDelta::from_std(slept).unwrap();
+    assert!(
+        wakes + TimeDelta::milliseconds(50) >= extended,
+        "A would wake at {wakes}, before the peer's pause ends at {extended}"
+    );
 }
 
 #[test]
