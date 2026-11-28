@@ -208,10 +208,24 @@ CREATE TABLE issue_mark_history (
 CREATE INDEX issue_mark_history_ref ON issue_mark_history(issue_ref, id);
 ";
 
-/// Applied in order; `PRAGMA user_version` and `meta.schema_version` record how many ran.
-pub const MIGRATIONS: &[&str] = &[V1];
+/// Schema version 2 (v0.2): claim lifecycle (`claim submit`).
+///
+/// - `claims.pr_url`: the PR recorded by `claim submit` (NULL otherwise).
+/// - `claims_one_active` now covers every live status: a `submitted` claim
+///   keeps blocking other agents until it is released or its lease lapses.
+///   V1 databases hold no `submitted` rows, so the rebuilt index cannot conflict.
+pub const V2: &str = "
+ALTER TABLE claims ADD COLUMN pr_url TEXT;
 
-/// Every table created by [`V1`], for tests and `cache stats`.
+DROP INDEX claims_one_active;
+-- At most one live (active or submitted) claim per issue, enforced across processes.
+CREATE UNIQUE INDEX claims_one_active ON claims(issue_ref) WHERE status IN ('active', 'submitted');
+";
+
+/// Applied in order; `PRAGMA user_version` and `meta.schema_version` record how many ran.
+pub const MIGRATIONS: &[&str] = &[V1, V2];
+
+/// Every table created by the [`MIGRATIONS`] (V2 adds none), for tests and `cache stats`.
 pub const TABLES: &[&str] = &[
     "meta",
     "repos",

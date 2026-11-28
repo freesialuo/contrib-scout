@@ -1,4 +1,4 @@
-//! `claim list|renew|release` (§9, §10). Local only; zero requests.
+//! `claim list|renew|release|submit` (§9, §10). Local only; zero requests.
 
 use super::Context;
 use crate::render::Report;
@@ -7,7 +7,7 @@ use clap::Subcommand;
 use contrib_scout_core::claims::ClaimService;
 use contrib_scout_core::coordinator::SqliteCoordinator;
 use contrib_scout_core::issue_marks::issue_reminders;
-use contrib_scout_core::models::Claim;
+use contrib_scout_core::models::{Claim, ClaimStatus, ParseError};
 use contrib_scout_core::policy::repo_reminder;
 use contrib_scout_core::IssueRef;
 use serde_json::json;
@@ -16,11 +16,16 @@ use std::sync::{Arc, PoisonError};
 
 #[derive(Subcommand, Debug)]
 pub enum ClaimCommand {
-    /// List active claims (only yours when --agent is set, unless --all).
+    /// List live (active and submitted) claims, or one --status (only yours
+    /// when --agent is set, unless --all).
     List {
         /// List every agent's claims even when --agent is set.
         #[arg(long)]
         all: bool,
+        /// Only claims in this status: active, submitted, released, or expired
+        /// (a lapsed lease counts as expired). Combines with --all / --agent.
+        #[arg(long, value_name = "STATUS", value_parser = parse_status)]
+        status: Option<ClaimStatus>,
     },
     /// Extend your lease on an issue (requires --agent).
     Renew {
@@ -34,27 +39,50 @@ pub enum ClaimCommand {
         #[arg(value_name = "REF")]
         reference: IssueRef,
     },
+    /// Record the PR you opened for your claimed issue (requires --agent).
+    /// The claim becomes `submitted`, its lease restarts, and it keeps
+    /// blocking other agents until you release it or the lease lapses.
+    Submit {
+        /// owner/repo#N or an issue URL
+        #[arg(value_name = "REF")]
+        reference: IssueRef,
+        /// The pull request URL, https://github.com/owner/repo/pull/N
+        #[arg(long = "pr", value_name = "URL")]
+        pr_url: String,
+    },
+}
+
+/// Strict status parser (unknown values are a usage error).
+fn parse_status(input: &str) -> std::result::Result<ClaimStatus, String> {
+    input.parse().map_err(|e: ParseError| e.to_string())
 }
 
 fn claim_line(claim: &Claim) -> String {
-    format!(
-        "{}  {}  until {}{}",
+    let mut line = format!(
+        "{}  {}  until {}",
         claim.issue,
         claim.agent,
         claim.lease_until.format("%Y-%m-%d %H:%M UTC"),
-        claim
-            .branch
-            .as_deref()
-            .map(|b| format!("  branch {b}"))
-            .unwrap_or_default()
-    )
+    );
+    if let Some(branch) = &claim.branch {
+        line.push_str(&format!("  branch {branch}"));
+    }
+    if claim.status != ClaimStatus::Active {
+        line.push_str(&format!("  {}", claim.status));
+    }
+    if let Some(pr) = &claim.pr_url {
+        line.push_str(&format!("  pr {pr}"));
+    }
+    line
 }
 
 pub fn run(ctx: &mut Context<'_>, command: &ClaimCommand) -> Result<Report> {
-    // Renew and release write claims: the agent id is required before anything opens.
+    // Renew, release and submit write claims: the agent id is required before anything opens.
     let agent = match command {
         ClaimCommand::List { .. } => None,
-        ClaimCommand::Renew { .. } | ClaimCommand::Release { .. } => Some(ctx.agent()?),
+        ClaimCommand::Renew { .. } | ClaimCommand::Release { .. } | ClaimCommand::Submit { .. } => {
+            Some(ctx.agent()?)
+        }
     };
     let config = ctx.config()?;
     let store = ctx.open_store()?.shared();
@@ -65,11 +93,17 @@ pub fn run(ctx: &mut Context<'_>, command: &ClaimCommand) -> Result<Report> {
     ));
     let claims = ClaimService::new(coordinator, store.clone(), config.claim_lease());
     let mut report = match (command, agent) {
-        (ClaimCommand::List { all }, _) => {
+        (ClaimCommand::List { all, status }, _) => {
             let filter = if *all { None } else { ctx.cli.agent.as_ref() };
-            let list = claims.list(filter)?;
+            let list = match status {
+                Some(status) => claims.list_status(filter, status)?,
+                None => claims.list(filter)?,
+            };
             let human = if list.is_empty() {
-                vec!["No active claims".to_owned()]
+                vec![match status {
+                    Some(status) => format!("No {status} claims"),
+                    None => "No active claims".to_owned(),
+                }]
             } else {
                 list.iter().map(claim_line).collect()
             };
@@ -104,7 +138,14 @@ pub fn run(ctx: &mut Context<'_>, command: &ClaimCommand) -> Result<Report> {
             add_issue_reminders(&mut report, &store, reference, ctx)?;
             report
         }
-        _ => unreachable!("renew and release resolved the agent above"),
+        (ClaimCommand::Submit { reference, pr_url }, Some(agent)) => {
+            let claim = claims.submit(reference, &agent, pr_url)?;
+            let human = vec![format!("Submitted: {}", claim_line(&claim))];
+            let mut report = Report::new(json!({ "claim": claim })).human(human);
+            add_issue_reminders(&mut report, &store, reference, ctx)?;
+            report
+        }
+        _ => unreachable!("renew, release and submit resolved the agent above"),
     };
     report.meta.as_of = Some(ctx.now);
     Ok(report)

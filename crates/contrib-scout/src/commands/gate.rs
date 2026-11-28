@@ -1,6 +1,9 @@
 //! `gate start|pr`: always live, fail closed (§8, §10).
 //! Exit 0 pass, 20 blocked, 1 error. The agent id comes from the global `--agent`
 //! (required). `--offline` is refused; `--fresh` changes nothing (gates are always live).
+//!
+//! `gate log` is the exception: it only reads the stored decisions (`gate_log`),
+//! so it needs no agent, sends no request, and works with `--offline`.
 
 use super::Context;
 use crate::render::{Exit, Report};
@@ -9,8 +12,10 @@ use clap::Subcommand;
 use contrib_scout_core::coordinator::SqliteCoordinator;
 use contrib_scout_core::gate::{Gatekeeper, LiveGatekeeper, PrOptions};
 use contrib_scout_core::issue_marks::issue_reminders;
-use contrib_scout_core::models::{GateKind, GateReport, GateVerdict};
+use contrib_scout_core::models::{GateKind, GateLogEntry, GateReport, GateVerdict};
+use contrib_scout_core::policy::repo_reminder;
 use contrib_scout_core::{IssueRef, ScoutError};
+use std::collections::BTreeSet;
 use std::sync::{Arc, PoisonError};
 
 #[derive(Subcommand, Debug)]
@@ -33,9 +38,38 @@ pub enum GateCommand {
         #[arg(long, value_name = "URL")]
         approval_url: Option<String>,
     },
+    /// Stored gate decisions, newest first. Local only: zero requests, works
+    /// with --offline, no --agent needed.
+    Log {
+        /// Only decisions for this issue (owner/repo#N or an issue URL)
+        #[arg(value_name = "REF")]
+        reference: Option<IssueRef>,
+        /// How many decisions to list (1-1000)
+        #[arg(
+            long,
+            value_name = "N",
+            default_value_t = 20,
+            value_parser = clap::value_parser!(u32).range(1..=MAX_LOG_LIMIT)
+        )]
+        limit: u32,
+        /// Include each decision's stored evidence snapshot (the whole gate report)
+        #[arg(long)]
+        full: bool,
+    },
 }
 
+/// Upper bound of `gate log --limit`.
+const MAX_LOG_LIMIT: i64 = 1000;
+
 pub fn run(ctx: &mut Context<'_>, command: &GateCommand) -> Result<Report> {
+    if let GateCommand::Log {
+        reference,
+        limit,
+        full,
+    } = command
+    {
+        return log(ctx, reference.as_ref(), *limit, *full);
+    }
     let agent = ctx.agent()?;
     if ctx.cli.offline {
         return Err(ScoutError::LiveRequired {
@@ -44,6 +78,7 @@ pub fn run(ctx: &mut Context<'_>, command: &GateCommand) -> Result<Report> {
         .into());
     }
     let (reference, kind, options) = match command {
+        GateCommand::Log { .. } => unreachable!("gate log returned above"),
         GateCommand::Start { reference } => (reference, GateKind::Start, PrOptions::default()),
         GateCommand::Pr {
             reference,
@@ -109,6 +144,59 @@ pub fn run(ctx: &mut Context<'_>, command: &GateCommand) -> Result<Report> {
     }
     report.human = human_lines(&gate);
     Ok(report)
+}
+
+/// `gate log`: reads `gate_log` only; never builds a gateway.
+fn log(
+    ctx: &mut Context<'_>,
+    reference: Option<&IssueRef>,
+    limit: u32,
+    full: bool,
+) -> Result<Report> {
+    let store = ctx.open_store()?;
+    let entries = store.gate_log(reference, limit as usize, full)?;
+    let human = if entries.is_empty() {
+        vec![match reference {
+            Some(reference) => format!("No gate decisions logged for {reference}"),
+            None => "No gate decisions logged".to_owned(),
+        }]
+    } else {
+        entries.iter().flat_map(log_lines).collect()
+    };
+    let mut report = Report::new(serde_json::to_value(&entries)?).human(human);
+    match reference {
+        Some(reference) => {
+            for reminder in issue_reminders(&store, reference, ctx.now)? {
+                report.meta.remind(reminder);
+            }
+        }
+        None => {
+            let repos: BTreeSet<_> = entries.iter().map(|e| e.issue.repo.clone()).collect();
+            for repo in &repos {
+                report.meta.remind(repo_reminder(&store, repo, ctx.now)?);
+            }
+        }
+    }
+    report.meta.as_of = Some(ctx.now);
+    Ok(report)
+}
+
+fn log_lines(entry: &GateLogEntry) -> Vec<String> {
+    let mut lines = vec![format!(
+        "{}  gate {} {}: {} (agent {})",
+        entry.as_of.format("%Y-%m-%d %H:%M:%S UTC"),
+        entry.kind,
+        entry.issue,
+        entry.verdict.to_ascii_uppercase(),
+        entry.agent
+    )];
+    for finding in &entry.reasons {
+        lines.push(format!("  ✗ {}: {}", finding.reason, finding.detail));
+    }
+    if let Some(error) = &entry.error {
+        lines.push(format!("  error: {error}"));
+    }
+    lines
 }
 
 fn human_lines(gate: &GateReport) -> Vec<String> {
