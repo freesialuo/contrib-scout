@@ -4,8 +4,8 @@
 
 use crate::commands::{
     cache::CacheCommand, candidates::CandidatesArgs, claim::ClaimCommand, config::ConfigCommand,
-    discover::DiscoverArgs, gate::GateCommand, issue::IssueCommand, policy::PolicyCommand,
-    repo::RepoCommand, sync::SyncArgs, track::TrackCommand,
+    discover::DiscoverArgs, doctor::DoctorArgs, gate::GateCommand, issue::IssueCommand,
+    policy::PolicyCommand, repo::RepoCommand, sync::SyncArgs, track::TrackCommand,
 };
 use clap::{ArgAction, Parser, Subcommand};
 use contrib_scout_core::{config, AgentId, Freshness};
@@ -101,7 +101,7 @@ pub enum Command {
     /// Repositories refreshed by scheduled sync.
     #[command(subcommand)]
     Track(TrackCommand),
-    /// Refresh the issue index.
+    /// Refresh the issue index and repository metadata (1 extra request per repo on first sync).
     Sync(SyncArgs),
     /// Shared quota and window usage across all agents.
     Quota,
@@ -111,4 +111,6 @@ pub enum Command {
     /// Read or change configuration.
     #[command(subcommand)]
     Config(ConfigCommand),
+    /// Check setup (gh, auth, database, config, sync health, quota); zero requests unless --live.
+    Doctor(DoctorArgs),
 }
