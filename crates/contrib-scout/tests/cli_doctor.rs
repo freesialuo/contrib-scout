@@ -337,6 +337,20 @@ fn track_list_reports_sync_health() {
     let stale = self::envelope(&fixture.run(&["--json", "track", "list"]));
     assert_eq!(stale["data"][1]["stale"], true);
 
+    // An invalid config does not break the local listing: default TTL + warning.
+    fixture.write_config("not = [valid");
+    let output = fixture.run(&["--json", "track", "list"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let fallback = self::envelope(&output);
+    assert_eq!(fallback["data"][1]["stale"], false, "default 1h TTL");
+    assert!(
+        fallback["meta"]["warnings"][0]
+            .as_str()
+            .is_some_and(|w| w.contains("issue_index_ttl")),
+        "{fallback}"
+    );
+    fixture.write_config("");
+
     let text = stdout(&fixture.run(&["track", "list"]));
     assert!(text.contains("a/never  (added "), "{text}");
     assert!(text.contains("never synced"), "{text}");

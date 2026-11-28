@@ -4,6 +4,7 @@ use super::Context;
 use crate::render::Report;
 use anyhow::Result;
 use clap::Subcommand;
+use contrib_scout_core::config::Config;
 use contrib_scout_core::policy::reminder_for;
 use contrib_scout_core::store::tracked::TrackedStatus;
 use contrib_scout_core::store::Store;
@@ -102,9 +103,21 @@ pub fn run(ctx: &mut Context<'_>, command: &TrackCommand) -> Result<Report> {
             Ok(report)
         }
         TrackCommand::List => {
-            let ttl = ctx.config()?.ttls().issue_index;
+            // A local listing: an invalid config only costs the configured TTL.
+            let (ttl, config_warning) = match ctx.config() {
+                Ok(config) => (config.ttls().issue_index, None),
+                Err(error) => (
+                    Config::default().ttls().issue_index,
+                    Some(format!(
+                        "configuration unusable ({error:#}); `stale` uses the default issue_index_ttl"
+                    )),
+                ),
+            };
             let tracked = store.tracked_status(ctx.now, ttl)?;
             let mut report = Report::new(serde_json::to_value(&tracked)?);
+            if let Some(warning) = config_warning {
+                report.meta.warn(warning);
+            }
             for entry in &tracked {
                 remind(&mut report, &store, &entry.tracked.repo, ctx)?;
             }

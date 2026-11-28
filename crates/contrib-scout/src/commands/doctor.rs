@@ -253,6 +253,15 @@ fn check_gh(config: &Config) -> GhCheck {
                 });
             }
         }
+        // Started but hung (or another start failure for a file that is
+        // there): it exists, it just does not work.
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound && check.path.is_some() => {
+            check.found = true;
+            check.error = Some(match error.kind() {
+                std::io::ErrorKind::TimedOut => format!("gh --version {error}"),
+                _ => format!("cannot run gh: {error}"),
+            });
+        }
         Err(error) => {
             check.path = None;
             check.error = Some(error.to_string());
