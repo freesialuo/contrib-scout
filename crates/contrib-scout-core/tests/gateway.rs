@@ -160,7 +160,12 @@ fn retry_after_is_honored_instead_of_backoff() {
     );
     let sleeps = h.sleeps.lock().unwrap().clone();
     assert_eq!(sleeps.len(), 1, "{sleeps:?}");
-    assert!(sleeps[0] > Duration::from_secs(6) && sleeps[0] <= Duration::from_secs(7));
+    // With a coordinator the pause is shared at whole-second resolution,
+    // rounded up, and the later deadline wins: up to one second more.
+    assert!(
+        sleeps[0] > Duration::from_secs(6) && sleeps[0] <= Duration::from_secs(8),
+        "{sleeps:?}"
+    );
 
     // Secondary limit: 403 with retry-after is retryable.
     h.fixture
