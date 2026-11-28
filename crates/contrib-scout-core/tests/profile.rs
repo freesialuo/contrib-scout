@@ -169,6 +169,46 @@ fn activity_is_one_graphql_query_and_cached() {
 }
 
 #[test]
+fn a_future_fetched_at_counts_as_expired_not_fresh() {
+    // The clock was ahead when these were written and has since been corrected.
+    let (fixture, profiler) = setup();
+    let repo: RepoName = "acme/widget".parse().unwrap();
+    let future = Utc::now() + TimeDelta::days(1);
+    fixture.expect_get("/repos/acme/widget", ApiResponse::json(200, &repo_json()));
+    profiler.profile(&repo, Freshness::Default).unwrap();
+    assert!(profiler
+        .profile_is_cached(&repo, Freshness::Default)
+        .unwrap());
+    profiler
+        .store
+        .lock()
+        .unwrap()
+        .touch_repo(&repo, future)
+        .unwrap();
+    assert!(!profiler
+        .profile_is_cached(&repo, Freshness::Default)
+        .unwrap());
+
+    fixture.expect_graphql(ApiResponse::json(200, &activity_json()));
+    let mut activity = profiler.activity(&repo, Freshness::Default).unwrap();
+    activity.computed_at = future;
+    profiler
+        .store
+        .lock()
+        .unwrap()
+        .save_activity(&repo, &activity, None)
+        .unwrap();
+    assert!(!profiler
+        .activity_is_cached(&repo, Freshness::Default)
+        .unwrap());
+    fixture.expect_graphql(ApiResponse::json(200, &activity_json()));
+    let refreshed = profiler.activity(&repo, Freshness::Default).unwrap();
+    assert!(refreshed.computed_at <= Utc::now());
+    assert_eq!(fixture.request_count(), 3, "the future copy was refetched");
+    fixture.assert_drained();
+}
+
+#[test]
 fn graphql_errors_are_surfaced() {
     let (fixture, profiler) = setup();
     let repo: RepoName = "acme/widget".parse().unwrap();

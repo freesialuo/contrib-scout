@@ -337,6 +337,35 @@ fn discover_cold_then_warm_within_ttl_makes_zero_requests() {
 }
 
 #[test]
+fn a_search_run_saved_in_the_future_counts_as_expired() {
+    let h = harness("future-run", 50);
+    h.store
+        .lock()
+        .unwrap()
+        .put_mark(&mark("b/banned", Stance::Bans))
+        .unwrap();
+    script_cold_run(&h);
+    h.pipeline.discover(&query(), Freshness::Default).unwrap();
+    h.fixture.assert_drained();
+
+    // The clock was a day ahead when the run was saved, then corrected.
+    let future = (Utc::now() + TimeDelta::days(1)).timestamp();
+    let conn = Connection::open(&h.db).unwrap();
+    conn.execute("UPDATE discover_runs SET fetched_at = ?1", params![future])
+        .unwrap();
+    h.pipeline.discover(&query(), Freshness::Default).unwrap();
+    // Not reused as fresh: the search was read again (here from the HTTP
+    // cache, whose own clock check passed) and the run re-saved.
+    let saved: i64 = conn
+        .query_row("SELECT MAX(fetched_at) FROM discover_runs", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert!(saved <= Utc::now().timestamp(), "run kept its future time");
+    assert_eq!(h.fixture.request_count(), 4);
+}
+
+#[test]
 fn include_marked_keeps_bans_repo_without_activity() {
     let h = harness("include", 50);
     h.store

@@ -1,0 +1,48 @@
+# Supply-chain policy for the Cargo dependency graph (deny.toml): RustSec advisories, licenses,
+# banned or wildcard dependencies, and crate sources. The weekly run notices a new advisory
+# against the locked dependencies even when nothing is pushed.
+name: cargo-deny
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 6 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cargo-deny-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  deny:
+    name: Advisories, licenses, bans, and sources
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          clean: false
+      # cargo-deny reads the graph through `cargo metadata`; use the pinned toolchain from
+      # .github/rust-toolchain/rust-toolchain.toml (shared with ci.yml and native-build.yml).
+      - name: Install pinned Rust
+        run: |
+          toolchain=$(sed -n 's/^channel = "\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"[[:space:]]*$/\1/p' .github/rust-toolchain/rust-toolchain.toml)
+          if [ -z "$toolchain" ]; then
+            echo '::error::.github/rust-toolchain/rust-toolchain.toml must set channel = "X.Y.Z"'
+            exit 1
+          fi
+          rustup toolchain install "$toolchain" --profile minimal --no-self-update
+          echo "RUST_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+      # Prebuilt release binary, verified against the checksum recorded in the pinned action.
+      # fallback: none refuses an unverified cargo-binstall or cargo install fallback.
+      # Bump the cargo-deny version by hand; it must be listed in that action version's manifest.
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-deny@0.22.1
+          fallback: none
+      - run: cargo "+$RUST_TOOLCHAIN" deny --locked check
