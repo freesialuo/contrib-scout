@@ -165,11 +165,13 @@ fn retry_after_seen_by_one_agent_is_waited_out_by_another() {
 }
 
 #[test]
-fn a_pause_of_exactly_max_retry_wait_is_still_waited_by_its_own_agent() {
+fn a_pause_of_exactly_max_retry_wait_is_waited_by_every_agent() {
     // The stored pause is rounded up to the second; reading it back must not
-    // turn A's own 30s wait (== max_retry_wait) into a fail-fast.
+    // turn a 30s wait (== max_retry_wait) into a fail-fast, neither for A nor
+    // for a peer that only sees the stored value.
     let path = temp_db("pause-boundary");
     let a = agent(&path, "agent-a", HostPolicy::default());
+    let b = agent(&path, "agent-b", HostPolicy::default());
     a.fixture
         .expect_any_get(ApiResponse::new(429, "slow down").header("retry-after", "30"));
     a.fixture.expect_any_get(ok());
@@ -186,6 +188,33 @@ fn a_pause_of_exactly_max_retry_wait_is_still_waited_by_its_own_agent() {
         sleeps[0].0 > secs(29) && sleeps[0].0 <= secs(30),
         "{sleeps:?}"
     );
+
+    // B reads the rounded-up value (up to 31s away) and still waits.
+    b.fixture.expect_any_get(ok());
+    assert_eq!(
+        b.gateway
+            .send(&ApiRequest::get("/repos/o/r"))
+            .unwrap()
+            .status,
+        200
+    );
+    let sleeps = b.sleeps();
+    assert_eq!(sleeps.len(), 1, "{sleeps:?}");
+    assert!(
+        sleeps[0].0 > secs(28) && sleeps[0].0 <= secs(31),
+        "{sleeps:?}"
+    );
+    assert_eq!(sleeps[0].1, 0);
+
+    // Beyond the rounding it is a real excess: a 33s pause fails fast for B.
+    let path = temp_db("pause-boundary-over");
+    let b = agent(&path, "agent-b", HostPolicy::default());
+    b.coordinator
+        .pause(Resource::Core, Utc::now() + TimeDelta::seconds(33), 429)
+        .unwrap();
+    let error = b.gateway.send(&ApiRequest::get("/repos/o/r")).unwrap_err();
+    assert_eq!(status_of(&error), Some(429), "{error:#}");
+    assert_eq!(b.fixture.request_count(), 0);
 }
 
 #[test]

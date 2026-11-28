@@ -26,8 +26,9 @@
 //!   ([`Reservation::pause`]) and the agent treats it exactly like one it
 //!   received itself — waits up to `max_retry_wait`, fails fast with the same
 //!   [`ScoutError::HttpStatus`] beyond that, and never sends meanwhile. The
-//!   store keeps the pause at one-second resolution (rounded up) and bounds it
-//!   by [`crate::coordinator::MAX_SHARED_PAUSE`].
+//!   store keeps the pause at one-second resolution (rounded up), so a peer's
+//!   pause may run up to a second past `max_retry_wait` and still be waited
+//!   out; it bounds it by [`crate::coordinator::MAX_SHARED_PAUSE`].
 //!   Transport errors ([`ScoutError::NetworkUnavailable`], e.g. timeouts) are
 //!   retried too.
 //! - A full all-agent *per-minute* window gets one bounded wait
@@ -187,6 +188,9 @@ fn mentions_secondary_rate_limit(response: &ApiResponse) -> bool {
         .contains("secondary rate limit")
 }
 
+/// The resolution of a pause in the shared store (whole seconds, rounded up).
+const SHARED_PAUSE_ROUNDING: Duration = Duration::from_secs(1);
+
 /// Sleeps for a duration; injectable so tests run without waiting.
 pub type SleepFn = Arc<dyn Fn(Duration) + Send + Sync>;
 
@@ -218,8 +222,12 @@ impl Fetched {
 struct Bucket {
     tokens: f64,
     updated: Instant,
-    /// Set by `Retry-After` / `x-ratelimit-reset`; later requests wait for it.
-    retry_at: Option<(Instant, u16)>,
+    /// Set by `Retry-After` / `x-ratelimit-reset` (here or, via the store, in
+    /// another agent); later requests wait for it. The third field is how far
+    /// the pause may exceed `max_retry_wait` and still be waited out: zero for
+    /// a pause received here, [`SHARED_PAUSE_ROUNDING`] for one read back from
+    /// the store, whose whole seconds were rounded up.
+    retry_at: Option<(Instant, u16, Duration)>,
 }
 
 impl Bucket {
@@ -674,15 +682,25 @@ impl Gateway {
                         url: url.to_owned(),
                     };
                     let delay = server_delay(&response, policy, SystemTime::now());
+                    // A failed shared write keeps the HTTP error (so callers
+                    // still classify it, e.g. for a stale-cache fallback) and
+                    // names the store failure as context.
+                    let shared = |result: Result<()>| -> Result<()> {
+                        result.map_err(|store| {
+                            anyhow::Error::from(error.clone()).context(format!(
+                                "could not share the server pause with other agents: {store:#}"
+                            ))
+                        })
+                    };
                     if last || delay.is_some_and(|delay| delay > policy.max_retry_wait) {
                         if let Some(delay) = delay {
-                            self.defer(resource, delay, response.status)?;
+                            shared(self.defer(resource, delay, response.status))?;
                         }
                         return Err(error.into());
                     }
                     match delay {
                         // `throttle` sleeps it off before the next attempt.
-                        Some(delay) => self.defer(resource, delay, response.status)?,
+                        Some(delay) => shared(self.defer(resource, delay, response.status))?,
                         None => (self.sleep)(backoff(policy, attempt)),
                     }
                 }
@@ -727,11 +745,11 @@ impl Gateway {
                 .or_insert_with(|| Bucket::new(policy, now));
             // The pause stays set until it has passed, so every caller waits for it.
             let pause = match bucket.retry_at {
-                Some((until, status)) => {
+                Some((until, status, tolerance)) => {
                     let pause = until.saturating_duration_since(now);
                     if pause.is_zero() {
                         bucket.retry_at = None;
-                    } else if pause > policy.max_retry_wait {
+                    } else if pause > policy.max_retry_wait.saturating_add(tolerance) {
                         return Err(ScoutError::HttpStatus {
                             status,
                             url: url.to_owned(),
@@ -769,29 +787,32 @@ impl Gateway {
 
     /// Adopts a shared pause read with a reservation. The store keeps whole
     /// seconds rounded up, so a stored pause ending less than a second after
-    /// this process's own is that same pause and does not extend it (which
-    /// would push a wait of exactly `max_retry_wait` over the limit).
+    /// this process's own is that same pause and does not replace it; an
+    /// adopted one may exceed `max_retry_wait` by that rounding and still be
+    /// waited out, so a peer's pause of exactly `max_retry_wait` is waited
+    /// for, as it would be had this process received it.
     fn adopt_pause(&self, resource: Resource, pause: &RatePause) {
         let Ok(remaining) = (pause.blocked_until - Utc::now()).to_std() else {
             return; // already over
         };
         if let Some(until) = Instant::now().checked_add(remaining) {
-            self.pause_until(resource, until, pause.status, Duration::from_secs(1));
+            self.pause_until(resource, until, pause.status, SHARED_PAUSE_ROUNDING);
         }
     }
 
     /// Sets the bucket's pause to `until` unless the current one ends at or
-    /// after `until - slack`.
-    fn pause_until(&self, resource: Resource, until: Instant, status: u16, slack: Duration) {
+    /// after `until - rounding`. `rounding` is also the tolerance the new
+    /// pause gets over `max_retry_wait` (see [`Bucket::retry_at`]).
+    fn pause_until(&self, resource: Resource, until: Instant, status: u16, rounding: Duration) {
         let mut buckets = lock(&self.buckets);
         let now = Instant::now();
         let policy = self.policy_for(resource);
         let bucket = buckets
             .entry(resource)
             .or_insert_with(|| Bucket::new(policy, now));
-        let later = |current: Instant| current.checked_add(slack).is_some_and(|c| c < until);
-        if bucket.retry_at.is_none_or(|(current, _)| later(current)) {
-            bucket.retry_at = Some((until, status));
+        let later = |current: Instant| current.checked_add(rounding).is_some_and(|c| c < until);
+        if bucket.retry_at.is_none_or(|(current, _, _)| later(current)) {
+            bucket.retry_at = Some((until, status, rounding));
         }
     }
 }
