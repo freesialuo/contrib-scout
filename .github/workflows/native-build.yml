@@ -50,17 +50,25 @@ jobs:
         run: |
           $target = node -p 'process.platform + "-" + process.arch'
           if ($target -ne $env:EXPECTED_TARGET) { throw "Expected $env:EXPECTED_TARGET, got $target" }
-      - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --no-self-update
+      # The pinned toolchain lives in .github/rust-toolchain/rust-toolchain.toml (shared with
+      # ci.yml), so re-running a release builds the tag with the same compiler.
+      - name: Install pinned Rust
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $match = Select-String -Path .github/rust-toolchain/rust-toolchain.toml -Pattern '^channel = "(\d+\.\d+\.\d+)"\s*$'
+          if (-not $match) { throw '.github/rust-toolchain/rust-toolchain.toml must set channel = "X.Y.Z"' }
+          $toolchain = $match.Matches[0].Groups[1].Value
+          rustup toolchain install $toolchain --profile minimal --no-self-update
+          "RUST_TOOLCHAIN=$toolchain" >> $env:GITHUB_ENV
       # Fixture transport only; the single live smoke test is #[ignore]d and never runs here.
       - name: Run fixture-based tests
-        run: cargo +stable test --locked --workspace
+        run: cargo "+$env:RUST_TOOLCHAIN" test --locked --workspace
       - name: Build binary
         if: ${{ !inputs.release }}
-        run: cargo +stable build --locked -p contrib-scout --bin contrib-scout
+        run: cargo "+$env:RUST_TOOLCHAIN" build --locked -p contrib-scout --bin contrib-scout
       - name: Build optimized binary
         if: ${{ inputs.release }}
-        run: cargo +stable build --locked --release -p contrib-scout --bin contrib-scout
+        run: cargo "+$env:RUST_TOOLCHAIN" build --locked --release -p contrib-scout --bin contrib-scout
       - name: Stage native npm smoke package
         env:
           PROFILE: ${{ inputs.release && 'release' || 'debug' }}
