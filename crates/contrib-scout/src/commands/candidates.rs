@@ -117,7 +117,9 @@ pub fn run(ctx: &mut Context<'_>, args: &CandidatesArgs) -> Result<Report> {
             result.excluded_claimed
         ));
     }
-    let mut report = Report::new(json!(result)).human(human);
+    let mut report = Report::new(json!(result))
+        .human(human)
+        .records("candidates");
     for reminder in result.reminders {
         report.meta.remind(reminder);
     }

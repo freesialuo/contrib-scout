@@ -151,7 +151,7 @@ pub fn run(ctx: &mut Context<'_>, args: &DiscoverArgs) -> Result<Report> {
         ));
     }
 
-    let mut report = Report::new(json!(result)).human(human);
+    let mut report = Report::new(json!(result)).human(human).records("repos");
     report.meta.partial = result.partial;
     for warning in &result.warnings {
         report.meta.warn(warning.clone());
