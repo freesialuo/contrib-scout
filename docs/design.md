@@ -14,7 +14,7 @@ dwave（`freesialuo/dwave`）已经验证过一套做法：本地 SQLite 共享�
 - 发现阶段可以用缓存；**开工前和提 PR 前必须看 GitHub 上的原始实时数据**。
 - 复用 `gh`。
 
-状态：设计已确认（2026-11-25），尚未实现。
+状态：设计已确认（2026-11-25）。v0.1.0 实现了最初确认的设计。之后在 main 上加入、尚未发布的部分（v0.2）：`doctor`、`claim submit`、`claim list --status`、`gate log`、`policy list`、`cache prune --gate-log-older-than`、`candidates` 的认领感知与 `--repo` / `--label`、`track list` 的同步状态、`sync` 刷新仓库元数据。§10 的命令列表描述的是 main。
 
 目标是做到四点：发现阶段尽量不访问网络；关卡（gate）阶段一定访问网络，并且失败即拒绝（fail closed）；多个 Agent 共用同一份数据、同一份配额和同一张认领表；不另起服务。
 
@@ -197,7 +197,7 @@ struct IssueMark {
 - `http_cache`：URL 键、etag、last_modified、状态码、正文、`fetched_at`（只缓存实际读过的内容）
 - `quota`：资源（core、search、graphql）、上限、剩余、重置时间、观测时间
 - `request_log`：时间、资源、agent_id，用于计算全局时间窗口预算，定期裁剪
-- `claims`：issue_ref、agent_id、claimed_at、lease_until、状态（active、released、expired、submitted）
+- `claims`：issue_ref、agent_id、claimed_at、lease_until、状态（active、released、expired、submitted）、branch、pr_url（schema V2）。active 和 submitted 都算有效认领，每个 issue 最多一条有效认领
 - `gate_log`：关卡类型、issue_ref、agent_id、结论、原因列表、证据快照、`as_of`
 - `discover_runs`：查询、参数、结果中的仓库列表、`fetched_at`，TTL 24 小时
 
@@ -251,12 +251,15 @@ struct IssueMark {
 
 - **只拉一次**：按缓存键（URL 或仓库加数据类型的哈希）加文件锁，沿用 dwave 的 `lock_scope` 做法。第二个进程等一小段时间，然后读第一个进程写入的结果。
 - **共享配额**：每个响应都把 `x-ratelimit-*` 头写入 `quota` 表。发请求前先 `reserve`：剩余低于保留阈值（默认 core 500、search 5）就拒绝，或者等到重置时间。`request_log` 再加一层全局上限，比如每小时 N 次、每分钟 M 次，所有 Agent 合计，用来防次级限流。
-- **认领租约**：`agent_id` 来自 `--agent` 参数、`CONTRIB_SCOUT_AGENT` 环境变量，或会话 ID。默认租约 48 小时，再次执行 `gate start` 或 `claim renew` 续租，过期自动释放。认领只在本机生效，不写到 GitHub。
-- **计划任务**作为唯一的后台写入者：`contrib-scout sync --all-tracked` 定时运行。Agent 平时用 `Default` 或 `Offline`，只有关卡阶段用 `Live`。
+- **认领租约**：`agent_id` 来自 `--agent` 参数或 `CONTRIB_SCOUT_AGENT` 环境变量；两者都没有时，需要 agent 的命令报用法错误。默认租约 48 小时，再次执行 `gate start` 或 `claim renew` 续租，过期自动释放。认领只在本机生效，不写到 GitHub。
+- **提交 PR 之后**：持有者执行 `claim submit <ref> --pr <URL>`，认领变为 `submitted`，租约重新计时，继续阻止其他 Agent；仍可续租、释放，到期照常失效（实时关卡本来就能看到关联的 PR）。
+- **候选列表感知认领**：`candidates` 默认隐藏由其他 Agent 持有有效认领的 issue；没有 agent id 时隐藏所有被认领的 issue；自己的认领照常列出并附带 `claim: {agent, lease_until, status, pr_url?}`。结果里的 `excluded_claimed` 给出隐藏数量，`--include-claimed` 可以显示它们。
+- **计划任务**作为唯一的后台写入者：`contrib-scout sync --all-tracked` 定时运行。`sync` 在 issue 索引之后用 `Default` 刷新仓库元数据（不含活跃度指标；首次每仓库多 1 次请求，TTL 内为 0），供 `candidates` 的仓库分和 `--lang` 使用。Agent 平时用 `Default` 或 `Offline`，只有关卡阶段用 `Live`。
 
 ## 10. CLI 界面
 
 ```
+contrib-scout doctor [--live]                                   # 环境自检：gh、认证、数据库、配置、跟踪仓库同步状态、配额；不加 --live 时零请求
 contrib-scout discover [--lang L] [--topic T] [--label L]... [--limit N] [--explain]
 contrib-scout repo show <owner/repo> [--fresh]                  # 元数据 + 活跃度 + 政策
 contrib-scout policy files <owner/repo>                         # 只取原文：组织 .github 加仓库候选路径
@@ -265,26 +268,31 @@ contrib-scout policy set <owner/repo|org> --stance S --evidence PATH[:LINES]... 
                  [--forbid-label L]... [--require R]... [--scope K=V]...
 contrib-scout policy unset <owner/repo|org>
 contrib-scout policy due                                        # 列出已到 review_due 的标记
-contrib-scout candidates [--min-score N] [--lang L] [--limit N] # 只读本地数据，零请求
+contrib-scout policy list [--stance S]... [--due]               # 列出全部标记（按目标排序），零请求
+contrib-scout candidates [--min-score N] [--lang L] [--repo R]... [--label L]... [--limit N]
+                 [--include-marked] [--include-claimed]         # 只读本地数据，零请求；默认隐藏其他 Agent 认领的 issue
 contrib-scout issue show <ref> [--fresh]                       # 附带 issue 标记与仓库标记的提醒
 contrib-scout issue mark <ref> --verdict skip|shortlist [--reason R] --note T [--until D]
 contrib-scout issue unmark <ref>
 contrib-scout issue marks [--verdict V] [--repo R]              # 列出 issue 标记
 contrib-scout gate start <ref> [--agent ID]
-contrib-scout gate pr <ref> [--agent ID] [--branch B]
-contrib-scout claim list | renew <ref> | release <ref>
-contrib-scout track add|rm|list <owner/repo>                    # 计划任务刷新的范围
-contrib-scout sync [--all-tracked] [--max-requests N]
+contrib-scout gate pr <ref> [--agent ID] [--branch B] [--approval-url URL]
+contrib-scout gate log [<ref>] [--limit N] [--full]             # 已记录的关卡结论，新的在前；零请求
+contrib-scout claim list [--all] [--status active|submitted|released|expired]
+contrib-scout claim renew <ref> | release <ref>
+contrib-scout claim submit <ref> --pr <URL>                     # 记录已提交的 PR，认领继续保留
+contrib-scout track add|rm <owner/repo> | track list            # 计划任务刷新的范围；list 显示同步状态
+contrib-scout sync (<owner/repo>... | --all-tracked) [--max-requests N]  # 二选一，必须给其一；同时刷新仓库元数据
 contrib-scout quota                                             # 共享配额与时间窗口用量
-contrib-scout cache stats | prune [--older-than D]
+contrib-scout cache stats | prune [--older-than D] [--gate-log-older-than D]
 contrib-scout config get|set <key> [value]
 ```
 
-全局选项：`--json`、`--ndjson`、`--db`、`--config`、`--offline`、`--fresh`、`--max-requests`、`-v`、`--agent`。
+全局选项：`--json`、`--ndjson`、`--db`、`--config`、`--offline`、`--fresh`、`--max-requests`、`-v`、`--agent`、`--no-color`。带 `--json` 或 `--ndjson` 时，包括参数错误在内的所有失败都以 `error` 信封输出到 stdout。例外：`doctor` 发现问题时退出码为 1，但输出的仍是正常信封，问题列在 `data.problems` 里，没有 `error`。
 
 JSON 信封沿用 dwave 的格式：`{ "schema": "contrib-scout/v1", "meta": {as_of, requests, served_304, partial, warnings, quota, reminders}, "data": … }`。所有涉及仓库的命令都会填充 `meta.reminders`。
 
-退出码：`0` 成功或 pass；`10` 有新变化或新候选；`20` 关卡 blocked；`1` 错误（关卡阶段即失败拒绝）；`2` 用法错误。
+退出码：`0` 成功或 pass；`10` 成功且有新内容（`discover` 的搜索命中里出现了同一查询上一次运行时没有的仓库——在政策等过滤之前计数，所以新命中的仓库不一定出现在返回结果里；首次运行没有可比较的结果，返回 0；或 `sync` 改动了 issue 索引）；`20` 关卡 blocked；`1` 错误（关卡阶段即失败拒绝），或 `doctor` 发现问题；`2` 用法错误。
 
 ## 11. 已确认的决定
 
