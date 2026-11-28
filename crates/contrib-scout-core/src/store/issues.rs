@@ -64,6 +64,13 @@ pub struct SaveStats {
     pub unchanged: u32,
 }
 
+/// `issues.state` of a tombstone: an issue GitHub definitively said is no
+/// longer in its repository (404, 410, transfer) or turned out to be a pull
+/// request. It is not `'open'`, so `candidates` and discovery skip it; the row
+/// is kept (not deleted) so that a listing page fetched before the tombstone
+/// cannot bring it back (see [`Store::save_issues`]).
+pub const GONE_STATE: &str = "gone";
+
 const ISSUE_COLUMNS: &str = "repo, number, title, state, labels_json, assignees_json, comments, \
      created_at, updated_at, fetched_at";
 
@@ -164,6 +171,10 @@ impl Store {
     /// without its `body`. A row older
     /// than the stored copy (by `updated_at`) is ignored, so an overlapping
     /// sync window or a stale detail read never regresses the index.
+    ///
+    /// A tombstone ([`GONE_STATE`]) is only replaced by a copy fetched in a
+    /// later second than the tombstone was written: GitHub listing the issue
+    /// again re-adds it, a page fetched before the "gone" answer does not.
     pub fn save_issues(&mut self, rows: &[(IssueRow, Value)]) -> Result<SaveStats> {
         let mut stats = SaveStats::default();
         let tx = self
@@ -193,6 +204,13 @@ impl Store {
                     .map(RawIssue::into_row)
                     .transpose()?;
                 match &existing {
+                    Some(old) if old.state.as_str() == GONE_STATE => {
+                        if row.fetched_at.timestamp() <= old.fetched_at.timestamp() {
+                            stats.unchanged += 1;
+                            continue;
+                        }
+                        stats.changed += 1;
+                    }
                     Some(old) if row.updated_at < old.updated_at => {
                         stats.unchanged += 1;
                         continue;
@@ -218,6 +236,26 @@ impl Store {
         }
         tx.commit()?;
         Ok(stats)
+    }
+
+    /// Turns an indexed issue into a tombstone ([`GONE_STATE`]) confirmed by
+    /// GitHub at `at`, so it leaves the candidate set. Index fields and
+    /// `updated_at` are kept; issue marks and their history live in their own
+    /// tables and are not touched. A row fetched after `at` (GitHub listed the
+    /// issue again meanwhile) is left alone. Returns whether a row now is a
+    /// tombstone because of this call.
+    pub fn mark_issue_gone(&mut self, issue: &IssueRef, at: DateTime<Utc>) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE issues SET state = ?3, fetched_at = ?4
+             WHERE repo = ?1 AND number = ?2 AND fetched_at <= ?4",
+            params![
+                issue.repo.to_string(),
+                i64::try_from(issue.number)?,
+                GONE_STATE,
+                at.timestamp(),
+            ],
+        )?;
+        Ok(changed > 0)
     }
 
     /// Indexed issues matching `filter`, most recently updated first.
