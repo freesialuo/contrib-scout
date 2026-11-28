@@ -1,5 +1,7 @@
 //! `quota`: shared quota snapshots and all-agent window usage (§9, §10).
-//! Local only: reads the `quota` and `request_log` tables, zero requests.
+//! Local only: reads the `quota`, `request_log` and `rate_pauses` tables,
+//! zero requests. Each resource reports `blocked_until` / `blocked_status`
+//! (null unless a server-requested pause shared by all agents is in force).
 
 use super::Context;
 use crate::render::Report;
@@ -17,6 +19,7 @@ pub fn run(ctx: &mut Context<'_>) -> Result<Report> {
     let windows = config.windows();
     let reserves = config.reserves();
     let snapshots = store.quotas()?;
+    let pauses = store.rate_pauses(now)?;
 
     let minute = store.requests_since(None, minute_ago)?;
     let hour = store.requests_since(None, hour_ago)?;
@@ -32,12 +35,15 @@ pub fn run(ctx: &mut Context<'_>) -> Result<Report> {
         let used_minute = store.requests_since(Some(resource), minute_ago)?;
         let used_hour = store.requests_since(Some(resource), hour_ago)?;
         let reserve = reserves.get(resource);
+        let pause = pauses.iter().find(|p| p.resource == resource);
         resources.push(json!({
             "resource": resource,
             "snapshot": snapshot,
             "reserve": reserve,
             "requests_last_minute": used_minute,
             "requests_last_hour": used_hour,
+            "blocked_until": pause.map(|p| p.blocked_until),
+            "blocked_status": pause.map(|p| p.status),
         }));
         let (remaining, limit, resets) = match snapshot {
             Some(s) => (
@@ -63,6 +69,16 @@ pub fn run(ctx: &mut Context<'_>) -> Result<Report> {
         "All-agent windows: {minute}/{} per minute, {hour}/{} per hour, search {search_minute}/{} per minute",
         windows.per_minute, windows.per_hour, windows.search_per_minute
     ));
+    for pause in &pauses {
+        let left = (pause.blocked_until - now).num_seconds().max(0);
+        human.push(format!(
+            "Paused by GitHub: {} until {} ({left}s left, HTTP {}); no agent sends {} requests until then",
+            pause.resource,
+            pause.blocked_until.to_rfc3339(),
+            pause.status,
+            pause.resource
+        ));
+    }
 
     let data = json!({
         "resources": resources,

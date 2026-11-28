@@ -222,8 +222,27 @@ DROP INDEX claims_one_active;
 CREATE UNIQUE INDEX claims_one_active ON claims(issue_ref) WHERE status IN ('active', 'submitted');
 ";
 
+/// Schema version 3 (v0.3): server-requested pauses shared by every agent.
+///
+/// - `rate_pauses`: at most one row per rate-limit resource (`core`, `search`,
+///   `graphql`). `blocked_until` is when GitHub allows requests again (from
+///   `Retry-After`, an exhausted quota's `x-ratelimit-reset`, or the one-minute
+///   pause for a header-less 429 / secondary rate limit), rounded up to the
+///   second; `status` is the HTTP status that caused it; `set_at` is when it
+///   was last extended. A separate table rather than columns on `quota`: a
+///   pause can arrive without any `x-ratelimit-*` snapshot, and `quota` rows
+///   need one. Rows only grow later; expired ones are deleted lazily.
+pub const V3: &str = "
+CREATE TABLE rate_pauses (
+    resource TEXT PRIMARY KEY NOT NULL,
+    blocked_until INTEGER NOT NULL,
+    status INTEGER NOT NULL,
+    set_at INTEGER NOT NULL
+);
+";
+
 /// Applied in order; `PRAGMA user_version` and `meta.schema_version` record how many ran.
-pub const MIGRATIONS: &[&str] = &[V1, V2];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3];
 
 /// Every table created by the [`MIGRATIONS`] (V2 adds none), for tests and `cache stats`.
 pub const TABLES: &[&str] = &[
@@ -244,4 +263,5 @@ pub const TABLES: &[&str] = &[
     "tracked_repos",
     "issue_marks",
     "issue_mark_history",
+    "rate_pauses",
 ];
