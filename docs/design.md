@@ -14,7 +14,7 @@ dwave（`freesialuo/dwave`）已经验证过一套做法：本地 SQLite 共享�
 - 发现阶段可以用缓存；**开工前和提 PR 前必须看 GitHub 上的原始实时数据**。
 - 复用 `gh`。
 
-状态：设计已确认（2026-11-25），已在 v0.1.0 实现；§10 的命令列表随实现更新。
+状态：设计已确认（2026-11-25）。v0.1.0 实现了最初确认的设计。之后在 main 上加入、尚未发布的部分（v0.2）：`doctor`、`claim submit`、`claim list --status`、`gate log`、`policy list`、`cache prune --gate-log-older-than`、`candidates` 的认领感知与 `--repo` / `--label`、`track list` 的同步状态、`sync` 刷新仓库元数据。§10 的命令列表描述的是 main。
 
 目标是做到四点：发现阶段尽量不访问网络；关卡（gate）阶段一定访问网络，并且失败即拒绝（fail closed）；多个 Agent 共用同一份数据、同一份配额和同一张认领表；不另起服务。
 
@@ -288,11 +288,11 @@ contrib-scout cache stats | prune [--older-than D] [--gate-log-older-than D]
 contrib-scout config get|set <key> [value]
 ```
 
-全局选项：`--json`、`--ndjson`、`--db`、`--config`、`--offline`、`--fresh`、`--max-requests`、`-v`、`--agent`、`--no-color`。带 `--json` 或 `--ndjson` 时，包括参数错误在内的所有失败都以 `error` 信封输出到 stdout。
+全局选项：`--json`、`--ndjson`、`--db`、`--config`、`--offline`、`--fresh`、`--max-requests`、`-v`、`--agent`、`--no-color`。带 `--json` 或 `--ndjson` 时，包括参数错误在内的所有失败都以 `error` 信封输出到 stdout。例外：`doctor` 发现问题时退出码为 1，但输出的仍是正常信封，问题列在 `data.problems` 里，没有 `error`。
 
 JSON 信封沿用 dwave 的格式：`{ "schema": "contrib-scout/v1", "meta": {as_of, requests, served_304, partial, warnings, quota, reminders}, "data": … }`。所有涉及仓库的命令都会填充 `meta.reminders`。
 
-退出码：`0` 成功或 pass；`10` 成功且有新内容（`discover` 发现了新仓库，或 `sync` 改动了 issue 索引）；`20` 关卡 blocked；`1` 错误（关卡阶段即失败拒绝），或 `doctor` 发现问题；`2` 用法错误。
+退出码：`0` 成功或 pass；`10` 成功且有新内容（`discover` 的搜索结果里出现了同一查询上一次运行时没有的仓库——首次运行没有可比较的结果，返回 0；或 `sync` 改动了 issue 索引）；`20` 关卡 blocked；`1` 错误（关卡阶段即失败拒绝），或 `doctor` 发现问题；`2` 用法错误。
 
 ## 11. 已确认的决定
 

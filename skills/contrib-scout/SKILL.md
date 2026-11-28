@@ -12,7 +12,7 @@ Use this skill when asked to find open-source issues to work on, to check whethe
 ## Setup
 
 - Check `contrib-scout --version`. If missing: `npm install -g @freesialuo/contrib-scout` (Node.js 22+), or `cargo install --path crates/contrib-scout` (Rust 1.95+) from `https://github.com/freesialuo/contrib-scout`.
-- Run `contrib-scout --json doctor` once at the start. Exit `0` means the setup is fine; exit `1` lists what is wrong in `data.problems` (gh missing, invalid config, unusable database). It sends no requests. To confirm authentication, run `contrib-scout --json doctor --live` (one request); if `data.auth.ok` is false, ask the user to run `gh auth login`. Do not handle tokens yourself.
+- Run `contrib-scout --json doctor` once at the start. Exit `0` means the setup is fine; exit `1` lists what is wrong in `data.problems` (gh missing, invalid config, unusable database) in a normal envelope, not an `error` one. It sends no requests. To confirm authentication, run `contrib-scout --json doctor --live` (one request); if `data.auth.ok` is false, ask the user to run `gh auth login`. Do not handle tokens yourself.
 - Use a stable agent id for the whole task: `--agent <ID>` on every call, or `CONTRIB_SCOUT_AGENT`. Claims and mark history are recorded under it.
 - **Always pass `--json`** and read the `contrib-scout/v1` envelope: `data`, `meta.reminders`, `meta.partial`, `meta.warnings`, `meta.quota`, and `error` on failure. Use `contrib-scout <command> --help` if a flag is unclear.
 
@@ -99,7 +99,7 @@ Every command that touches a repository returns `meta.reminders`. Read them befo
    ```sh
    contrib-scout --json --agent ID claim submit 'owner/repo#123' --pr https://github.com/owner/repo/pull/456
    ```
-   The claim becomes `submitted` and keeps the issue reserved for you while maintainers review; the lease restarts. Renew with `claim renew` if review outlasts the lease. Exit `1` with `error.code: "not_found"` means you no longer hold the claim (released or lapsed): run `gate start` again. Exit `2` means the URL is not a github.com pull request URL.
+   The claim becomes `submitted` and keeps the issue reserved for you while maintainers review; the lease restarts. Renew with `claim renew` before the lease runs out if review takes longer. Exit `1` with `error.code: "not_found"` means you no longer hold the claim (released or lapsed). You cannot take it back once your PR is linked to the issue, because `gate start` then blocks with `pr_exists`; tell the user instead of retrying. Exit `2` means the URL is not a github.com pull request URL.
 
 7. **Release what you will not finish:** `contrib-scout --json --agent ID claim release 'owner/repo#123'`, and leave a `skip` or `shortlist` mark with what you learned.
 
@@ -127,4 +127,4 @@ All are local and send no requests unless noted.
 
 ## Exit codes
 
-`0` success / pass; `10` success with news (`discover` found repositories it had not seen, `sync` changed the issue index); `20` gate blocked; `1` error (gates fail closed) or `doctor` found problems; `2` usage error.
+`0` success / pass; `10` success with news (`discover` returned repositories that the previous run of the same query did not, so a first run exits `0`; or `sync` changed the issue index); `20` gate blocked; `1` error (gates fail closed) or `doctor` found problems; `2` usage error.
