@@ -213,7 +213,9 @@ fn doctor_passes_with_a_working_gh_and_reports_tracked_counts() {
     assert_eq!(data["auth"]["checked"], false);
     assert!(data["auth"].get("ok").is_none_or(Value::is_null));
     assert_eq!(data["db"]["exists"], true);
-    assert_eq!(data["db"]["schema_version"], 1);
+    // The current schema version: one per migration the core crate ships.
+    let current = contrib_scout_core::store::schema::MIGRATIONS.len();
+    assert_eq!(data["db"]["schema_version"], current, "{data}");
     assert_eq!(data["db"]["writable"], true);
     assert_eq!(
         data["tracked"],
