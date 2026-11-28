@@ -9,6 +9,7 @@ pub mod candidates;
 pub mod claim;
 pub mod config;
 pub mod discover;
+pub mod doctor;
 pub mod gate;
 pub mod issue;
 pub mod policy;
@@ -161,6 +162,7 @@ pub fn run(cli: &Cli) -> Result<Report> {
         Command::Quota => quota::run(&mut ctx),
         Command::Cache(command) => cache::run(&mut ctx, command),
         Command::Config(command) => config::run(&mut ctx, command),
+        Command::Doctor(args) => doctor::run(&mut ctx, args),
     }?;
     // Every command that built `Services` reports the shared quota as it
     // stands after its requests (`quota` fills it itself).

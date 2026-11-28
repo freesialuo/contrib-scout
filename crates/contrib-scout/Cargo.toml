@@ -14,3 +14,6 @@ clap.workspace = true
 contrib-scout-core = { path = "../contrib-scout-core" }
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
