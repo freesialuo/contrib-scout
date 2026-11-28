@@ -404,11 +404,11 @@ impl GateLogRow {
         let id = self.id;
         let reasons: Vec<GateFinding> = serde_json::from_str(&self.reasons)
             .with_context(|| format!("stored gate_log {id} reasons"))?;
+        // `--full` only: a snapshot SQLite accepts but serde_json cannot read
+        // (e.g. nested past its recursion limit) is omitted; the row still lists.
         let report = self
             .snapshot
-            .map(|json| serde_json::from_str(&json))
-            .transpose()
-            .with_context(|| format!("stored gate_log {id} snapshot"))?;
+            .and_then(|json| serde_json::from_str(&json).ok());
         Ok(GateLogEntry {
             id,
             kind: self.kind,

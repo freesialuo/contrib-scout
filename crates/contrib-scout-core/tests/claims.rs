@@ -435,11 +435,19 @@ fn gate_log_tolerates_a_non_text_error_in_a_snapshot() {
         .join("scout.db");
     let store = Store::open(&path).unwrap();
     let conn = rusqlite::Connection::open(&path).unwrap();
+    // Valid for SQLite's json_valid (depth limit 1000) but beyond serde_json's
+    // 128-level recursion limit.
+    let deep = format!(
+        r#"{{"error":"deep","x":{}{}}}"#,
+        "[".repeat(200),
+        "]".repeat(200)
+    );
     for (snapshot, kind) in [
         (r#"{"error":7}"#, "start"),
         (r#"{"error":{"code":"x"}}"#, "pr"),
         (r#"{"error":null}"#, "start"),
         ("not json", "start"),
+        (deep.as_str(), "pr"),
     ] {
         conn.execute(
             "INSERT INTO gate_log (kind, issue_ref, agent_id, verdict, reasons_json, snapshot_json, as_of)
@@ -454,11 +462,11 @@ fn gate_log_tolerates_a_non_text_error_in_a_snapshot() {
         let errors: Vec<Option<&str>> = entries.iter().map(|e| e.error.as_deref()).collect();
         assert_eq!(
             errors,
-            [None, None, Some(r#"{"code":"x"}"#), Some("7")],
+            [Some("deep"), None, None, Some(r#"{"code":"x"}"#), Some("7")],
             "full={full}"
         );
-        // The corrupt snapshot lists without a report; the others carry theirs.
+        // Corrupt or unreadable snapshots list without a report; the others carry theirs.
         let reports: Vec<bool> = entries.iter().map(|e| e.report.is_some()).collect();
-        assert_eq!(reports, [false, full, full, full], "full={full}");
+        assert_eq!(reports, [false, false, full, full, full], "full={full}");
     }
 }
