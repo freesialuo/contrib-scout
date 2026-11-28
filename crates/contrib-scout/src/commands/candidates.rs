@@ -7,6 +7,7 @@ use anyhow::Result;
 use chrono::SecondsFormat;
 use clap::Args;
 use contrib_scout_core::discover::{Candidate, CandidateQuery, Discovery, Pipeline};
+use contrib_scout_core::models::ClaimStatus;
 use contrib_scout_core::RepoName;
 use serde_json::json;
 
@@ -30,8 +31,8 @@ pub struct CandidatesArgs {
     /// Do not exclude repositories marked as banning AI or skip-marked issues.
     #[arg(long)]
     pub include_marked: bool,
-    /// Also show issues with an active claim held by another agent (without
-    /// --agent, every claimed issue is hidden by default).
+    /// Also show issues with a live (active or submitted) claim held by another
+    /// agent (without --agent, every claimed issue is hidden by default).
     #[arg(long)]
     pub include_claimed: bool,
 }
@@ -59,8 +60,13 @@ fn parse_label(value: &str) -> Result<String, String> {
 fn line(candidate: &Candidate) -> String {
     let mut line = candidate_line(candidate);
     if let Some(claim) = &candidate.claim {
+        let submitted = if claim.status == ClaimStatus::Submitted {
+            ", PR submitted"
+        } else {
+            ""
+        };
         line.push_str(&format!(
-            "  (claimed by {} until {})",
+            "  (claimed by {} until {}{submitted})",
             claim.agent,
             claim.lease_until.to_rfc3339_opts(SecondsFormat::Secs, true)
         ));

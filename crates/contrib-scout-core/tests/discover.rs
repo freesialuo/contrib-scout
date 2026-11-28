@@ -9,7 +9,7 @@ use contrib_scout_core::discover::{
 use contrib_scout_core::gateway::{Budget, Gateway, HostPolicy};
 use contrib_scout_core::index::{IssueIndexer, SyncReport};
 use contrib_scout_core::models::{
-    Evidence, IssueDetail, IssueRef, PolicyMark, PolicyScope, ReminderKind, Stance,
+    ClaimStatus, Evidence, IssueDetail, IssueRef, PolicyMark, PolicyScope, ReminderKind, Stance,
 };
 use contrib_scout_core::store::{SharedStore, Store};
 use contrib_scout_core::transport::fixture::Recorded;
@@ -644,6 +644,92 @@ fn claim(h: &Harness, issue: &str, agent: &str, started_hours_ago: i64, lease_ho
             None,
         )
         .unwrap();
+}
+
+fn submit(h: &Harness, issue: &str, agent: &str, lease_hours: i64) {
+    let now = Utc::now();
+    let submitted = h
+        .store
+        .lock()
+        .unwrap()
+        .submit_claim(
+            &issue.parse().unwrap(),
+            &agent.parse().unwrap(),
+            now,
+            now + TimeDelta::hours(lease_hours),
+            "https://github.com/a/one/pull/99",
+        )
+        .unwrap();
+    assert!(submitted.is_some(), "{agent} holds {issue}");
+}
+
+#[test]
+fn candidates_treat_submitted_claims_as_claimed() {
+    let h = harness("submitted-claims", 50);
+    let gfi = &["good first issue"][..];
+    for number in 1..=3 {
+        insert_issue(&h.db, "a/one", number, "open", gfi, &[], 0, json!({}));
+    }
+    claim(&h, "a/one#1", "agent-b", 0, 48);
+    submit(&h, "a/one#1", "agent-b", 48);
+    claim(&h, "a/one#2", "agent-a", 0, 48);
+    submit(&h, "a/one#2", "agent-a", 48);
+    // Submitted, then the lease lapsed: it no longer hides anything.
+    claim(&h, "a/one#3", "agent-b", 0, 48);
+    submit(&h, "a/one#3", "agent-b", 0);
+
+    let as_agent = |agent: Option<&str>, include_claimed: bool| {
+        h.pipeline
+            .candidates(&CandidateQuery {
+                limit: 20,
+                agent: agent.map(|a| a.parse().unwrap()),
+                include_claimed,
+                ..CandidateQuery::default()
+            })
+            .unwrap()
+    };
+    let claim_of = |report: &contrib_scout_core::discover::CandidatesReport, number: u64| {
+        report
+            .candidates
+            .iter()
+            .find(|c| c.issue.issue.number == number)
+            .unwrap()
+            .claim
+            .clone()
+    };
+
+    // Another agent's submitted claim hides the issue; the holder sees its own.
+    let mine = as_agent(Some("agent-a"), false);
+    assert_eq!(numbers_of(&mine), [2, 3]);
+    assert_eq!(mine.excluded_claimed, 1);
+    let own = claim_of(&mine, 2).expect("own submitted claim is reported");
+    assert_eq!(own.agent.as_str(), "agent-a");
+    assert_eq!(own.status, ClaimStatus::Submitted);
+    assert_eq!(
+        own.pr_url.as_deref(),
+        Some("https://github.com/a/one/pull/99")
+    );
+    assert_eq!(
+        claim_of(&mine, 3),
+        None,
+        "a lapsed submitted claim hides nothing"
+    );
+
+    let all = as_agent(Some("agent-a"), true);
+    assert_eq!(numbers_of(&all), [1, 2, 3]);
+    let other = claim_of(&all, 1).expect("shown with --include-claimed");
+    assert_eq!(other.agent.as_str(), "agent-b");
+    assert_eq!(other.status, ClaimStatus::Submitted);
+    let value = serde_json::to_value(&all).unwrap();
+    let listed = value["candidates"].as_array().unwrap();
+    let one = listed
+        .iter()
+        .find(|c| c["issue"]["issue"] == "a/one#1")
+        .unwrap();
+    assert_eq!(one["claim"]["status"], "submitted", "{one}");
+    assert_eq!(one["claim"]["pr_url"], "https://github.com/a/one/pull/99");
+
+    assert_eq!(numbers_of(&as_agent(None, false)), [3]);
 }
 
 #[test]

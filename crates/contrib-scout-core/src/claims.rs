@@ -1,11 +1,13 @@
 //! Claim service over the [`Coordinator`] (§9).
 //! Claims are local only — never written to GitHub. Default lease 48h
-//! (`claim_lease`); a passing `gate start` or `claim renew` extends it; expired
-//! leases are released automatically (marked `expired` on the next write).
+//! (`claim_lease`); a passing `gate start`, `claim renew` or `claim submit`
+//! extends it; expired leases are released automatically (marked `expired` on
+//! the next write). `active` and `submitted` claims are both live: they hold
+//! the issue against other agents until released or lapsed.
 
 use crate::coordinator::Coordinator;
 use crate::error::{Result, ScoutError};
-use crate::models::{AgentId, Claim, ClaimOutcome, IssueRef};
+use crate::models::{AgentId, Claim, ClaimOutcome, ClaimStatus, IssueRef, RepoName};
 use crate::store::{SharedStore, Store};
 use chrono::{DateTime, TimeDelta, Utc};
 use std::sync::{Arc, MutexGuard, PoisonError};
@@ -68,14 +70,34 @@ impl ClaimService {
         }
     }
 
-    /// `claim release`. Returns false when `agent` held no active claim.
+    /// `claim submit`: the holder records its PR. Marks the claim `submitted`
+    /// and restarts the lease at `now + lease`; the claim stays live (it keeps
+    /// blocking other agents, can be renewed or released) and lapses like any
+    /// other once the lease ends. `pr_url` must be a github.com pull request
+    /// URL (any repository; see [`canonical_pr_url`]), else `ScoutError::Usage`.
+    /// Fails with `ScoutError::NotFound` if `agent` holds no live claim.
+    pub fn submit(&self, issue: &IssueRef, agent: &AgentId, pr_url: &str) -> Result<Claim> {
+        let pr_url = canonical_pr_url(pr_url)?;
+        let now = Utc::now();
+        self.store()
+            .submit_claim(issue, agent, now, lease_end(now, self.lease), &pr_url)?
+            .ok_or_else(|| not_held(issue, agent))
+    }
+
+    /// `claim release`. Returns false when `agent` held no live claim.
     pub fn release(&self, issue: &IssueRef, agent: &AgentId) -> Result<bool> {
         self.store().release_claim(issue, agent, Utc::now())
     }
 
-    /// `claim list`: active claims, optionally for one agent.
+    /// `claim list`: live (active and submitted) claims, optionally for one agent.
     pub fn list(&self, agent: Option<&AgentId>) -> Result<Vec<Claim>> {
         self.store().claims(agent, Utc::now())
+    }
+
+    /// `claim list --status`: claims in one effective status (a lapsed lease
+    /// counts as `expired`), optionally for one agent. Read-only.
+    pub fn list_status(&self, agent: Option<&AgentId>, status: &ClaimStatus) -> Result<Vec<Claim>> {
+        self.store().claims_by_status(agent, status, Utc::now())
     }
 
     /// The unexpired claim on `issue`, whoever holds it.
@@ -94,4 +116,50 @@ fn not_held(issue: &IssueRef, agent: &AgentId) -> anyhow::Error {
         what: format!("an active claim on {issue} held by {agent}"),
     }
     .into()
+}
+
+/// Validates a `claim submit --pr` URL and returns its canonical form,
+/// `https://github.com/{owner}/{repo}/pull/{N}`.
+///
+/// Requires `https`, the host issues live on (`github.com`, or `www.github.com`
+/// as issue refs accept; no credentials or port) and a `/{owner}/{repo}/pull/{N}` path with a valid owner, repository
+/// and positive number. Anything after the number (`/files`, a query, a
+/// fragment) is dropped, so a URL copied from the browser works. The PR may be
+/// in any repository: it normally lives in the issue's (forks open PRs
+/// against upstream), but fixes from another repository are legitimate, and
+/// the live `gate pr` check sees the linked PR either way.
+pub fn canonical_pr_url(input: &str) -> Result<String> {
+    let input = input.trim();
+    let invalid = |why: &str| -> anyhow::Error {
+        ScoutError::Usage(format!(
+            "--pr must be a GitHub pull request URL like https://github.com/owner/repo/pull/123 ({why}), got {input:?}"
+        ))
+        .into()
+    };
+    let url = reqwest::Url::parse(input).map_err(|_| invalid("not a URL"))?;
+    if url.scheme() != "https" {
+        return Err(invalid("must be https"));
+    }
+    if !matches!(url.host_str(), Some("github.com" | "www.github.com"))
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(invalid("must be on github.com"));
+    }
+    let mut segments = url.path_segments().ok_or_else(|| invalid("no path"))?;
+    let (Some(owner), Some(name), Some("pull"), Some(number)) = (
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+    ) else {
+        return Err(invalid("expected /owner/repo/pull/N"));
+    };
+    let repo = RepoName::new(owner, name).map_err(|e| invalid(&e.reason))?;
+    let number = match number.parse::<u64>() {
+        Ok(n) if n > 0 && number.bytes().all(|b| b.is_ascii_digit()) => n,
+        _ => return Err(invalid("the PR number must be a positive integer")),
+    };
+    Ok(format!("https://github.com/{repo}/pull/{number}"))
 }

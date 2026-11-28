@@ -120,7 +120,7 @@ pub struct GateInputs {
     pub mark: Option<PolicyMark>,
     /// Local, agent-written (§5b).
     pub issue_mark: Option<IssueMarkStatus>,
-    /// The active claim on the issue, whoever holds it (before any acquire).
+    /// The live (active or submitted) claim on the issue, whoever holds it (before any acquire).
     pub claim: Option<Claim>,
 }
 
