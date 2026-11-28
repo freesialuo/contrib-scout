@@ -3,8 +3,10 @@
 use chrono::{DateTime, TimeDelta, TimeZone, Utc};
 use contrib_scout_core::config::Config;
 use contrib_scout_core::gateway::{Budget, Gateway, HostPolicy};
-use contrib_scout_core::index::{GitHubIndexer, IssueIndexer, SyncSkip};
-use contrib_scout_core::store::{IssueFilter, SharedStore, Store, SyncState};
+use contrib_scout_core::index::{parse_issue_row, GitHubIndexer, IssueIndexer, SyncSkip};
+use contrib_scout_core::issue_marks::{mark_issue, IssueVerdict, NewIssueMark};
+use contrib_scout_core::store::issues::GONE_STATE;
+use contrib_scout_core::store::{CachedResponse, IssueFilter, SharedStore, Store, SyncState};
 use contrib_scout_core::transport::fixture::Recorded;
 use contrib_scout_core::transport::{ApiResponse, FixtureTransport};
 use contrib_scout_core::{Freshness, IssueRef, RepoName, ScoutError};
@@ -934,4 +936,325 @@ fn issue_detail_says_when_the_number_is_a_pull_request() {
         .issue(&issue_ref(9))
         .unwrap()
         .is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Issues that left the repository (transferred, deleted, converted)
+// ---------------------------------------------------------------------------
+
+/// Indexes open issues 8 and 9 as fetched an hour ago and puts a shortlist
+/// mark on 9.
+fn seed_indexed(h: &Harness) {
+    let fetched = Utc::now() - TimeDelta::hours(1);
+    let rows: Vec<_> = [8, 9]
+        .into_iter()
+        .map(|n| {
+            let raw = issue(n, at(1, 0), "open", 0);
+            (parse_issue_row(&repo(), &raw, fetched).unwrap(), raw)
+        })
+        .collect();
+    let mut store = h.store.lock().unwrap();
+    store.save_issues(&rows).unwrap();
+    mark_issue(
+        &mut store,
+        NewIssueMark {
+            issue: issue_ref(9),
+            verdict: IssueVerdict::Shortlist,
+            reason: None,
+            note: "worth doing".into(),
+            expires_at: None,
+        },
+        &"agent-a".parse().unwrap(),
+        Utc::now(),
+    )
+    .unwrap();
+}
+
+/// What `candidates` and `discover` read from the index.
+fn candidate_numbers(h: &Harness) -> Vec<u64> {
+    let mut numbers: Vec<u64> = h
+        .store
+        .lock()
+        .unwrap()
+        .open_unassigned_issues(&[])
+        .unwrap()
+        .iter()
+        .map(|indexed| indexed.row.issue.number)
+        .collect();
+    numbers.sort_unstable();
+    numbers
+}
+
+fn stored_state(h: &Harness, number: u64) -> String {
+    let store = h.store.lock().unwrap();
+    let row = store.issue(&issue_ref(number)).unwrap().unwrap().data;
+    row.state.as_str().to_owned()
+}
+
+/// The issue mark and its history survive a tombstone.
+fn assert_mark_kept(h: &Harness) {
+    let store = h.store.lock().unwrap();
+    let status = store.issue_mark_status(&issue_ref(9), Utc::now()).unwrap();
+    assert_eq!(status.unwrap().mark.note, "worth doing");
+    assert_eq!(store.issue_mark_history(&issue_ref(9)).unwrap().len(), 1);
+}
+
+fn assert_gone_error(error: &anyhow::Error, reason: &str) {
+    assert!(
+        matches!(ScoutError::find(error), Some(ScoutError::NotFound { .. })),
+        "{error:#}"
+    );
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("issue o/r#9 no longer exists in o/r"),
+        "{message}"
+    );
+    assert!(message.contains(reason), "{message}");
+    assert!(
+        message.contains("it is no longer offered as a candidate"),
+        "{message}"
+    );
+}
+
+#[test]
+fn detail_404_takes_the_issue_out_of_candidates_and_keeps_its_mark() {
+    let h = harness(10);
+    seed_indexed(&h);
+    assert_eq!(candidate_numbers(&h), [8, 9]);
+    h.fixture.expect_get(
+        ISSUE,
+        ApiResponse::json(404, &json!({"message": "Not Found"})),
+    );
+    let error = h
+        .indexer
+        .issue(&issue_ref(9), Freshness::Default)
+        .unwrap_err();
+    assert_gone_error(&error, "HTTP 404");
+    assert_eq!(candidate_numbers(&h), [8]);
+    assert_eq!(stored_state(&h, 9), GONE_STATE);
+    assert_mark_kept(&h);
+
+    // The cached 404 answers again without touching anything else.
+    let again = h
+        .indexer
+        .issue(&issue_ref(9), Freshness::Default)
+        .unwrap_err();
+    assert!(
+        format!("{again:#}").contains("no longer exists"),
+        "{again:#}"
+    );
+    assert_eq!(h.fixture.request_count(), 1);
+}
+
+#[test]
+fn live_410_and_301_take_the_issue_out_of_candidates() {
+    for (status, reason) in [(410, "HTTP 410"), (301, "HTTP 301: transferred")] {
+        let h = harness(10);
+        seed_indexed(&h);
+        h.fixture.expect_get(
+            ISSUE,
+            ApiResponse::json(status, &json!({"message": "gone or moved"})),
+        );
+        let live = Freshness::Live.live().unwrap();
+        let error = h.indexer.issue_live(&issue_ref(9), live).unwrap_err();
+        assert_gone_error(&error, reason);
+        assert_eq!(candidate_numbers(&h), [8], "HTTP {status}");
+        assert_mark_kept(&h);
+    }
+}
+
+#[test]
+fn followed_transfer_redirect_takes_the_issue_out_of_candidates() {
+    let h = harness(10);
+    seed_indexed(&h);
+    // `gh` followed the 301: the answer is the issue in its new repository.
+    let mut moved = issue(12, at(2, 0), "open", 0);
+    moved["repository_url"] = json!("https://api.github.com/repos/new/home");
+    moved["html_url"] = json!("https://github.com/new/home/issues/12");
+    h.fixture.expect_get(ISSUE, ApiResponse::json(200, &moved));
+    let error = h
+        .indexer
+        .issue(&issue_ref(9), Freshness::Fresh)
+        .unwrap_err();
+    assert_gone_error(&error, "now new/home#12");
+    h.fixture.assert_drained();
+    assert_eq!(candidate_numbers(&h), [8]);
+    // The new issue is not stored under the old repository.
+    let store = h.store.lock().unwrap();
+    assert!(store.issue(&issue_ref(12)).unwrap().is_none());
+    drop(store);
+    assert_mark_kept(&h);
+
+    // The same number under another name is a renamed repository, whose
+    // listing `gh` follows too: the issue stays a candidate.
+    let h = harness(10);
+    seed_indexed(&h);
+    let mut renamed = issue(9, at(2, 0), "open", 0);
+    renamed["repository_url"] = json!("https://api.github.com/repos/o/renamed");
+    renamed["html_url"] = json!("https://github.com/o/renamed/issues/9");
+    h.fixture
+        .expect_get(ISSUE, ApiResponse::json(200, &renamed));
+    h.fixture
+        .expect_get(TIMELINE, ApiResponse::json(200, &json!([])));
+    h.indexer.issue(&issue_ref(9), Freshness::Fresh).unwrap();
+    h.fixture.assert_drained();
+    assert_eq!(candidate_numbers(&h), [8, 9]);
+}
+
+#[test]
+fn a_cached_404_tombstones_only_rows_fetched_before_it() {
+    let cached_404 = |h: &Harness, at: DateTime<Utc>| {
+        h.store
+            .lock()
+            .unwrap()
+            .save_response(
+                &CachedResponse {
+                    key: format!("GET {ISSUE}"),
+                    status: 404,
+                    etag: None,
+                    last_modified: None,
+                    headers: Vec::new(),
+                    body: br#"{"message":"Not Found"}"#.to_vec(),
+                },
+                at,
+            )
+            .unwrap();
+    };
+    // A 404 cached after the row was indexed (e.g. before this rule existed).
+    let h = harness(10);
+    seed_indexed(&h);
+    cached_404(&h, Utc::now());
+    let error = h
+        .indexer
+        .issue(&issue_ref(9), Freshness::Offline)
+        .unwrap_err();
+    assert_gone_error(&error, "HTTP 404");
+    assert_eq!(candidate_numbers(&h), [8]);
+    assert_eq!(h.fixture.request_count(), 0);
+
+    // A 404 cached before the row was indexed says nothing about it.
+    let h = harness(10);
+    seed_indexed(&h);
+    cached_404(&h, Utc::now() - TimeDelta::hours(2));
+    let error = h
+        .indexer
+        .issue(&issue_ref(9), Freshness::Offline)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("was not found in o/r"),
+        "{error:#}"
+    );
+    assert_eq!(candidate_numbers(&h), [8, 9]);
+}
+
+#[test]
+fn transient_failures_never_remove_an_issue() {
+    let h = harness(10);
+    seed_indexed(&h);
+    h.fixture.expect_get(
+        ISSUE,
+        ApiResponse::json(500, &json!({"message": "Server Error"})),
+    );
+    let error = h
+        .indexer
+        .issue(&issue_ref(9), Freshness::Fresh)
+        .unwrap_err();
+    assert!(matches!(
+        ScoutError::find(&error),
+        Some(ScoutError::HttpStatus { status: 500, .. })
+    ));
+    h.fixture.expect_network_down(ISSUE);
+    let live = Freshness::Live.live().unwrap();
+    let error = h.indexer.issue_live(&issue_ref(9), live).unwrap_err();
+    assert!(matches!(
+        ScoutError::find(&error),
+        Some(ScoutError::NetworkUnavailable { .. })
+    ));
+    h.fixture.expect_get(
+        ISSUE,
+        ApiResponse::json(429, &json!({"message": "rate limited"})),
+    );
+    assert!(h.indexer.issue(&issue_ref(9), Freshness::Fresh).is_err());
+    h.fixture.assert_drained();
+    assert_eq!(candidate_numbers(&h), [8, 9]);
+    assert_eq!(stored_state(&h, 9), "open");
+}
+
+#[test]
+fn a_pull_request_detail_takes_the_number_out_of_candidates() {
+    let h = harness(10);
+    seed_indexed(&h);
+    let mut body = issue(9, at(2, 0), "open", 0);
+    body["pull_request"] = json!({"html_url": "https://github.com/o/r/pull/9"});
+    h.fixture.expect_get(ISSUE, ApiResponse::json(200, &body));
+    h.fixture
+        .expect_get(TIMELINE, ApiResponse::json(200, &json!([])));
+    let detail = h.indexer.issue(&issue_ref(9), Freshness::Fresh).unwrap();
+    assert!(detail.is_pull_request);
+    assert_eq!(candidate_numbers(&h), [8]);
+    assert_mark_kept(&h);
+}
+
+#[test]
+fn a_tombstone_survives_stale_pages_and_yields_to_a_later_listing() {
+    let h = harness(10);
+    seed_indexed(&h);
+    let gone_at = Utc::now() - TimeDelta::minutes(10);
+    assert!(h
+        .store
+        .lock()
+        .unwrap()
+        .mark_issue_gone(&issue_ref(9), gone_at)
+        .unwrap());
+    assert_eq!(candidate_numbers(&h), [8]);
+
+    // A page fetched before the "gone" answer (a sync racing the detail
+    // read) does not bring it back, even with a newer `updated_at`.
+    let raw = issue(9, at(3, 0), "open", 1);
+    let stale = parse_issue_row(&repo(), &raw, gone_at - TimeDelta::minutes(1)).unwrap();
+    let stats = h
+        .store
+        .lock()
+        .unwrap()
+        .save_issues(&[(stale, raw)])
+        .unwrap();
+    assert_eq!(stats.unchanged, 1);
+    assert_eq!(candidate_numbers(&h), [8]);
+    assert_eq!(stored_state(&h, 9), GONE_STATE);
+
+    // A sync that does not list it leaves the tombstone alone...
+    h.fixture
+        .expect_get(FIRST, page(vec![issue(8, at(1, 0), "open", 0)], None));
+    h.indexer.sync(&repo(), Freshness::Fresh).unwrap();
+    assert_eq!(candidate_numbers(&h), [8]);
+
+    // ...and one that lists it again (GitHub says it is back) re-adds it.
+    h.fixture.expect_any_get(page(
+        vec![issue(8, at(1, 0), "open", 0), issue(9, at(1, 0), "open", 0)],
+        None,
+    ));
+    let report = h.indexer.sync(&repo(), Freshness::Fresh).unwrap();
+    h.fixture.assert_drained();
+    assert!(report.has_changes());
+    assert_eq!(candidate_numbers(&h), [8, 9]);
+    assert_mark_kept(&h);
+}
+
+#[test]
+fn a_404_for_an_unindexed_issue_does_not_claim_it_was_removed() {
+    let h = harness(10);
+    h.fixture.expect_get(
+        ISSUE,
+        ApiResponse::json(404, &json!({"message": "Not Found"})),
+    );
+    let error = h
+        .indexer
+        .issue(&issue_ref(9), Freshness::Fresh)
+        .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("was not found in o/r (HTTP 404"),
+        "{message}"
+    );
+    assert!(!message.contains("no longer"), "{message}");
 }

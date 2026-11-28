@@ -363,8 +363,10 @@ fn repos_from_search(body: &Value) -> Vec<RepoName> {
     repos
 }
 
+/// A time in the future (the clock was wrong when it was written) counts as
+/// expired, not as age 0, as in the gateway's `needs_fetch`.
 fn age(at: DateTime<Utc>, now: DateTime<Utc>) -> std::time::Duration {
-    (now - at).to_std().unwrap_or_default()
+    (now - at).to_std().unwrap_or(std::time::Duration::MAX)
 }
 
 fn is_bans(mark: Option<&PolicyMark>) -> bool {
