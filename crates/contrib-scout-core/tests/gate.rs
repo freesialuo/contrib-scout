@@ -1155,6 +1155,36 @@ fn recovery_matches_case_insensitive_logins_and_closing_references() {
 }
 
 #[test]
+fn recovery_when_both_reads_say_open_and_disagreeing_reads_still_block_others() {
+    // Both reads report the own PR open: recovered.
+    let h = harness();
+    put_mark(&h, |_| {});
+    lapsed_submission(&h, "a1", OWN_PR);
+    let spec = Spec {
+        timeline: vec![linked_pr(8, "me", "open")],
+        closing: vec![closing_pr(8, "me", "OPEN", "fix-7")],
+        ..Spec::default()
+    };
+    let report = start(&h, &spec, "a1");
+    assert_eq!(report.verdict, GateVerdict::Pass, "{:?}", report.blocked_by);
+    assert_eq!(report.claim.unwrap().status, ClaimStatus::Submitted);
+
+    // Unchanged for others' PRs: timeline open + GraphQL closed blocks, and
+    // the merged state shown is the blocking `open`.
+    let h = harness();
+    put_mark(&h, |_| {});
+    let spec = Spec {
+        timeline: vec![linked_pr(8, "someone", "open")],
+        closing: vec![closing_pr(8, "someone", "CLOSED", "x")],
+        ..Spec::default()
+    };
+    let report = start(&h, &spec, "a1");
+    assert_eq!(reasons(&report), [BlockReason::PrExists]);
+    let linked = &report.raw.issue.as_ref().unwrap().linked_prs;
+    assert_eq!(linked[0].state.as_deref(), Some("open"));
+}
+
+#[test]
 fn recovery_fails_closed_unless_it_is_demonstrably_your_own_pr() {
     type Setup = fn(&Harness) -> (Spec, &'static str);
     let cases: Vec<(&str, Setup, Vec<BlockReason>)> = vec![
@@ -1264,6 +1294,36 @@ fn recovery_fails_closed_unless_it_is_demonstrably_your_own_pr() {
                 (
                     Spec {
                         closing: vec![closing_pr(8, "me", "MERGED", "fix-7")],
+                        ..Spec::default()
+                    },
+                    "a1",
+                )
+            },
+            vec![BlockReason::PrExists],
+        ),
+        (
+            "the timeline says open but the closing reference says closed",
+            |h| {
+                lapsed_submission(h, "a1", OWN_PR);
+                (
+                    Spec {
+                        timeline: vec![linked_pr(8, "me", "open")],
+                        closing: vec![closing_pr(8, "me", "CLOSED", "fix-7")],
+                        ..Spec::default()
+                    },
+                    "a1",
+                )
+            },
+            vec![BlockReason::PrExists],
+        ),
+        (
+            "the timeline says closed but the closing reference says open",
+            |h| {
+                lapsed_submission(h, "a1", OWN_PR);
+                (
+                    Spec {
+                        timeline: vec![linked_pr(8, "me", "closed")],
+                        closing: vec![closing_pr(8, "me", "OPEN", "fix-7")],
                         ..Spec::default()
                     },
                     "a1",

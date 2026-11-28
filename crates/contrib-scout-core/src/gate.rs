@@ -41,6 +41,7 @@ use crate::models::{
 use crate::policy::files::graphql_data;
 use crate::policy::{GitHubPolicyFiles, PolicyFiles};
 use crate::profile::{GitHubProfiler, RepoProfiler};
+use crate::store::claims::Recovery;
 use crate::store::{SharedStore, Store};
 use crate::transport::ApiRequest;
 use anyhow::Context;
@@ -127,6 +128,17 @@ pub struct GateInputs {
     /// ([`ClaimService::lapsed_submission`]). Its `pr_url` is the one linked
     /// PR that may be recovered instead of blocking with `pr_exists`.
     pub lapsed_submission: Option<Claim>,
+    /// URLs of linked PRs that any live read (the timeline or the closing
+    /// references) reported as anything but `open`. Blocking still follows
+    /// the merged state in [`IssueDetail::linked_prs`]; this only makes the
+    /// recovery exception stricter: it never applies to these PRs.
+    pub not_open_prs: Vec<String>,
+}
+
+/// What `settle_claim` needs to repeat `evaluate`'s recovery decision.
+struct RecoveryInputs {
+    lapsed: Option<Claim>,
+    not_open: Vec<String>,
 }
 
 /// `pass` with no findings, else `blocked`.
@@ -235,12 +247,14 @@ fn same_pr_url(a: &str, b: &str) -> bool {
 /// caller's own submitted PR, so it does not block with `pr_exists`. All of:
 /// no live claim on the issue; `lapsed` is the caller's own lapsed claim that
 /// recorded a PR with `claim submit` (the most recent claim on the issue); the
-/// PR is open; its URL equals that `pr_url`; and its author is the
-/// authenticated GitHub user. Anything unknown fails closed.
+/// PR is open, and no live read reported it otherwise (`not_open`); its URL
+/// equals that `pr_url`; and its author is the authenticated GitHub user.
+/// Anything unknown fails closed.
 fn is_recoverable_pr(
     kind: GateKind,
     live_claim: Option<&Claim>,
     lapsed: Option<&Claim>,
+    not_open: &[String],
     agent: &AgentId,
     viewer: &str,
     pr: &LinkedPr,
@@ -253,6 +267,9 @@ fn is_recoverable_pr(
         && &lapsed.agent == agent
         && lapsed.status == ClaimStatus::Expired
         && pr.state.as_deref() == Some("open")
+        && !not_open
+            .iter()
+            .any(|url| *url == pr.url || same_pr_url(url, &pr.url))
         && same_login(pr.author.as_deref(), viewer)
         && lapsed
             .pr_url
@@ -283,6 +300,34 @@ fn claimed_by_other(claim: &Claim) -> GateFinding {
             claim.lease_until.to_rfc3339()
         ),
     }
+}
+
+/// The own-PR recovery fell through in `settle_claim`: the PRs `evaluate`
+/// excluded block again with `pr_exists` (as a `gate start` run now would
+/// decide), their `own_pr_excluded` observations are withdrawn, and the gate
+/// is blocked.
+fn unexclude(report: &mut GateReport, excluded: &[LinkedPr], why: &str) {
+    report.observations.retain(|o| {
+        o.kind != ObservationKind::OwnPrExcluded
+            || !excluded.iter().any(|pr| o.url.as_deref() == Some(&pr.url))
+    });
+    for pr in excluded {
+        let by = pr
+            .author
+            .as_deref()
+            .map(|a| format!(", by {a}"))
+            .unwrap_or_default();
+        report.blocked_by.push(GateFinding {
+            reason: BlockReason::PrExists,
+            detail: format!(
+                "{} ({}{by}) is linked via {}; it is not excluded as your own PR: {why}",
+                pr.url,
+                pr.state.as_deref().unwrap_or("unknown"),
+                pr.event
+            ),
+        });
+    }
+    report.verdict = GateVerdict::Blocked;
 }
 
 /// Pure decision over live inputs; no I/O. The claim is not acquired here.
@@ -425,6 +470,7 @@ pub fn evaluate(
             kind,
             inputs.claim.as_ref(),
             inputs.lapsed_submission.as_ref(),
+            &inputs.not_open_prs,
             agent,
             &viewer,
             pr,
@@ -743,10 +789,24 @@ pub fn parse_closing_prs(nodes: &[Value]) -> Vec<LinkedPr> {
 /// Adds closing-reference PRs to the timeline's linked PRs: new URLs are
 /// appended, known ones get missing author / state / head branch filled in,
 /// and a timeline `closed` gives way to a GraphQL `merged` or `open`.
-fn merge_linked_prs(detail: Live<IssueDetail>, closing: Live<Vec<LinkedPr>>) -> Live<IssueDetail> {
+///
+/// Also returns the URLs that either read reported as anything but `open`
+/// ([`GateInputs::not_open_prs`]), before the states are merged.
+fn merge_linked_prs(
+    detail: Live<IssueDetail>,
+    closing: Live<Vec<LinkedPr>>,
+) -> (Live<IssueDetail>, Vec<String>) {
     let as_of = detail.as_of().min(closing.as_of());
     let mut detail = detail.into_inner();
-    for pr in closing.into_inner() {
+    let closing = closing.into_inner();
+    let not_open: Vec<String> = detail
+        .linked_prs
+        .iter()
+        .chain(&closing)
+        .filter(|pr| pr.state.as_deref() != Some("open"))
+        .map(|pr| pr.url.clone())
+        .collect();
+    for pr in closing {
         match detail
             .linked_prs
             .iter_mut()
@@ -758,13 +818,9 @@ fn merge_linked_prs(detail: Live<IssueDetail>, closing: Live<Vec<LinkedPr>>) -> 
                 }
                 // Fail closed: a blocking GraphQL state (merged, open) beats
                 // a timeline `closed` that may predate the merge.
-                // A GraphQL `merged` also beats a timeline `open` (merged is
-                // final), so the own-PR recovery never takes a merged PR as open.
                 let reopened_or_merged = pr.state.as_deref().is_some_and(|s| s != "closed");
-                let merged = pr.state.as_deref() == Some("merged");
                 if known.state.is_none()
                     || (known.state.as_deref() == Some("closed") && reopened_or_merged)
-                    || (known.state.as_deref() == Some("open") && merged)
                 {
                     known.state = pr.state;
                 }
@@ -775,7 +831,7 @@ fn merge_linked_prs(detail: Live<IssueDetail>, closing: Live<Vec<LinkedPr>>) -> 
             None => detail.linked_prs.push(pr),
         }
     }
-    Live::new(detail, as_of, false)
+    (Live::new(detail, as_of, false), not_open)
 }
 
 /// The default gatekeeper over the live service methods and one [`Gateway`].
@@ -893,7 +949,7 @@ impl LiveGatekeeper {
             .into());
         }
         let closing = self.closing_prs(issue)?;
-        let detail = merge_linked_prs(detail, closing);
+        let (detail, not_open_prs) = merge_linked_prs(detail, closing);
         let policy_files = self
             .policy_files
             .fetch_live(&issue.repo, live, kind == GateKind::Pr)?;
@@ -932,6 +988,7 @@ impl LiveGatekeeper {
             issue_mark,
             claim,
             lapsed_submission,
+            not_open_prs,
         })
     }
 
@@ -943,57 +1000,84 @@ impl LiveGatekeeper {
         issue: &IssueRef,
         agent: &AgentId,
         options: &PrOptions,
-        lapsed: Option<&Claim>,
+        recovery: &RecoveryInputs,
     ) -> Result<()> {
         if report.verdict != GateVerdict::Pass {
             return Ok(());
         }
         match report.kind {
             GateKind::Start => {
-                // The same decision `evaluate` made: a linked PR was
-                // excluded as this agent's own lapsed submission.
+                // The same decision `evaluate` made: the linked PRs excluded
+                // as this agent's own lapsed submission.
                 let viewer = report.viewer.as_deref().unwrap_or_default();
-                let recovered = lapsed.and_then(|lapsed| {
-                    let prs = &report.raw.issue.as_ref()?.linked_prs;
-                    prs.iter()
-                        .any(|pr| {
+                let excluded: Vec<LinkedPr> = match (&recovery.lapsed, &report.raw.issue) {
+                    (Some(lapsed), Some(detail)) => detail
+                        .linked_prs
+                        .iter()
+                        .filter(|pr| {
                             is_recoverable_pr(
                                 GateKind::Start,
                                 None,
                                 Some(lapsed),
+                                &recovery.not_open,
                                 agent,
                                 viewer,
                                 pr,
                             )
                         })
-                        .then(|| lapsed.pr_url.clone())
-                        .flatten()
-                });
-                // Recovery acquires straight into `submitted` in one
-                // transaction, so no `active` claim without its PR is left.
-                let outcome = match &recovered {
-                    Some(pr_url) => self.claims.recover(issue, agent, pr_url)?,
-                    None => self.claims.acquire(issue, agent)?,
+                        .cloned()
+                        .collect(),
+                    _ => Vec::new(),
                 };
-                match outcome {
-                    ClaimOutcome::Acquired { claim } | ClaimOutcome::Renewed { claim } => {
-                        if recovered.is_some() {
-                            report.observations.push(observe(
-                                ObservationKind::ClaimRecovered,
-                                ObservationSeverity::Info,
-                                format!(
-                                    "your claim lapsed while your PR was open; it was re-acquired and restored to submitted (lease until {})",
-                                    claim.lease_until.to_rfc3339()
-                                ),
-                                claim.pr_url.clone(),
-                            ));
+                let lapsed = recovery.lapsed.as_ref().filter(|_| !excluded.is_empty());
+                let Some(lapsed) = lapsed else {
+                    match self.claims.acquire(issue, agent)? {
+                        ClaimOutcome::Acquired { claim } | ClaimOutcome::Renewed { claim } => {
+                            report.claim = Some(claim);
                         }
+                        ClaimOutcome::HeldByOther { claim } => {
+                            report.blocked_by.push(claimed_by_other(&claim));
+                            report.verdict = GateVerdict::Blocked;
+                        }
+                    }
+                    return Ok(());
+                };
+                // Re-validated and written in one transaction; on any
+                // change since `gather` nothing is written and the exception
+                // no longer holds, so the excluded PRs block again.
+                match self.claims.recover(issue, agent, lapsed)? {
+                    Recovery::Recovered { claim } => {
+                        report.observations.push(observe(
+                            ObservationKind::ClaimRecovered,
+                            ObservationSeverity::Info,
+                            format!(
+                                "your claim lapsed while your PR was open; it was re-acquired and restored to submitted (lease until {})",
+                                claim.lease_until.to_rfc3339()
+                            ),
+                            claim.pr_url.clone(),
+                        ));
                         report.claim = Some(claim);
                     }
-                    ClaimOutcome::HeldByOther { claim } => {
-                        report.blocked_by.push(claimed_by_other(&claim));
-                        report.verdict = GateVerdict::Blocked;
+                    Recovery::Held { claim } if &claim.agent == agent => {
+                        // Taken again by this agent since `gather` (another
+                        // process); left as it is: its PR and lease may be newer.
+                        let why = "you hold a live claim on the issue again (taken after this gate read the claims), and the exception applies only to a lapsed claim";
+                        unexclude(report, &excluded, why);
+                        report.claim = Some(claim);
                     }
+                    Recovery::Held { claim } => {
+                        unexclude(
+                            report,
+                            &excluded,
+                            "another agent claimed the issue after this gate read the claims",
+                        );
+                        report.blocked_by.push(claimed_by_other(&claim));
+                    }
+                    Recovery::Superseded => unexclude(
+                        report,
+                        &excluded,
+                        "your lapsed claim is no longer the most recent claim on the issue (another claim was taken after this gate read the claims)",
+                    ),
                 }
             }
             GateKind::Pr => {
@@ -1016,9 +1100,12 @@ impl LiveGatekeeper {
         let result = self
             .gather(kind, issue, agent, options, now)
             .and_then(|inputs| {
-                let lapsed = inputs.lapsed_submission.clone();
+                let recovery = RecoveryInputs {
+                    lapsed: inputs.lapsed_submission.clone(),
+                    not_open: inputs.not_open_prs.clone(),
+                };
                 let mut report = evaluate(kind, issue, agent, options, inputs, now);
-                self.settle_claim(&mut report, issue, agent, options, lapsed.as_ref())?;
+                self.settle_claim(&mut report, issue, agent, options, &recovery)?;
                 Ok(report)
             });
         match result {
@@ -1065,5 +1152,228 @@ impl Gatekeeper for LiveGatekeeper {
 
     fn pr(&self, issue: &IssueRef, agent: &AgentId, options: &PrOptions) -> Result<GateReport> {
         self.run(GateKind::Pr, issue, agent, options)
+    }
+}
+
+/// Claim recovery when the claims change between `gather` and `settle_claim`
+/// (another process): no request is sent in that window, so the race is
+/// driven here by calling the two steps directly.
+#[cfg(test)]
+mod recovery_race {
+    use super::*;
+    use crate::coordinator::SqliteCoordinator;
+    use crate::gateway::{Budget, HostPolicy};
+    use crate::models::{IssueRow, MarkTarget, PolicyScope};
+    use crate::transport::FixtureTransport;
+    use chrono::TimeDelta;
+
+    const OWN_PR: &str = "https://github.com/o/r/pull/8";
+
+    fn agent(id: &str) -> AgentId {
+        id.parse().unwrap()
+    }
+
+    fn issue() -> IssueRef {
+        "o/r#7".parse().unwrap()
+    }
+
+    fn gatekeeper() -> (LiveGatekeeper, SharedStore) {
+        let store = Store::memory().unwrap().shared();
+        let gateway = Arc::new(Gateway::new(
+            Arc::new(FixtureTransport::new()),
+            HostPolicy::default(),
+            Budget::new(1),
+        ));
+        let config = Config::default();
+        let coordinator = Arc::new(SqliteCoordinator::from_config(
+            store.clone(),
+            agent("a1"),
+            &config,
+        ));
+        let gate = LiveGatekeeper::new(gateway, store.clone(), config, coordinator);
+        (gate, store)
+    }
+
+    fn lock(store: &SharedStore) -> MutexGuard<'_, Store> {
+        store.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// a1 submitted [`OWN_PR`] and the lease lapsed.
+    fn lapse(store: &SharedStore) {
+        let past = Utc::now() - TimeDelta::days(3);
+        let until = past + TimeDelta::days(1);
+        let mut store = lock(store);
+        store
+            .claim_issue(&issue(), &agent("a1"), past, until, None)
+            .unwrap();
+        store
+            .submit_claim(&issue(), &agent("a1"), past, until, OWN_PR)
+            .unwrap()
+            .unwrap();
+    }
+
+    /// What `gather` would return for a1: its own open PR linked, no live claim.
+    fn inputs(gate: &LiveGatekeeper) -> GateInputs {
+        let now = Utc::now();
+        let row = IssueRow {
+            issue: issue(),
+            title: "Widget crashes".into(),
+            state: IssueState::Open,
+            labels: Vec::new(),
+            assignees: Vec::new(),
+            comments: 0,
+            created_at: None,
+            updated_at: now,
+            fetched_at: now,
+        };
+        let detail = IssueDetail {
+            row,
+            author: None,
+            body: None,
+            comments: Vec::new(),
+            linked_prs: vec![LinkedPr {
+                url: OWN_PR.into(),
+                event: "cross-referenced".into(),
+                author: Some("me".into()),
+                state: Some("open".into()),
+                head_ref: None,
+            }],
+            is_pull_request: false,
+        };
+        let repo = RepoProfile {
+            repo: "o/r".parse().unwrap(),
+            description: None,
+            archived: false,
+            fork: false,
+            license: None,
+            default_branch: None,
+            language: None,
+            topics: Vec::new(),
+            stars: 0,
+            pushed_at: None,
+            fetched_at: now,
+            activity: None,
+        };
+        let mark = PolicyMark {
+            target: MarkTarget::Repo("o/r".parse().unwrap()),
+            stance: Stance::Disclose,
+            scope: PolicyScope::default(),
+            requirements: Vec::new(),
+            evidence: Vec::new(),
+            note: "AI allowed if disclosed".into(),
+            marked_by: agent("a1"),
+            marked_at: now,
+            expires_at: now + TimeDelta::days(30),
+        };
+        let claim = gate.claims.active(&issue()).unwrap();
+        assert!(claim.is_none());
+        let lapsed = gate
+            .claims
+            .lapsed_submission(&issue(), &agent("a1"))
+            .unwrap();
+        assert!(lapsed.is_some());
+        GateInputs {
+            viewer: Live::new("me".into(), now, false),
+            issue: Live::new(detail, now, false),
+            repo: Live::new(repo, now, false),
+            policy_files: Live::new(Vec::new(), now, false),
+            pull_heads: Vec::new(),
+            mark: Some(mark),
+            issue_mark: None,
+            claim,
+            lapsed_submission: lapsed,
+            not_open_prs: Vec::new(),
+        }
+    }
+
+    /// `gather`, then `between` (another process), then `settle_claim`.
+    fn race(between: impl FnOnce(&LiveGatekeeper)) -> (GateReport, LiveGatekeeper) {
+        let (gate, store) = gatekeeper();
+        lapse(&store);
+        let inputs = inputs(&gate);
+        let recovery = RecoveryInputs {
+            lapsed: inputs.lapsed_submission.clone(),
+            not_open: inputs.not_open_prs.clone(),
+        };
+        let a1 = agent("a1");
+        let options = PrOptions::default();
+        let mut report = evaluate(GateKind::Start, &issue(), &a1, &options, inputs, Utc::now());
+        assert_eq!(report.verdict, GateVerdict::Pass, "{:?}", report.blocked_by);
+        between(&gate);
+        gate.settle_claim(&mut report, &issue(), &a1, &options, &recovery)
+            .unwrap();
+        (report, gate)
+    }
+
+    fn reasons(report: &GateReport) -> Vec<BlockReason> {
+        report.blocked_by.iter().map(|f| f.reason.clone()).collect()
+    }
+
+    fn no_recovery_observed(report: &GateReport) {
+        assert!(report.observations.iter().all(|o| !matches!(
+            o.kind,
+            ObservationKind::ClaimRecovered | ObservationKind::OwnPrExcluded
+        )));
+    }
+
+    #[test]
+    fn without_a_change_in_between_the_claim_is_recovered() {
+        let (report, gate) = race(|_| {});
+        assert_eq!(report.verdict, GateVerdict::Pass);
+        let claim = report.claim.unwrap();
+        assert_eq!(claim.status, ClaimStatus::Submitted);
+        assert_eq!(claim.pr_url.as_deref(), Some(OWN_PR));
+        assert_eq!(gate.claims.list(None).unwrap(), [claim]);
+    }
+
+    #[test]
+    fn an_intervening_claim_by_another_agent_blocks_with_pr_exists() {
+        // Another agent takes and releases the issue in the window.
+        let (report, gate) = race(|gate| {
+            gate.claims.acquire(&issue(), &agent("a2")).unwrap();
+            assert!(gate.claims.release(&issue(), &agent("a2")).unwrap());
+        });
+        assert_eq!(report.verdict, GateVerdict::Blocked);
+        assert_eq!(reasons(&report), [BlockReason::PrExists]);
+        assert!(report.blocked_by[0].detail.contains(OWN_PR));
+        assert!(report.claim.is_none());
+        no_recovery_observed(&report);
+        assert!(
+            gate.claims.list(None).unwrap().is_empty(),
+            "nothing written"
+        );
+    }
+
+    #[test]
+    fn another_agent_holding_the_claim_now_blocks_with_both_reasons() {
+        let (report, gate) = race(|gate| {
+            gate.claims.acquire(&issue(), &agent("a2")).unwrap();
+        });
+        assert_eq!(
+            reasons(&report),
+            [BlockReason::PrExists, BlockReason::ClaimedByOther]
+        );
+        assert!(report.claim.is_none());
+        no_recovery_observed(&report);
+        let live = gate.claims.list(None).unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].agent, agent("a2"));
+    }
+
+    #[test]
+    fn a_live_claim_of_the_same_agent_is_left_alone_and_blocks() {
+        let newer = "https://github.com/o/r/pull/9";
+        let mut held = None;
+        let (report, gate) = race(|gate| {
+            gate.claims.acquire(&issue(), &agent("a1")).unwrap();
+            held = Some(gate.claims.submit(&issue(), &agent("a1"), newer).unwrap());
+        });
+        let held = held.unwrap();
+        assert_eq!(reasons(&report), [BlockReason::PrExists]);
+        assert_eq!(report.verdict, GateVerdict::Blocked);
+        no_recovery_observed(&report);
+        // The newer submission is reported and untouched (PR and lease).
+        assert_eq!(report.claim.as_ref(), Some(&held));
+        assert_eq!(gate.claims.list(None).unwrap(), [held]);
     }
 }

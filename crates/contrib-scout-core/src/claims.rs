@@ -14,6 +14,7 @@
 use crate::coordinator::Coordinator;
 use crate::error::{Result, ScoutError};
 use crate::models::{AgentId, Claim, ClaimOutcome, ClaimStatus, IssueRef, RepoName};
+use crate::store::claims::Recovery;
 use crate::store::{SharedStore, Store};
 use chrono::{DateTime, TimeDelta, Utc};
 use std::sync::{Arc, MutexGuard, PoisonError};
@@ -127,14 +128,19 @@ impl ClaimService {
             }))
     }
 
-    /// `gate start` recovery: acquires the claim as `submitted` with
-    /// `pr_url` (canonicalised as by [`ClaimService::submit`]) in one
-    /// transaction; see [`Store::recover_submitted_claim`].
-    pub fn recover(&self, issue: &IssueRef, agent: &AgentId, pr_url: &str) -> Result<ClaimOutcome> {
-        let pr_url = canonical_pr_url(pr_url)?;
+    /// `gate start` recovery of `expected` (as [`ClaimService::lapsed_submission`]
+    /// returned it): re-validated and restored to `submitted` with its
+    /// `pr_url` in one transaction, or nothing is written; see
+    /// [`Store::recover_submitted_claim`].
+    pub fn recover(&self, issue: &IssueRef, agent: &AgentId, expected: &Claim) -> Result<Recovery> {
         let now = Utc::now();
-        self.store()
-            .recover_submitted_claim(issue, agent, now, lease_end(now, self.lease), &pr_url)
+        self.store().recover_submitted_claim(
+            issue,
+            agent,
+            expected,
+            now,
+            lease_end(now, self.lease),
+        )
     }
 
     /// `gate pr`: the unexpired claim held by `agent`, if any.

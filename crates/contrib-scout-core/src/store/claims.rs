@@ -65,6 +65,19 @@ impl ClaimRow {
     }
 }
 
+/// What [`Store::recover_submitted_claim`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Recovery {
+    /// The lapsed submission was restored: a new `submitted` claim with its `pr_url`.
+    Recovered { claim: Claim },
+    /// A live claim exists (another agent's, or the caller's own taken in
+    /// the meantime); it was left unchanged and nothing was written.
+    Held { claim: Claim },
+    /// The lapsed submission is no longer the most recent claim on the issue
+    /// (or no longer matches); nothing was written.
+    Superseded,
+}
+
 /// Marks live claims whose lease lapsed (`lease_until <= now`) as expired.
 fn expire_stale(tx: &Transaction<'_>, now_s: i64) -> Result<usize> {
     Ok(tx.execute(
@@ -201,76 +214,93 @@ impl Store {
         Ok(claim)
     }
 
-    /// `gate start` claim recovery: acquires (or renews) `agent`'s claim on
-    /// `issue` directly as `submitted` with `pr_url` and the lease set to
-    /// `lease_until`, in one IMMEDIATE transaction, so a failure never
-    /// leaves an `active` claim without its PR. Another agent's live claim
-    /// is reported as [`ClaimOutcome::HeldByOther`] and nothing is written.
+    /// `gate start` claim recovery, in one IMMEDIATE transaction (so a
+    /// failure never leaves an `active` claim without its PR).
+    ///
+    /// After expiring stale leases it re-validates, inside the transaction,
+    /// what the gate decided from: there is no live claim on `issue`, and the
+    /// most recent claim row is still `expected` (the lapsed submission read
+    /// by the gate: same agent, which must be `agent`, same `claimed_at`,
+    /// `lease_until` and `pr_url`) and is `expired`. Only then does it insert
+    /// a new `submitted` claim for `agent` with that `pr_url` and the lease
+    /// set to `lease_until`. Otherwise nothing is written: a live claim
+    /// (whoever holds it, the caller included, whose `pr_url` and lease are
+    /// left as they are) is [`Recovery::Held`], anything else
+    /// [`Recovery::Superseded`].
     pub fn recover_submitted_claim(
         &mut self,
         issue: &IssueRef,
         agent: &AgentId,
+        expected: &Claim,
         now: DateTime<Utc>,
         lease_until: DateTime<Utc>,
-        pr_url: &str,
-    ) -> Result<ClaimOutcome> {
+    ) -> Result<Recovery> {
         let issue_ref = issue.to_string();
         let now_s = now.timestamp();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         expire_stale(&tx, now_s)?;
-        let current = tx
+        let live = tx
             .query_row(
                 &format!(
-                    "SELECT {CLAIM_COLUMNS}, id FROM claims WHERE issue_ref = ?1 AND status IN {LIVE}"
+                    "SELECT {CLAIM_COLUMNS} FROM claims WHERE issue_ref = ?1 AND status IN {LIVE}"
                 ),
                 params![issue_ref],
-                |row| Ok((claim_from_row(row)?, row.get::<_, i64>(7)?)),
+                claim_from_row,
             )
             .optional()?;
-        let (id, renewed) = match current {
-            Some((row, id)) if row.agent == agent.as_str() => {
-                tx.execute(
-                    "UPDATE claims SET status = 'submitted', pr_url = ?2, lease_until = ?3, updated_at = ?4
-                     WHERE id = ?1",
-                    params![id, pr_url, lease_until.timestamp(), now_s],
-                )?;
-                (id, true)
-            }
-            Some((row, _)) => {
-                let claim = row.into_claim()?;
-                tx.commit()?;
-                return Ok(ClaimOutcome::HeldByOther { claim });
-            }
-            None => {
-                tx.execute(
-                    "INSERT INTO claims (issue_ref, agent_id, claimed_at, lease_until, status, pr_url, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, 'submitted', ?5, ?3)",
-                    params![
-                        issue_ref,
-                        agent.as_str(),
-                        now_s,
-                        lease_until.timestamp(),
-                        pr_url
-                    ],
-                )?;
-                (tx.last_insert_rowid(), false)
-            }
-        };
-        let claim = tx
+        if let Some(row) = live {
+            let claim = row.into_claim()?;
+            tx.commit()?;
+            return Ok(Recovery::Held { claim });
+        }
+        let latest = tx
             .query_row(
-                &format!("SELECT {CLAIM_COLUMNS} FROM claims WHERE id = ?1"),
-                params![id],
+                &format!(
+                    "SELECT {CLAIM_COLUMNS} FROM claims WHERE issue_ref = ?1 ORDER BY id DESC LIMIT 1"
+                ),
+                params![issue_ref],
                 claim_from_row,
-            )?
-            .into_claim()?;
+            )
+            .optional()?
+            .map(ClaimRow::into_claim)
+            .transpose()?;
+        let still_expected = latest.as_ref().is_some_and(|latest| {
+            latest.status == ClaimStatus::Expired
+                && &latest.agent == agent
+                && latest.agent == expected.agent
+                && latest.claimed_at == expected.claimed_at
+                && latest.lease_until == expected.lease_until
+                && latest.pr_url.is_some()
+                && latest.pr_url == expected.pr_url
+        });
+        let (Some(pr_url), true) = (expected.pr_url.as_deref(), still_expected) else {
+            tx.commit()?;
+            return Ok(Recovery::Superseded);
+        };
+        tx.execute(
+            "INSERT INTO claims (issue_ref, agent_id, claimed_at, lease_until, status, pr_url, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'submitted', ?5, ?3)",
+            params![
+                issue_ref,
+                agent.as_str(),
+                now_s,
+                lease_until.timestamp(),
+                pr_url
+            ],
+        )?;
+        let claim = Claim {
+            issue: issue.clone(),
+            agent: agent.clone(),
+            claimed_at: from_unix(now_s)?,
+            lease_until: from_unix(lease_until.timestamp())?,
+            status: ClaimStatus::Submitted,
+            branch: None,
+            pr_url: Some(pr_url.to_owned()),
+        };
         tx.commit()?;
-        Ok(if renewed {
-            ClaimOutcome::Renewed { claim }
-        } else {
-            ClaimOutcome::Acquired { claim }
-        })
+        Ok(Recovery::Recovered { claim })
     }
 
     /// Releases `agent`'s live (active or submitted) claim. Returns false if it

@@ -1,9 +1,11 @@
 //! Claim service: acquire, renew, release, list, expiry (§9).
 
+use chrono::Utc;
 use contrib_scout_core::claims::ClaimService;
 use contrib_scout_core::config::Config;
 use contrib_scout_core::coordinator::SqliteCoordinator;
-use contrib_scout_core::models::{ClaimOutcome, ClaimStatus};
+use contrib_scout_core::models::{Claim, ClaimOutcome, ClaimStatus};
+use contrib_scout_core::store::claims::Recovery;
 use contrib_scout_core::store::{SharedStore, Store};
 use contrib_scout_core::{AgentId, IssueRef, ScoutError};
 use std::sync::Arc;
@@ -350,43 +352,138 @@ fn lapsed_submission_is_only_the_latest_claim_of_the_same_agent() {
     assert!(normal.lapsed_submission(&issue(4), &a1).unwrap().is_none());
 }
 
+/// Every stored claim, in every effective status (to see that nothing was written).
+fn every_claim(claims: &ClaimService) -> Vec<contrib_scout_core::models::Claim> {
+    [
+        ClaimStatus::Active,
+        ClaimStatus::Submitted,
+        ClaimStatus::Released,
+        ClaimStatus::Expired,
+    ]
+    .iter()
+    .flat_map(|status| claims.list_status(None, status).unwrap())
+    .collect()
+}
+
+/// `agent` submits `pr` on `issue` and lets the lease lapse; returns that claim
+/// as `lapsed_submission` reads it.
+fn lapse(store: &SharedStore, issue: &IssueRef, agent: &AgentId, pr: &str) -> Claim {
+    let normal = service(store, DAY);
+    let lapsing = service(store, Duration::ZERO);
+    normal.acquire(issue, agent).unwrap();
+    lapsing.submit(issue, agent, pr).unwrap();
+    normal
+        .lapsed_submission(issue, agent)
+        .unwrap()
+        .expect("lapsed submission")
+}
+
 #[test]
-fn recover_acquires_straight_into_submitted() {
+fn recover_restores_the_expected_lapsed_submission_in_one_write() {
     let store = Store::memory().unwrap().shared();
     let claims = service(&store, DAY);
     let a1 = agent("a1");
+    let lapsed = lapse(&store, &issue(1), &a1, PR);
 
-    // No live claim: one new submitted row with the canonical PR.
-    let ClaimOutcome::Acquired { claim } = claims
-        .recover(&issue(1), &a1, &format!("{PR}/files"))
-        .unwrap()
-    else {
-        panic!("expected a new claim")
+    let Recovery::Recovered { claim } = claims.recover(&issue(1), &a1, &lapsed).unwrap() else {
+        panic!("expected a recovery")
     };
     assert_eq!(claim.status, ClaimStatus::Submitted);
     assert_eq!(claim.pr_url.as_deref(), Some(PR));
+    assert!(claim.lease_until > Utc::now());
     assert_eq!(claims.list(None).unwrap(), [claim]);
 
-    // Held by the same agent: renewed, still submitted.
-    claims.acquire(&issue(2), &a1).unwrap();
-    let ClaimOutcome::Renewed { claim } = claims.recover(&issue(2), &a1, PR).unwrap() else {
-        panic!("expected a renewal")
-    };
-    assert_eq!(claim.status, ClaimStatus::Submitted);
-    assert_eq!(claim.pr_url.as_deref(), Some(PR));
-
-    // Held by another agent: reported, nothing written.
-    claims.acquire(&issue(3), &agent("a2")).unwrap();
-    let before = claims.list(None).unwrap();
+    // A second attempt with the same (now superseded) identity writes nothing.
+    let before = every_claim(&claims);
     assert!(matches!(
-        claims.recover(&issue(3), &a1, PR).unwrap(),
-        ClaimOutcome::HeldByOther { .. }
+        claims.recover(&issue(1), &a1, &lapsed).unwrap(),
+        Recovery::Held { .. }
     ));
-    assert_eq!(claims.list(None).unwrap(), before);
+    assert_eq!(every_claim(&claims), before);
+}
 
-    // An invalid PR URL is a usage error.
-    assert!(claims.recover(&issue(4), &a1, "not a url").is_err());
-    assert!(claims.held_by(&issue(4), &a1).unwrap().is_none());
+#[test]
+fn recover_refuses_when_another_claim_came_in_between() {
+    let store = Store::memory().unwrap().shared();
+    let claims = service(&store, DAY);
+    let a1 = agent("a1");
+    let a2 = agent("a2");
+    let lapsed = lapse(&store, &issue(1), &a1, PR);
+
+    // Another agent takes and releases the issue after the lapse was read.
+    claims.acquire(&issue(1), &a2).unwrap();
+    assert!(claims.release(&issue(1), &a2).unwrap());
+    let before = every_claim(&claims);
+    assert_eq!(
+        claims.recover(&issue(1), &a1, &lapsed).unwrap(),
+        Recovery::Superseded
+    );
+    assert_eq!(every_claim(&claims), before, "nothing written");
+
+    // Another agent holds it now: reported as held, nothing written.
+    let lapsed = lapse(&store, &issue(2), &a1, PR);
+    claims.acquire(&issue(2), &a2).unwrap();
+    let before = every_claim(&claims);
+    let Recovery::Held { claim } = claims.recover(&issue(2), &a1, &lapsed).unwrap() else {
+        panic!("expected held")
+    };
+    assert_eq!(claim.agent, a2);
+    assert_eq!(every_claim(&claims), before);
+
+    // An identity that does not match the latest row (another agent's, a
+    // different PR, a still-live claim) is superseded too.
+    let lapsed = lapse(&store, &issue(3), &a1, PR);
+    for expected in [
+        Claim {
+            agent: a2.clone(),
+            ..lapsed.clone()
+        },
+        Claim {
+            pr_url: Some("https://github.com/a/b/pull/99".into()),
+            ..lapsed.clone()
+        },
+        Claim {
+            claimed_at: lapsed.claimed_at - chrono::TimeDelta::seconds(1),
+            ..lapsed.clone()
+        },
+        Claim {
+            pr_url: None,
+            ..lapsed.clone()
+        },
+    ] {
+        let before = every_claim(&claims);
+        assert_eq!(
+            claims.recover(&issue(3), &a1, &expected).unwrap(),
+            Recovery::Superseded,
+            "{expected:?}"
+        );
+        assert_eq!(every_claim(&claims), before);
+    }
+    // The caller must be the lapsed claim's agent.
+    assert_eq!(
+        claims.recover(&issue(3), &a2, &lapsed).unwrap(),
+        Recovery::Superseded
+    );
+}
+
+#[test]
+fn recover_never_rewrites_a_live_claim_of_the_same_agent() {
+    let store = Store::memory().unwrap().shared();
+    let claims = service(&store, DAY);
+    let a1 = agent("a1");
+    let lapsed = lapse(&store, &issue(1), &a1, PR);
+
+    // The same agent re-took the issue and submitted a newer PR meanwhile.
+    claims.acquire(&issue(1), &a1).unwrap();
+    let newer = claims
+        .submit(&issue(1), &a1, "https://github.com/a/b/pull/3")
+        .unwrap();
+    let before = every_claim(&claims);
+    let Recovery::Held { claim } = claims.recover(&issue(1), &a1, &lapsed).unwrap() else {
+        panic!("expected held")
+    };
+    assert_eq!(claim, newer, "pr_url and lease unchanged");
+    assert_eq!(every_claim(&claims), before);
 }
 
 #[test]
