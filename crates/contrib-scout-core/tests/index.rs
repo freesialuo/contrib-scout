@@ -6,7 +6,7 @@ use contrib_scout_core::gateway::{Budget, Gateway, HostPolicy};
 use contrib_scout_core::index::{parse_issue_row, GitHubIndexer, IssueIndexer, SyncSkip};
 use contrib_scout_core::issue_marks::{mark_issue, IssueVerdict, NewIssueMark};
 use contrib_scout_core::store::issues::GONE_STATE;
-use contrib_scout_core::store::{IssueFilter, SharedStore, Store, SyncState};
+use contrib_scout_core::store::{CachedResponse, IssueFilter, SharedStore, Store, SyncState};
 use contrib_scout_core::transport::fixture::Recorded;
 use contrib_scout_core::transport::{ApiResponse, FixtureTransport};
 use contrib_scout_core::{Freshness, IssueRef, RepoName, ScoutError};
@@ -1011,7 +1011,7 @@ fn assert_gone_error(error: &anyhow::Error, reason: &str) {
     );
     assert!(message.contains(reason), "{message}");
     assert!(
-        message.contains("removed from the local candidate index"),
+        message.contains("it is no longer offered as a candidate"),
         "{message}"
     );
 }
@@ -1085,18 +1085,66 @@ fn followed_transfer_redirect_takes_the_issue_out_of_candidates() {
     drop(store);
     assert_mark_kept(&h);
 
-    // Same number, other repository (html_url only) also counts as moved.
+    // The same number under another name is a renamed repository, whose
+    // listing `gh` follows too: the issue stays a candidate.
     let h = harness(10);
     seed_indexed(&h);
     let mut renamed = issue(9, at(2, 0), "open", 0);
+    renamed["repository_url"] = json!("https://api.github.com/repos/o/renamed");
     renamed["html_url"] = json!("https://github.com/o/renamed/issues/9");
     h.fixture
         .expect_get(ISSUE, ApiResponse::json(200, &renamed));
+    h.fixture
+        .expect_get(TIMELINE, ApiResponse::json(200, &json!([])));
+    h.indexer.issue(&issue_ref(9), Freshness::Fresh).unwrap();
+    h.fixture.assert_drained();
+    assert_eq!(candidate_numbers(&h), [8, 9]);
+}
+
+#[test]
+fn a_cached_404_tombstones_only_rows_fetched_before_it() {
+    let cached_404 = |h: &Harness, at: DateTime<Utc>| {
+        h.store
+            .lock()
+            .unwrap()
+            .save_response(
+                &CachedResponse {
+                    key: format!("GET {ISSUE}"),
+                    status: 404,
+                    etag: None,
+                    last_modified: None,
+                    headers: Vec::new(),
+                    body: br#"{"message":"Not Found"}"#.to_vec(),
+                },
+                at,
+            )
+            .unwrap();
+    };
+    // A 404 cached after the row was indexed (e.g. before this rule existed).
+    let h = harness(10);
+    seed_indexed(&h);
+    cached_404(&h, Utc::now());
     let error = h
         .indexer
-        .issue(&issue_ref(9), Freshness::Fresh)
+        .issue(&issue_ref(9), Freshness::Offline)
         .unwrap_err();
-    assert_gone_error(&error, "now o/renamed#9");
+    assert_gone_error(&error, "HTTP 404");
+    assert_eq!(candidate_numbers(&h), [8]);
+    assert_eq!(h.fixture.request_count(), 0);
+
+    // A 404 cached before the row was indexed says nothing about it.
+    let h = harness(10);
+    seed_indexed(&h);
+    cached_404(&h, Utc::now() - TimeDelta::hours(2));
+    let error = h
+        .indexer
+        .issue(&issue_ref(9), Freshness::Offline)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("was not found in o/r"),
+        "{error:#}"
+    );
+    assert_eq!(candidate_numbers(&h), [8, 9]);
 }
 
 #[test]
@@ -1204,6 +1252,9 @@ fn a_404_for_an_unindexed_issue_does_not_claim_it_was_removed() {
         .issue(&issue_ref(9), Freshness::Fresh)
         .unwrap_err();
     let message = format!("{error:#}");
-    assert!(message.contains("does not exist in o/r"), "{message}");
-    assert!(!message.contains("removed"), "{message}");
+    assert!(
+        message.contains("was not found in o/r (HTTP 404"),
+        "{message}"
+    );
+    assert!(!message.contains("no longer"), "{message}");
 }
