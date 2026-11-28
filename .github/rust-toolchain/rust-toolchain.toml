@@ -1,5 +1,5 @@
-# The exact Rust toolchain CI uses for rustfmt, clippy, rustdoc, the native tests, and the
-# release binaries. ci.yml and native-build.yml read `channel` from this file.
+# The exact Rust toolchain CI uses for rustfmt, clippy, rustdoc, cargo-deny, the native tests, and
+# the release binaries. ci.yml, native-build.yml, and cargo-deny.yml read `channel` from this file.
 #
 # It lives here instead of the repository root on purpose: a root rust-toolchain.toml would make
 # plain `cargo` (and `cargo install --path crates/contrib-scout`) download and use this toolchain
