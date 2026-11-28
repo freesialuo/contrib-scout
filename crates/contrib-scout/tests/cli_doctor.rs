@@ -30,10 +30,14 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        self.run_with_db(&self.db_path(), args)
+    }
+
+    fn run_with_db(&self, db: &Path, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_contrib-scout"))
             .current_dir(&self.root)
             .env("CONTRIB_SCOUT_CONFIG", self.config_path())
-            .env("CONTRIB_SCOUT_DB", self.db_path())
+            .env("CONTRIB_SCOUT_DB", db)
             .env_remove("CONTRIB_SCOUT_AGENT")
             .env_remove("GH_TOKEN")
             .env_remove("GITHUB_TOKEN")
@@ -355,4 +359,150 @@ fn track_list_reports_sync_health() {
     assert!(text.contains("a/never  (added "), "{text}");
     assert!(text.contains("never synced"), "{text}");
     assert!(text.contains("2 open issues"), "{text}");
+}
+
+/// Names of the entries directly under `dir`, sorted.
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn doctor_probes_that_a_missing_database_can_be_created_and_leaves_nothing() {
+    let fixture = Fixture::new("doctor-db-probe");
+    fixture.use_gh(&fake_gh());
+    // The parent chain does not exist yet: the probe runs in the nearest
+    // existing ancestor (the fixture root) and creates no directories.
+    let db = fixture.root.join("missing").join("deeper").join("scout.db");
+    let output = fixture.run_with_db(&db, &["--json", "doctor"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let data = &envelope(&output)["data"];
+    assert_eq!(data["db"]["exists"], false, "{data}");
+    assert_eq!(data["db"]["writable"], true, "{data}");
+    assert_eq!(entries(&fixture.root), ["config.toml"], "probe cleaned up");
+
+    let output = fixture.run(&["--json", "doctor"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(envelope(&output)["data"]["db"]["writable"], true);
+    assert_eq!(entries(&fixture.root), ["config.toml"], "probe cleaned up");
+}
+
+#[test]
+fn doctor_reports_a_database_path_under_a_regular_file() {
+    let fixture = Fixture::new("doctor-db-under-file");
+    fixture.use_gh(&fake_gh());
+    let blocker = fixture.root.join("blocker");
+    fs::write(&blocker, "not a directory").unwrap();
+    let db = blocker.join("sub").join("scout.db");
+    let output = fixture.run_with_db(&db, &["--json", "doctor"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let envelope = envelope(&output);
+    let data = &envelope["data"];
+    assert_eq!(data["db"]["exists"], false, "{data}");
+    assert_eq!(data["db"]["writable"], false, "{data}");
+    let problems = problems(&envelope);
+    assert!(
+        problems.iter().any(|p| p.contains("not a directory")),
+        "{problems:?}"
+    );
+    assert!(blocker.is_file());
+    assert_eq!(entries(&fixture.root), ["blocker", "config.toml"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_reports_a_database_under_a_read_only_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new("doctor-db-read-only");
+    fixture.use_gh(&fake_gh());
+    let locked = fixture.root.join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    // Root ignores directory permissions; nothing to test then.
+    let writable_anyway = fs::write(locked.join("x"), "").is_ok();
+    if !writable_anyway {
+        let output = fixture.run_with_db(&locked.join("scout.db"), &["--json", "doctor"]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let envelope = envelope(&output);
+        assert_eq!(envelope["data"]["db"]["writable"], false, "{envelope}");
+        assert!(
+            problems(&envelope)
+                .iter()
+                .any(|p| p.contains("cannot create the database")),
+            "{envelope}"
+        );
+        assert!(entries(&locked).is_empty());
+    }
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn doctor_live_keeps_its_report_when_the_quota_table_is_damaged() {
+    let fixture = Fixture::new("doctor-no-quota-table");
+    fixture.use_gh(&fake_gh());
+    drop(Store::open(fixture.db_path()).unwrap());
+    rusqlite::Connection::open(fixture.db_path())
+        .unwrap()
+        .execute_batch("DROP TABLE quota;")
+        .unwrap();
+
+    for args in [&["--json", "doctor", "--live"][..], &["--json", "doctor"]] {
+        let output = fixture.run(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        let envelope = envelope(&output);
+        assert!(
+            envelope.get("error").is_none_or(Value::is_null),
+            "{args:?}: {envelope}"
+        );
+        let problems = problems(&envelope);
+        assert!(
+            problems.iter().any(|p| p.contains("quota")),
+            "{args:?}: {problems:?}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn doctor_reports_a_database_under_a_write_denied_directory() {
+    /// Removes the deny entry even if an assertion fails, so the fixture
+    /// directory stays deletable.
+    struct Deny<'a>(&'a Path);
+    impl Drop for Deny<'_> {
+        fn drop(&mut self) {
+            let _ = Command::new("icacls")
+                .arg(self.0)
+                .args(["/remove:d", "*S-1-1-0"])
+                .output();
+        }
+    }
+    let fixture = Fixture::new("doctor-db-denied");
+    fixture.use_gh(&fake_gh());
+    let locked = fixture.root.join("locked");
+    fs::create_dir(&locked).unwrap();
+    let denied = Command::new("icacls")
+        .arg(&locked)
+        .args(["/deny", "*S-1-1-0:(W,AD)"])
+        .output();
+    let Ok(denied) = denied else { return };
+    if !denied.status.success() {
+        return;
+    }
+    let guard = Deny(&locked);
+    let output = fixture.run_with_db(&locked.join("scout.db"), &["--json", "doctor"]);
+    drop(guard);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let envelope = envelope(&output);
+    assert_eq!(envelope["data"]["db"]["writable"], false, "{envelope}");
+    assert!(
+        problems(&envelope)
+            .iter()
+            .any(|p| p.contains("cannot create the database")),
+        "{envelope}"
+    );
+    assert!(entries(&locked).is_empty());
 }

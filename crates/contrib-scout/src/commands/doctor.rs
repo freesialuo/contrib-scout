@@ -69,10 +69,14 @@ struct DbCheck {
     exists: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     schema_version: Option<u32>,
+    /// For a database not created yet: whether it can be created (probed).
     #[serde(skip_serializing_if = "Option::is_none")]
     writable: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// A check that could not be completed (not a problem; also a warning).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -132,6 +136,11 @@ pub fn run(ctx: &mut Context<'_>, args: &DoctorArgs) -> Result<Report> {
     } else {
         AuthCheck::default()
     };
+    // `commands::run` fills `meta.quota` for commands that built `Services`
+    // and fails the command if that read fails. Doctor reads the quota itself
+    // below and reports a failure as a problem, so opt out: a damaged quota
+    // table must never replace this report with an error envelope.
+    ctx.services_store.take();
     if auth.checked && auth.ok != Some(true) {
         problems.push(format!(
             "GitHub authentication check failed: {}",
@@ -143,7 +152,7 @@ pub fn run(ctx: &mut Context<'_>, args: &DoctorArgs) -> Result<Report> {
     if let Some(error) = &db.error {
         problems.push(format!("database: {error}"));
     }
-    if db.writable == Some(false) {
+    if db.writable == Some(false) && db.error.is_none() {
         problems.push("database is not writable".into());
     }
 
@@ -170,6 +179,7 @@ pub fn run(ctx: &mut Context<'_>, args: &DoctorArgs) -> Result<Report> {
         }
     }
 
+    let doctor_db_detail = db.detail.clone();
     let doctor = Doctor {
         gh,
         auth,
@@ -190,6 +200,9 @@ pub fn run(ctx: &mut Context<'_>, args: &DoctorArgs) -> Result<Report> {
     report.meta.quota = quota_snapshots;
     report.meta.requests = requests.0;
     report.meta.served_304 = requests.1;
+    if let Some(detail) = &doctor_db_detail {
+        report.meta.warn(detail.clone());
+    }
     Ok(report)
 }
 
@@ -374,17 +387,10 @@ fn check_db(ctx: &Context<'_>) -> (DbCheck, Option<Store>) {
     };
     if !check.exists {
         if path.exists() {
+            check.writable = Some(false);
             check.error = Some(format!("{} exists but is not a file", path.display()));
-        } else if let Some(blocker) = path
-            .ancestors()
-            .skip(1)
-            .find(|p| p.exists())
-            .filter(|p| !p.is_dir())
-        {
-            check.error = Some(format!(
-                "cannot create the database: {} is not a directory",
-                blocker.display()
-            ));
+        } else {
+            probe_creatable(&path, &mut check);
         }
         return (check, None);
     }
@@ -402,6 +408,87 @@ fn check_db(ctx: &Context<'_>) -> (DbCheck, Option<Store>) {
             check.writable = (read_only).then_some(false);
             check.error = Some(format!("cannot open {}: {error:#}", path.display()));
             (check, None)
+        }
+    }
+}
+
+/// For a database that does not exist yet: can it be created? `Store::open`
+/// creates the missing directories under the nearest existing ancestor and
+/// then the file, so that ancestor must be a directory we can create entries
+/// in. Directory permission attributes are unreliable (Windows ignores the
+/// read-only bit), so this creates and removes a uniquely named file there;
+/// no directory is created and nothing is left behind. Sets `writable`, and
+/// `error` (a problem) or `detail` (could not verify).
+fn probe_creatable(path: &Path, check: &mut DbCheck) {
+    // A bare file name has the empty path as parent: the current directory.
+    let ancestor = path
+        .ancestors()
+        .skip(1)
+        .map(|p| {
+            if p.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                p
+            }
+        })
+        .find(|p| p.exists());
+    let Some(ancestor) = ancestor else {
+        check.writable = Some(false);
+        check.error = Some(format!(
+            "cannot create the database: no parent directory of {} exists",
+            path.display()
+        ));
+        return;
+    };
+    if !ancestor.is_dir() {
+        check.writable = Some(false);
+        check.error = Some(format!(
+            "cannot create the database: {} is not a directory",
+            ancestor.display()
+        ));
+        return;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let probe = ancestor.join(format!(
+        ".contrib-scout-doctor-{}-{nanos}.probe",
+        std::process::id()
+    ));
+    let created = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe);
+    match created {
+        Ok(file) => {
+            drop(file);
+            check.writable = Some(true);
+            if let Err(error) = std::fs::remove_file(&probe) {
+                check.detail = Some(format!(
+                    "could not remove the probe file {}: {error}",
+                    probe.display()
+                ));
+            }
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::ReadOnlyFilesystem
+                    | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            check.writable = Some(false);
+            check.error = Some(format!(
+                "cannot create the database under {}: {error}",
+                ancestor.display()
+            ));
+        }
+        Err(error) => {
+            check.detail = Some(format!(
+                "could not verify that the database can be created under {}: {error}",
+                ancestor.display()
+            ));
         }
     }
 }
@@ -489,7 +576,10 @@ fn human_lines(
         (None, false, _) => line(
             None,
             "database",
-            format!("{db_path} (not created yet; created on first use)"),
+            match &db.detail {
+                Some(detail) => format!("{db_path} (not created yet; {detail})"),
+                None => format!("{db_path} (not created yet; created on first use)"),
+            },
         ),
     });
 

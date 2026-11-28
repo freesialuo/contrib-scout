@@ -210,6 +210,7 @@ dependencies = [
  "chrono",
  "clap",
  "contrib-scout-core",
+ "rusqlite",
  "serde",
  "serde_json",
 ]
