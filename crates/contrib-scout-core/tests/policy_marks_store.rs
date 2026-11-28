@@ -82,20 +82,24 @@ fn set_overwrites_and_unset_keeps_history() {
     assert_eq!(store.mark(&target).unwrap(), None);
     assert_eq!(store.delete_mark(&target, &agent, at(5)).unwrap(), None);
 
+    // Unsetting nothing deletes nothing and records nothing.
     let history = store.mark_history(&target).unwrap();
     let actions: Vec<_> = history.iter().map(|event| event.action.clone()).collect();
     assert_eq!(
         actions,
-        [
-            MarkAction::Set,
-            MarkAction::Set,
-            MarkAction::Unset,
-            MarkAction::Unset
-        ]
+        [MarkAction::Set, MarkAction::Set, MarkAction::Unset]
     );
     assert_eq!(history[2].agent, agent);
     assert_eq!(history[2].mark.as_ref().unwrap().stance, Stance::Restricts);
-    assert!(history[3].mark.is_none());
+}
+
+#[test]
+fn unset_of_a_never_marked_target_writes_no_history() {
+    let mut store = Store::memory().unwrap();
+    let target: MarkTarget = "acme".parse().unwrap();
+    let agent: AgentId = "agent-b".parse().unwrap();
+    assert_eq!(store.delete_mark(&target, &agent, at(1)).unwrap(), None);
+    assert!(store.mark_history(&target).unwrap().is_empty());
 }
 
 #[test]
@@ -114,4 +118,37 @@ fn due_marks_lists_expired_without_deleting() {
     assert_eq!(due[0].target.key(), "old/repo");
     assert!(due[0].review_due(now));
     assert!(store.mark(&"old/repo".parse().unwrap()).unwrap().is_some());
+}
+
+#[test]
+fn marks_lists_every_repo_and_org_mark_sorted_by_target() {
+    let mut store = Store::memory().unwrap();
+    assert!(store.marks().unwrap().is_empty());
+
+    store
+        .put_mark(&mark("zeta/repo", Stance::Allows, at(1), 14))
+        .unwrap();
+    store
+        .put_mark(&mark("acme/widget", Stance::Bans, at(2), 90))
+        .unwrap();
+    store
+        .put_mark(&mark("acme", Stance::Restricts, at(3), 30))
+        .unwrap();
+    store
+        .put_mark(&mark("Beta/Thing", Stance::NoneFound, at(4), 14))
+        .unwrap();
+
+    let marks = store.marks().unwrap();
+    let targets: Vec<String> = marks.iter().map(|m| m.target.key()).collect();
+    assert_eq!(targets, ["acme", "acme/widget", "Beta/Thing", "zeta/repo"]);
+    assert_eq!(marks[0].target.kind(), "org");
+    assert_eq!(marks[1].target.kind(), "repo");
+    assert_eq!(marks[1].stance, Stance::Bans);
+    // Listing reads; it never deletes or rewrites.
+    assert_eq!(store.marks().unwrap(), marks);
+
+    let target: MarkTarget = "acme".parse().unwrap();
+    let agent: AgentId = "agent-b".parse().unwrap();
+    store.delete_mark(&target, &agent, at(5)).unwrap();
+    assert_eq!(store.marks().unwrap().len(), 3);
 }
