@@ -282,7 +282,7 @@ contrib-scout claim list [--all] [--status active|submitted|released|expired]
 contrib-scout claim renew <ref> | release <ref>
 contrib-scout claim submit <ref> --pr <URL>                     # 记录已提交的 PR，认领继续保留
 contrib-scout track add|rm <owner/repo> | track list            # 计划任务刷新的范围；list 显示同步状态
-contrib-scout sync [<owner/repo>...] [--all-tracked] [--max-requests N]  # 同时刷新仓库元数据
+contrib-scout sync (<owner/repo>... | --all-tracked) [--max-requests N]  # 二选一，必须给其一；同时刷新仓库元数据
 contrib-scout quota                                             # 共享配额与时间窗口用量
 contrib-scout cache stats | prune [--older-than D] [--gate-log-older-than D]
 contrib-scout config get|set <key> [value]
@@ -292,7 +292,7 @@ contrib-scout config get|set <key> [value]
 
 JSON 信封沿用 dwave 的格式：`{ "schema": "contrib-scout/v1", "meta": {as_of, requests, served_304, partial, warnings, quota, reminders}, "data": … }`。所有涉及仓库的命令都会填充 `meta.reminders`。
 
-退出码：`0` 成功或 pass；`10` 成功且有新内容（`discover` 的搜索结果里出现了同一查询上一次运行时没有的仓库——首次运行没有可比较的结果，返回 0；或 `sync` 改动了 issue 索引）；`20` 关卡 blocked；`1` 错误（关卡阶段即失败拒绝），或 `doctor` 发现问题；`2` 用法错误。
+退出码：`0` 成功或 pass；`10` 成功且有新内容（`discover` 的搜索命中里出现了同一查询上一次运行时没有的仓库——在政策等过滤之前计数，所以新命中的仓库不一定出现在返回结果里；首次运行没有可比较的结果，返回 0；或 `sync` 改动了 issue 索引）；`20` 关卡 blocked；`1` 错误（关卡阶段即失败拒绝），或 `doctor` 发现问题；`2` 用法错误。
 
 ## 11. 已确认的决定
 

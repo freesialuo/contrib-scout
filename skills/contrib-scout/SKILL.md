@@ -12,7 +12,7 @@ Use this skill when asked to find open-source issues to work on, to check whethe
 ## Setup
 
 - Check `contrib-scout --version`. If missing: `npm install -g @freesialuo/contrib-scout` (Node.js 22+), or `cargo install --path crates/contrib-scout` (Rust 1.95+) from `https://github.com/freesialuo/contrib-scout`.
-- Run `contrib-scout --json doctor` once at the start. Exit `0` means the setup is fine; exit `1` lists what is wrong in `data.problems` (gh missing, invalid config, unusable database) in a normal envelope, not an `error` one. It sends no requests. To confirm authentication, run `contrib-scout --json doctor --live` (one request); if `data.auth.ok` is false, ask the user to run `gh auth login`. Do not handle tokens yourself.
+- Run `contrib-scout --json doctor` once at the start. Exit `0` means the setup is fine; exit `1` lists what is wrong in `data.problems` (gh missing, invalid config, unusable database) in a normal envelope, not an `error` one. It sends no requests. To confirm authentication, run `contrib-scout --json doctor --live` (one request); if `data.auth.ok` is false, read `data.auth.detail`: ask the user to run `gh auth login` only when it reports an authentication failure; a network or quota failure needs a later retry instead. Do not handle tokens yourself.
 - Use a stable agent id for the whole task: `--agent <ID>` on every call, or `CONTRIB_SCOUT_AGENT`. Claims and mark history are recorded under it.
 - **Always pass `--json`** and read the `contrib-scout/v1` envelope: `data`, `meta.reminders`, `meta.partial`, `meta.warnings`, `meta.quota`, and `error` on failure. Use `contrib-scout <command> --help` if a flag is unclear.
 
@@ -120,11 +120,11 @@ All are local and send no requests unless noted.
 - `issue marks [--verdict V] [--repo R]` — list issue marks. `issue mark ... --until <DATE|DURATION>` — let a mark expire (for example `--until 30d`).
 - `claim list [--all] [--status active|submitted|released|expired]` — your claims (`--all`: every agent's). Without `--status` it lists live claims (active and submitted).
 - `gate log ['owner/repo#123'] [--limit N] [--full]` — past gate decisions, newest first; `--full` adds the stored report.
-- `track add|rm|list`, `sync [owner/repo]... [--all-tracked]` — the scheduled refresh set (`sync` sends requests).
+- `track add|rm|list`, `sync owner/repo...` or `sync --all-tracked` (one of the two is required) — the scheduled refresh set (`sync` sends requests).
 - `quota` — shared quota and window usage. `cache stats`, `cache prune [--older-than D] [--gate-log-older-than D]` — cache size and pruning; never removes marks or history, and the gate log only with its own flag.
 - `config get|set <key> [value]` — configuration.
 - Global options: `--json`, `--ndjson`, `--offline`, `--fresh`, `--max-requests N`, `--agent ID`, `--db PATH`, `--config PATH`, `-v`, `--no-color`. With `--json` or `--ndjson` every failure, including a bad argument, is reported as an `error` envelope on stdout.
 
 ## Exit codes
 
-`0` success / pass; `10` success with news (`discover` returned repositories that the previous run of the same query did not, so a first run exits `0`; or `sync` changed the issue index); `20` gate blocked; `1` error (gates fail closed) or `doctor` found problems; `2` usage error.
+`0` success / pass; `10` success with news (`discover`'s search matched repositories that the previous run of the same query did not — counted before policy filtering, so they may not all be in the returned list, and a first run exits `0`; or `sync` changed the issue index); `20` gate blocked; `1` error (gates fail closed) or `doctor` found problems; `2` usage error.
