@@ -136,7 +136,10 @@ fn v1_database_upgrades_in_place_and_keeps_claims() {
     );
 
     let mut store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 2);
+    assert_eq!(
+        store.schema_version().unwrap() as usize,
+        schema::MIGRATIONS.len()
+    );
     let mut expected: Vec<String> = schema::TABLES.iter().map(|t| t.to_string()).collect();
     expected.sort();
     assert_eq!(store.tables().unwrap(), expected);
@@ -176,7 +179,7 @@ fn v1_database_upgrades_in_place_and_keeps_claims() {
     ));
     drop(store);
 
-    // `meta` and `user_version` both record V2; reopening runs nothing again.
+    // `meta` and `user_version` both record the current version; reopening runs nothing again.
     let conn = rusqlite::Connection::open(&path).unwrap();
     let meta: String = conn
         .query_row(
@@ -185,7 +188,7 @@ fn v1_database_upgrades_in_place_and_keeps_claims() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(meta, "2");
+    assert_eq!(meta, schema::MIGRATIONS.len().to_string());
     // The widened unique index rejects a second live row, whatever its status.
     for status in ["active", "submitted"] {
         let error = conn
@@ -199,7 +202,10 @@ fn v1_database_upgrades_in_place_and_keeps_claims() {
     }
     drop(conn);
     let reopened = Store::open(&path).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 2);
+    assert_eq!(
+        reopened.schema_version().unwrap() as usize,
+        schema::MIGRATIONS.len()
+    );
     assert_eq!(
         reopened
             .active_claim(&issue, now)
@@ -209,6 +215,108 @@ fn v1_database_upgrades_in_place_and_keeps_claims() {
             .as_deref(),
         Some(pr)
     );
+}
+
+/// A database exactly as v0.2 left it: [`schema::V1`] and [`schema::V2`] applied.
+fn v2_database(path: &std::path::Path) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(schema::V1).unwrap();
+    conn.execute_batch(schema::V2).unwrap();
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('schema_version', '2')",
+        [],
+    )
+    .unwrap();
+    conn.pragma_update(None, "user_version", 2).unwrap();
+}
+
+#[test]
+fn v2_database_upgrades_in_place_and_gains_shared_pauses() {
+    use contrib_scout_core::coordinator::{QuotaSnapshot, Resource};
+    let path = temp_db("v2-upgrade");
+    v2_database(&path);
+    let now = chrono::Utc::now();
+    let reset = now.timestamp() + 1800;
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO quota (resource, limit_total, remaining, reset_at, observed_at)
+             VALUES ('core', 5000, 4321, ?1, ?2)",
+            rusqlite::params![reset, now.timestamp()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO request_log (at, resource, agent_id, status) VALUES (?1, 'core', 'a1', 200)",
+            rusqlite::params![now.timestamp()],
+        )
+        .unwrap();
+    }
+
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.schema_version().unwrap() as usize,
+        schema::MIGRATIONS.len()
+    );
+    let mut expected: Vec<String> = schema::TABLES.iter().map(|t| t.to_string()).collect();
+    expected.sort();
+    assert_eq!(store.tables().unwrap(), expected);
+
+    // Existing quota and request-log rows survive unchanged.
+    let snapshot = store.quota(Resource::Core).unwrap().unwrap();
+    assert_eq!(
+        snapshot,
+        QuotaSnapshot {
+            resource: Resource::Core,
+            limit: 5000,
+            remaining: 4321,
+            reset_at: chrono::DateTime::from_timestamp(reset, 0).unwrap(),
+            observed_at: chrono::DateTime::from_timestamp(now.timestamp(), 0).unwrap(),
+        }
+    );
+    assert_eq!(
+        store
+            .requests_since(None, now - chrono::TimeDelta::minutes(1))
+            .unwrap(),
+        1
+    );
+
+    // The new table starts empty and works.
+    assert!(store.rate_pauses(now).unwrap().is_empty());
+    store
+        .record_pause(
+            Resource::Search,
+            now + chrono::TimeDelta::seconds(30),
+            429,
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .rate_pause(Resource::Search, now)
+            .unwrap()
+            .unwrap()
+            .status,
+        429
+    );
+    drop(store);
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let meta: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(meta, schema::MIGRATIONS.len().to_string());
+    drop(conn);
+    // Reopening runs nothing again and keeps the pause.
+    let reopened = Store::open(&path).unwrap();
+    assert_eq!(
+        reopened.schema_version().unwrap() as usize,
+        schema::MIGRATIONS.len()
+    );
+    assert_eq!(reopened.rate_pauses(now).unwrap().len(), 1);
 }
 
 #[test]

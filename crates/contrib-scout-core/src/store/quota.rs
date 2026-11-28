@@ -1,18 +1,127 @@
-//! `quota`, `request_log` (§6, §9). Step 2 owns this file.
+//! `quota`, `request_log`, `rate_pauses` (§6, §9). Step 2 owns this file.
 //!
 //! `quota` holds the newest `x-ratelimit-*` observation per resource;
 //! `request_log` has one row per request any agent sent (or is about to send),
-//! which is what the all-agent per-minute / per-hour windows count.
+//! which is what the all-agent per-minute / per-hour windows count;
+//! `rate_pauses` holds the server-requested pause per resource that every
+//! agent must honour (see [`MAX_SHARED_PAUSE`] for the accepted range).
 
 use super::{from_unix, Store};
 use crate::config::WindowLimits;
-use crate::coordinator::{QuotaSnapshot, Resource};
+use crate::coordinator::{QuotaSnapshot, RatePause, Resource, MAX_SHARED_PAUSE};
 use crate::error::{Result, ScoutError};
 use crate::models::AgentId;
 use chrono::{DateTime, TimeDelta, Utc};
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+
+/// What [`Store::reserve_requests`] granted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reserved {
+    /// The new `request_log` rows, to settle with [`Store::settle_requests`].
+    pub ids: Vec<i64>,
+    /// An unexpired shared pause for the resource: nothing may be sent before
+    /// it ends. If the caller gives up instead of waiting, it settles `ids`
+    /// as never sent.
+    pub pause: Option<RatePause>,
+}
+
+/// `instant` as Unix seconds, rounded up (a stored pause may end late, never early).
+fn ceil_seconds(instant: DateTime<Utc>) -> i64 {
+    instant
+        .timestamp()
+        .saturating_add(i64::from(instant.timestamp_subsec_nanos() > 0))
+}
+
+/// The latest `blocked_until` (Unix seconds) accepted at `now`.
+fn pause_bound(now: DateTime<Utc>) -> i64 {
+    let max = TimeDelta::from_std(MAX_SHARED_PAUSE).unwrap_or(TimeDelta::hours(1));
+    now.checked_add_signed(max).map_or(i64::MAX, ceil_seconds)
+}
+
+/// The unexpired, in-range pause for `resource` at `now`, if any.
+fn active_pause(
+    conn: &Connection,
+    resource: Resource,
+    now: DateTime<Utc>,
+) -> Result<Option<RatePause>> {
+    let row: Option<(i64, u16, i64)> = conn
+        .query_row(
+            "SELECT blocked_until, status, set_at FROM rate_pauses
+             WHERE resource = ?1 AND blocked_until > ?2 AND blocked_until <= ?3",
+            params![resource.as_str(), now.timestamp(), pause_bound(now)],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    row.map(|(blocked_until, status, set_at)| {
+        Ok(RatePause {
+            resource,
+            blocked_until: from_unix(blocked_until)?,
+            status,
+            set_at: from_unix(set_at)?,
+        })
+    })
+    .transpose()
+}
 
 impl Store {
+    /// Shares a server-requested pause for `resource` until `until` (stored
+    /// rounded up to the second and clamped to `now` + [`MAX_SHARED_PAUSE`]).
+    ///
+    /// One atomic upsert that keeps the later instant: a shorter pause never
+    /// shortens a stored one, whatever order agents write in. A stored value
+    /// beyond the accepted range (see [`Store::rate_pause`]) is replaced. An
+    /// `until` that is not after `now` records nothing.
+    pub fn record_pause(
+        &mut self,
+        resource: Resource,
+        until: DateTime<Utc>,
+        status: u16,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        if until <= now {
+            return Ok(());
+        }
+        let bound = pause_bound(now);
+        let blocked_until = ceil_seconds(until).min(bound);
+        self.conn.execute(
+            "INSERT INTO rate_pauses (resource, blocked_until, status, set_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(resource) DO UPDATE SET
+                 blocked_until = excluded.blocked_until,
+                 status = excluded.status,
+                 set_at = excluded.set_at
+             WHERE excluded.blocked_until > rate_pauses.blocked_until
+                OR rate_pauses.blocked_until > ?5",
+            params![
+                resource.as_str(),
+                blocked_until,
+                status,
+                now.timestamp(),
+                bound
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The shared pause for `resource` in force at `now`: `None` once it has
+    /// passed, and also when it ends more than [`MAX_SHARED_PAUSE`] after
+    /// `now` (clock skew between agents, or a damaged row), so a pause can
+    /// never block a resource indefinitely.
+    pub fn rate_pause(&self, resource: Resource, now: DateTime<Utc>) -> Result<Option<RatePause>> {
+        active_pause(&self.conn, resource, now)
+    }
+
+    /// Every shared pause in force at `now` (see [`Store::rate_pause`]).
+    pub fn rate_pauses(&self, now: DateTime<Utc>) -> Result<Vec<RatePause>> {
+        let mut pauses = Vec::new();
+        for resource in Resource::ALL {
+            if let Some(pause) = self.rate_pause(resource, now)? {
+                pauses.push(pause);
+            }
+        }
+        Ok(pauses)
+    }
+
     /// Records the newest `x-ratelimit-*` observation (older ones never overwrite newer).
     ///
     /// "Newer" means a later reset window, or the same window observed at the
@@ -128,7 +237,10 @@ impl Store {
 
     /// Atomically checks the shared quota and the all-agent windows, then logs
     /// `n` pending requests (status `NULL`) for `agent`. Returns the new
-    /// `request_log` row ids, to be settled with [`Store::settle_requests`].
+    /// `request_log` row ids, to be settled with [`Store::settle_requests`],
+    /// and any shared server pause for `resource` still in force
+    /// ([`Store::rate_pause`]), read in the same transaction; expired or
+    /// out-of-range pause rows are deleted on the way.
     ///
     /// Runs in one IMMEDIATE transaction, so two processes cannot both take the
     /// last slot of a window. Refusals:
@@ -152,10 +264,18 @@ impl Store {
         reserve: u32,
         windows: WindowLimits,
         now: DateTime<Utc>,
-    ) -> Result<Vec<i64>> {
+    ) -> Result<Reserved> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Lazily drop a pause that has passed or lies beyond the accepted
+        // range (rolled back with the rest if the reservation is refused).
+        tx.execute(
+            "DELETE FROM rate_pauses
+             WHERE resource = ?1 AND (blocked_until <= ?2 OR blocked_until > ?3)",
+            params![resource.as_str(), now.timestamp(), pause_bound(now)],
+        )?;
+        let pause = active_pause(&tx, resource, now)?;
         // Re-read inside the write lock so the check and the insert are atomic.
         let fresh: Option<(u32, i64, i64)> = tx
             .query_row(
@@ -236,7 +356,7 @@ impl Store {
             ids.push(tx.last_insert_rowid());
         }
         tx.commit()?;
-        Ok(ids)
+        Ok(Reserved { ids, pause })
     }
 
     /// Fills in the HTTP status of requests logged by [`Store::reserve_requests`]
