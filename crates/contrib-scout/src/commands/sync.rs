@@ -274,7 +274,8 @@ pub fn run(ctx: &mut Context<'_>, args: &SyncArgs) -> Result<Report> {
         }
     }
 
-    let mut report = Report::new(json!({ "repos": run.repos_json()?, "failed": run.failures }));
+    let mut report =
+        Report::new(json!({ "repos": run.repos_json()?, "failed": run.failures })).records("repos");
     {
         let store = services
             .store

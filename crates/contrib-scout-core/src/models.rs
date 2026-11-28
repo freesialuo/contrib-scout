@@ -1176,6 +1176,9 @@ open_enum! {
         IssueMark => "issue_mark",
         /// A policy file whose text was truncated.
         PolicyFileTruncated => "policy_file_truncated",
+        /// `gate start` re-acquired the agent's lapsed claim on its own
+        /// submitted PR and restored it to `submitted` with the same `pr_url`.
+        ClaimRecovered => "claim_recovered",
     }
 }
 
