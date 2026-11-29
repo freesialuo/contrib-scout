@@ -77,9 +77,13 @@ contrib-scout --json gate start 'owner/repo#124'
 # 6. Before opening a PR: live gate, returns the current rules and PR template.
 contrib-scout --json gate pr 'owner/repo#124' --branch fix-124
 
-# 7. After the PR is open: record it, so the issue stays reserved during review.
+# 7. After the PR is open: record it. The claim keeps other agents off the issue
+#    until its lease ends (48h by default), so renew it while review is ongoing.
 contrib-scout claim submit 'owner/repo#124' --pr https://github.com/owner/repo/pull/130
+contrib-scout claim renew 'owner/repo#124'
 ```
+
+The [CLI reference](https://github.com/freesialuo/contrib-scout/blob/main/docs/cli.md#gates-and-claims-8-9) covers lease expiry, renewal, and how `gate start` restores a lapsed claim on your own open PR.
 
 ## Commands
 

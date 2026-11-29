@@ -23,16 +23,17 @@ Use the absolute path from `command -v contrib-scout`; cron has a minimal `PATH`
 **Windows (Task Scheduler)**, every 30 minutes, from PowerShell:
 
 ```powershell
-$exe = (Get-Command contrib-scout).Source   # e.g. ...\npm\contrib-scout.cmd
+# -CommandType Application skips npm's contrib-scout.ps1 shim, which Task Scheduler cannot start.
+$exe = (Get-Command contrib-scout -CommandType Application | Select-Object -First 1).Source   # e.g. ...\npm\contrib-scout.cmd
 $action = New-ScheduledTaskAction -Execute $exe -Argument '--agent scheduler sync --all-tracked --max-requests 200'
 $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 30)
 Register-ScheduledTask -TaskName 'contrib-scout sync' -Action $action -Trigger $trigger
 ```
 
-Or with `schtasks`:
+Or with `schtasks`, giving the full path (a bare `contrib-scout` is not found by the task; `where contrib-scout.cmd` prints the path of an npm install, usually `%APPDATA%\npm\contrib-scout.cmd`):
 
 ```bat
-schtasks /Create /SC MINUTE /MO 30 /TN "contrib-scout sync" /TR "contrib-scout --agent scheduler sync --all-tracked --max-requests 200"
+schtasks /Create /SC MINUTE /MO 30 /TN "contrib-scout sync" /TR "\"%APPDATA%\npm\contrib-scout.cmd\" --agent scheduler sync --all-tracked --max-requests 200"
 ```
 
 The task runs as your user so it can use your `gh` login.
