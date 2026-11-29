@@ -29,9 +29,10 @@ With Node.js 22 or newer:
 ```sh
 npm install -g @freesialuo/contrib-scout
 contrib-scout --help
+contrib-scout doctor        # checks gh, the database and the configuration
 ```
 
-Or run it without installing: `npx @freesialuo/contrib-scout --help`. The package bundles prebuilt binaries for macOS (Apple Silicon and Intel), Linux glibc (x64 and arm64, Ubuntu 22.04 baseline), and Windows x64. The same binaries are attached to each [GitHub Release](https://github.com/freesialuo/contrib-scout/releases).
+Or run it without installing: `npx @freesialuo/contrib-scout --help`. The package bundles prebuilt binaries for macOS (Apple Silicon and Intel), Linux glibc (x64 and arm64, Ubuntu 22.04 baseline), and Windows x64. Linux with musl libc (for example Alpine) is not supported. The same binaries are attached to each [GitHub Release](https://github.com/freesialuo/contrib-scout/releases).
 
 ### From source (Rust)
 
@@ -75,6 +76,9 @@ contrib-scout --json gate start 'owner/repo#124'
 
 # 6. Before opening a PR: live gate, returns the current rules and PR template.
 contrib-scout --json gate pr 'owner/repo#124' --branch fix-124
+
+# 7. After the PR is open: record it, so the issue stays reserved during review.
+contrib-scout claim submit 'owner/repo#124' --pr https://github.com/owner/repo/pull/130
 ```
 
 ## Commands
@@ -82,10 +86,10 @@ contrib-scout --json gate pr 'owner/repo#124' --branch fix-124
 | Group | Commands | Purpose |
 |---|---|---|
 | Discovery | `discover`, `candidates`, `repo show` | Find and rank repositories and issues |
-| AI policy | `policy files`, `policy set`, `policy show`, `policy unset`, `policy due` | Read raw policy text and record marks |
+| AI policy | `policy files`, `policy set`, `policy show`, `policy unset`, `policy due`, `policy list` | Read raw policy text and record marks |
 | Issues | `issue show`, `issue mark`, `issue unmark`, `issue marks` | Read issues and record skip or shortlist marks |
-| Gates | `gate start`, `gate pr`, `claim list`, `claim renew`, `claim release` | Live checks before starting work and before opening a PR |
-| Index | `track`, `sync`, `quota`, `cache`, `config` | Keep the shared index fresh and inspect usage |
+| Gates | `gate start`, `gate pr`, `gate log`, `claim list`, `claim renew`, `claim submit`, `claim release` | Live checks before starting work and before opening a PR, and the local claim on the issue |
+| Index | `doctor`, `track`, `sync`, `quota`, `cache`, `config` | Check the setup, keep the shared index fresh, and inspect usage |
 
 Pass `--json` for a machine-readable `contrib-scout/v1` envelope; every command that touches a repository fills `meta.reminders` with its policy mark. Run `contrib-scout <command> --help` for options.
 
@@ -105,8 +109,12 @@ The Cargo workspace separates the library [`crates/contrib-scout-core`](https://
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+cargo deny check
 node --test scripts/*.test.mjs
 ```
+
+`cargo deny check` needs [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) 0.22 or newer. CI lints and builds with the exact toolchain in [`.github/rust-toolchain/rust-toolchain.toml`](https://github.com/freesialuo/contrib-scout/blob/main/.github/rust-toolchain/rust-toolchain.toml), which Dependabot bumps; the minimum supported version is `rust-version` in `Cargo.toml`.
 
 Changes to the `contrib-scout/v1` JSON structure should stay backwards compatible for scripts and the skill.
 

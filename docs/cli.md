@@ -9,26 +9,30 @@ Issue references (`<ref>`) accept `OWNER/REPO#N` or a GitHub issue URL (`https:/
 | Command | Description |
 |---|---|
 | `discover [--lang L] [--topic T] [--label L]... [--limit N] [--explain] [--include-marked]` | Search cheapest-first: search (cached 24h) → local policy marks (zero requests; `bans` repositories excluded with a count) → repository metadata (archived and forks dropped) → activity → issue index → local score |
-| `candidates [--min-score N] [--lang L] [--limit N] [--include-marked]` | Rank indexed issues from local data only; zero requests |
+| `candidates [--min-score N] [--lang L] [--repo OWNER/REPO]... [--label L]... [--limit N] [--include-marked] [--include-claimed]` | Rank indexed issues from local data only; zero requests. Hides issues claimed by other agents |
 | `repo show <owner/repo>` | Metadata, contributability metrics, and the policy mark (`--fresh` ignores the TTL) |
 
-`discover` and `candidates` exclude repositories marked `bans` and issues marked `skip` by default and report how many were excluded; `--include-marked` shows them. Shortlisted issues sort first.
+`discover` and `candidates` exclude repositories marked `bans` and issues marked `skip` by default and report how many were excluded; `--include-marked` shows them. Shortlisted issues sort first. `discover --explain` prints the request plan and an estimated request count without fetching anything.
+
+`candidates` also hides issues with a live claim (active or submitted, lease not lapsed) held by another agent; without an agent id every claimed issue is hidden. Your own claims stay listed. The count is in `excluded_claimed`, and `--include-claimed` shows them. Every listed issue with a live claim carries `claim: {agent, lease_until, status, pr_url?}`. `--repo` (repeatable, any of) and `--label` (repeatable, case-insensitive, all required) narrow the list; `--min-score` takes a number from 0 to 100.
 
 ## AI policy marks (§5)
 
 | Command | Description |
 |---|---|
-| `policy files <owner/repo>` | Fetch the raw candidate policy files (org `{owner}/.github` first, then the repository: `AI_POLICY.md`, `LLM_POLICY.md`, `CONTRIBUTING.md` in root, `.github/` and `docs/`, `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, README, PR templates). Returns path, permalink, and text (possibly truncated, flagged). No interpretation |
+| `policy files <owner/repo>` | Fetch the raw candidate policy files (org `{owner}/.github` first, then the repository: `AI_POLICY`, `LLM_POLICY` and `CONTRIBUTING` with any extension or none, in root, `.github/` and `docs/`; `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, README, the PR template and files in a `PULL_REQUEST_TEMPLATE/` directory). Returns path, permalink, and text (possibly truncated, flagged). No interpretation |
 | `policy show <owner/repo\|org>` | Current mark and its history |
 | `policy set <owner/repo\|org> --stance S --evidence PATH[:LINES]... --note T [--forbid-label L]... [--require R]... [--scope K=V]...` | Write or overwrite a mark. At least one `--evidence`; every write appends history |
 | `policy unset <owner/repo\|org>` | Remove a mark (history is kept) |
 | `policy due` | List marks whose review is due |
+| `policy list [--stance S]... [--due]` | List every stored repository and organization mark, sorted by target; zero requests. Entries are the same object `policy due` returns (the mark plus `kind` and `review_due`) |
 
 - `--stance`: `bans`, `restricts`, `disclose`, `allows`, `welcomes`, `none_found` (for `none_found`, record the paths you checked as evidence).
 - `--evidence`: a repository path or an external URL, optionally with lines (`CONTRIBUTING.md:10-12`). A line range covers at most 3 lines (the excerpt limit); quote the decisive lines, and give several `--evidence` flags for separate passages.
 - `--require`: `disclose_in_pr`, `assisted_by_trailer`, `human_written_description`, `human_written_replies`, `maintainer_approval_on_issue`, `label_pr=LABEL`.
 - `--scope K=V`: `code`, `pr_text`, `comments`, `autonomous_agents` take `unspecified`, `allowed`, `disclose`, `human_written`, or `forbidden`; `needs_prior_approval=true|false`; `forbidden_label=L` (same as `--forbid-label L`, for policies such as "no AI on good first issues"; matched ignoring case, `-`/`_` versus spaces, and extra whitespace, so `good-first-issue` matches `Good First Issue`).
 - An organization mark applies to all of its repositories; a repository mark overrides it.
+- `policy files --offline` never sends a request: a file whose text is not cached is returned with `text: null` and a warning. A candidate that is a symbolic link is flagged with a warning naming its target, because its text is the link target, not a policy.
 - Default review periods: `bans` 90 days; `restricts`/`disclose` 30 days; `allows`/`welcomes`/`none_found` 14 days. Expired marks are never deleted or rewritten; their reminders gain `review_due: true`.
 
 ## Issues and issue marks (§5b)
@@ -42,17 +46,23 @@ Issue references (`<ref>`) accept `OWNER/REPO#N` or a GitHub issue URL (`https:/
 
 Skip reasons: `too_large`, `unclear`, `needs_special_env`, `out_of_scope`, `duplicate`, `maintainer_unresponsive`, `already_addressed`, `other`. Issue marks do not expire unless `--until` is given. When the index sees that a marked issue's `updated_at` or comment count changed since it was marked, the reminder gains `changed_since_mark: true` (no extra request). Closed, assigned, and already-PR'd issues are detected by the index and need no mark.
 
+When `issue show` or a gate finds that the issue has left its repository (HTTP 404, 410 or 301, or a transfer to another number), the error is `not_found` (exit 1) with the reason, and the issue is dropped from `candidates`; its issue mark and history stay. 5xx, rate-limit and network failures never remove anything.
+
 ## Gates and claims (§8, §9)
 
 | Command | Description |
 |---|---|
 | `gate start <ref> --agent ID` | Live checks before starting work; on `pass`, acquires or renews your local claim |
 | `gate pr <ref> --agent ID [--branch B] [--approval-url URL]` | Live checks before opening a PR; returns the full current policy text, PR template, PR requirements, and a checklist. `--branch` excludes your own PR from the linked-PR check and is recorded on your claim; `--approval-url` points to the maintainer's approval when the mark requires one |
-| `claim list [--all]` | List active claims (only yours when `--agent` is set, unless `--all`) |
+| `gate log [<ref>] [--limit N] [--full]` | Stored gate decisions, newest first; zero requests. `--limit` is 1-1000 (default 20); `--full` adds each decision's stored report |
+| `claim list [--all] [--status active\|submitted\|released\|expired]` | List live claims, active and submitted (only yours when `--agent` is set, unless `--all`). `--status` filters on the status in effect now |
 | `claim renew <ref> --agent ID` | Extend your lease (`claim_lease`, default 48h) |
+| `claim submit <ref> --pr <URL> --agent ID` | Record the PR you opened (`https://github.com/OWNER/REPO/pull/N`). The claim becomes `submitted`, keeps blocking other agents, and its lease restarts |
 | `claim release <ref> --agent ID` | Release your claim |
 
-Gates require an agent id (`--agent` or `CONTRIB_SCOUT_AGENT`; missing is a usage error, exit 2). A ref that turns out to be a pull request is a usage error too (exit 2, not logged); `issue show` still shows it, with `is_pull_request: true`. Both gates check live: the issue is open, not marked `skip`, not assigned to someone other than the authenticated GitHub user, has no open or merged linked PR (closed-unmerged PRs are only reported), the repository is not archived, a policy mark exists and is not `bans`, and the issue's labels are not in the mark's forbidden labels. `gate start` blocks when another agent holds the claim; `gate pr` requires that you hold it.
+Gates require an agent id (`--agent` or `CONTRIB_SCOUT_AGENT`; missing is a usage error, exit 2). A ref that turns out to be a pull request is a usage error too (exit 2, not logged); `issue show` still shows it, with `is_pull_request: true`. Both gates check live: the issue is open, not marked `skip`, not assigned to someone other than the authenticated GitHub user, has no open or merged linked PR (closed-unmerged PRs are only reported), the repository is not archived, a policy mark exists and is not `bans`, and the issue's labels are not in the mark's forbidden labels. `gate start` blocks when another agent holds the claim; `gate pr` requires that you hold it. A mark carrying a stance, scope value or requirement this version does not know (written by a newer version) blocks with `human_required`.
+
+If a `submitted` claim lapses while its PR is still open, `gate start` restores it instead of blocking with `pr_exists`, and reports a `claim_recovered` observation. All of these must hold: no live claim on the issue; the most recent claim on it is your agent's, expired, and has a `pr_url` from `claim submit`; the linked PR has that URL; no live read reports it as closed or merged; and its author is the authenticated GitHub user. The check is repeated when the claim is written, so a claim taken by anyone in between blocks with `pr_exists`.
 
 Report-only `observations` (`{kind, severity, detail, url}`, severity `info` or `warning`, never blocking): comments that look like someone taking the issue (`comment_claim`, a phrase heuristic), the issue assigned to you (`assigned_to_you`), maintainer comments to read for approval (`approval_evidence`), your own excluded PR (`own_pr_excluded`), closed linked PRs, non-blocking issue marks, a mark past its review date, and truncated policy files.
 
@@ -66,10 +76,11 @@ The gate report (`data`) holds `verdict`, `blocked_by` (`{reason, detail}`), `ob
 
 | Command | Description |
 |---|---|
-| `track add\|rm <owner/repo>` / `track list` | Repositories refreshed by the scheduled sync |
-| `sync [<owner/repo>...] [--all-tracked] [--max-requests N]` | Incrementally refresh the issue index (`since` watermark with an overlap window) for the given or all tracked repositories |
-| `quota` | Shared quota and window usage across all agents (requests are refused when the last observed `remaining`, minus requests other agents have in flight since that observation, reaches the reserve: default core 500, search 5, graphql 500. The in-flight count is an estimate at one-second resolution, so concurrent agents can overshoot the reserve by roughly the number of requests in flight at once; the all-agent per-minute and per-hour windows bound that) |
-| `cache stats` / `cache prune [--older-than D]` | Inspect or prune cached data (default `30d`; never marks or history) |
+| `doctor [--live]` | Setup check: `gh`, the database, the configuration file, sync health of tracked repositories, and the shared quota. Sends no request and never creates the database; `--live` adds one authenticated `GET /user` (`auth.ok`, `auth.viewer`). Exit 0 when `data.problems` is empty, 1 otherwise, with a normal envelope either way |
+| `track add\|rm <owner/repo>` / `track list` | Repositories refreshed by the scheduled sync. `track list` shows `last_sync_at`, `partial`, `open_issues` (null when never synced) and `stale` |
+| `sync <owner/repo>... [--max-requests N]` / `sync --all-tracked [--max-requests N]` | Incrementally refresh the issue index (`since` watermark with an overlap window) for the given or all tracked repositories; one of the two forms is required. Also stores each repository's metadata, which `candidates` needs for scoring and `--lang`: one extra request per repository on its first sync and once per `repo_ttl` (7d), none within it; not for repositories marked `bans`, with `--offline`, or once the budget is spent. Each `data.repos[]` entry reports it in `profile: {status, requests, reason?, error?}` |
+| `quota` | Shared quota and window usage across all agents (requests are refused when the last observed `remaining`, minus requests other agents have in flight since that observation, reaches the reserve: default core 500, search 5, graphql 500. The in-flight count is an estimate at one-second resolution, so concurrent agents can overshoot the reserve by roughly the number of requests in flight at once; the all-agent per-minute and per-hour windows bound that). While GitHub has asked for a pause on a resource (`Retry-After`, an exhausted quota, or the one-minute pause after a 429 or secondary rate limit without headers), the resource shows `blocked_until` and `blocked_status`; every agent honours it: a short pause (up to 30 seconds by default) is waited out, a longer one fails at once without sending |
+| `cache stats` / `cache prune [--older-than D] [--gate-log-older-than D]` | Inspect or prune cached data (default `30d`; never marks or history). The gate log is pruned only with `--gate-log-older-than` |
 | `config get <key>` / `config set <key> <value>` | Read or change configuration (for example `claim_lease`, `max_requests`, `mark_ttl_bans`) |
 
 ## Global options
@@ -77,7 +88,7 @@ The gate report (`data`) holds `verdict`, `blocked_by` (`{reason, detail}`), `ob
 | Option | Env / notes |
 |---|---|
 | `--json` | Write one `contrib-scout/v1` JSON envelope (conflicts with `--ndjson`) |
-| `--ndjson` | Write one envelope per output record |
+| `--ndjson` | Write one envelope per output record. A top-level list splits per element. An object with a record list (`candidates`, `discover`, `sync`) writes one envelope per record and then a summary envelope: the `--json` data with that list emptied, which keeps counters such as `excluded_claimed`. An empty list still writes one envelope |
 | `--db <path>` | Shared SQLite database path (`CONTRIB_SCOUT_DB`) |
 | `--config <path>` | TOML configuration path (`CONTRIB_SCOUT_CONFIG`) |
 | `--offline` | Read only the local cache; never make requests. Gates refuse this mode |
@@ -129,14 +140,15 @@ The gate report (`data`) holds `verdict`, `blocked_by` (`{reason, detail}`), `ob
 - `meta.reminders` is filled by every command that touches a repository: `marked` (with stance, note, evidence links, `review_due`) or `unmarked` (with a `hint`). Human output prints the same as a warning line, for example `⚠ owner/repo: Bans AI — "No AI-generated contributions" (marked 2026-11-20)`.
 - `meta.partial` and `meta.warnings` say when some data could not be refreshed and came from the cache (stale) or is missing. Always check them.
 - `meta.requests` / `meta.served_304` count this invocation's requests; `meta.quota` is the last observed shared quota (filled by every command that can reach the network, as it stands after the command's requests, and by `quota`; local-only commands leave it empty).
-- On failure, `data` is `null` and `error` carries `{code, message, exit_code}`.
+- `meta.reminders` can also carry `issue_marked` (a `skip` or `shortlist` mark on the issue, with `changed_since_mark`).
+- On failure, `data` is `null` and `error` carries `{code, message, exit_code}`. With `--json` or `--ndjson` this includes argument errors (`code: "usage"`, exit 2). `doctor` is the one exception to "exit 1 means an `error` envelope": it reports problems in `data.problems`.
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | `0` | Success; for gates, `pass` |
-| `10` | New changes or new candidates found |
+| `10` | Success with news: `sync` changed the issue index, or `discover`'s search matched repositories that the previous run of the same query did not (counted before policy filtering; a first run exits `0`) |
 | `20` | Gate `blocked` |
-| `1` | Error (for gates: fail closed on network or quota trouble) |
+| `1` | Error (for gates: fail closed on network or quota trouble); `doctor` found problems |
 | `2` | Usage or validation error |

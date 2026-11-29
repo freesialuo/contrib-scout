@@ -4,7 +4,7 @@ How to keep the shared index fresh, where contrib-scout keeps its data, and what
 
 ## Scheduling a periodic sync
 
-There is no daemon. A scheduled `sync --all-tracked` is the single background writer; agents then read with the default TTLs or `--offline`. Exit code `10` (new changes) is a success for a scheduler.
+There is no daemon. A scheduled `sync --all-tracked` is the single background writer; agents then read with the default TTLs or `--offline`. Exit code `10` (new changes) is a success for a scheduler. `contrib-scout doctor` checks the setup first, and `track list` shows when each repository was last synced and whether it is stale.
 
 **Linux / macOS (cron)**, every 30 minutes. The job's output redirect fails, and the sync never runs, if the log directory is missing, so create it first:
 
@@ -47,7 +47,7 @@ All agents on a machine share one database file by default.
 | macOS | `~/Library/Application Support/contrib-scout/contrib-scout.db` | `~/Library/Application Support/contrib-scout/config.toml` |
 | Windows | `%APPDATA%\contrib-scout\data\contrib-scout.db` | `%APPDATA%\contrib-scout\config\config.toml` |
 
-Override with `--db` / `CONTRIB_SCOUT_DB` and `--config` / `CONTRIB_SCOUT_CONFIG`. The database (SQLite, WAL) holds the HTTP cache, issue index, policy and issue marks with full history, claims, gate logs, and the shared quota. `cache prune` never removes marks or history.
+Override with `--db` / `CONTRIB_SCOUT_DB` and `--config` / `CONTRIB_SCOUT_CONFIG`. The database (SQLite, WAL) holds the HTTP cache, issue index, policy and issue marks with full history, claims, gate logs, and the shared quota. `cache prune` never removes marks or history, and removes gate logs only with `--gate-log-older-than`.
 
 ## What contrib-scout does not do
 

@@ -4,21 +4,21 @@ Tag pushes matching `vX.Y.Z` or `vX.Y.Z-<prerelease>` (no build metadata) trigge
 
 ## Pipeline
 
-1. **version** checks that the tag, `npm/package.json`, and every Cargo workspace package agree, and runs `node --test scripts/*.test.mjs`.
-2. **native** builds and tests release binaries for all five targets.
+1. **version** fails unless the tagged commit is on `main`, checks that the tag, `npm/package.json`, and every Cargo workspace package agree, and runs `node --test scripts/*.test.mjs`.
+2. **native** builds and tests release binaries for all five targets with the pinned toolchain from [`.github/rust-toolchain/rust-toolchain.toml`](../.github/rust-toolchain/rust-toolchain.toml).
 3. **pack** stages and packs `@freesialuo/contrib-scout`, verifies its contents and SHA-512 integrity, smoke-installs it offline, then builds the GitHub Release assets from the same binaries: `contrib-scout-vX.Y.Z-<target>.tar.gz` (`.zip` for `win32-x64`, each holding the binary, README, and licenses), the exact npm tarball, and `SHA256SUMS`.
 4. **draft** refuses to continue if npm already holds this version with a different tarball, then creates the GitHub Release as a **draft** with those assets and generated notes (marked prerelease when the tag has a `-` suffix).
 5. **publish** publishes the tarball through npm trusted publishing (OIDC, with provenance). Stable versions go to dist-tag `latest`, prereleases to `next`. The `npm` environment requires a maintainer's approval under **Review deployments**.
 6. **release** re-checks the draft's assets and makes it public only after npm holds the same tarball.
 
-Every step can be re-run. An existing npm version passes only if its tarball is byte-identical. An existing draft is repaired to match the run's assets; it is private, and it is only made public after npm matches. A published GitHub Release is never changed: re-running against it passes only if its assets are identical, and fails otherwise. After a partial failure, use **Re-run failed jobs** so the run reuses its own artifacts; **Re-run all jobs** rebuilds the binaries, which are not byte-reproducible, and stops at **draft** once npm already holds the version.
+Every step can be re-run. An existing npm version passes only if its tarball is byte-identical. An existing draft is repaired to match the run's assets; it is private, and it is only made public after npm matches. A published GitHub Release is never changed: re-running against it passes only if its assets are identical, and fails otherwise. After a partial failure, use **Re-run failed jobs** so the run reuses its own artifacts; **Re-run all jobs** rebuilds the binaries, which are not byte-reproducible, and stops at **draft** once npm already holds the version. The run's artifacts are kept for 30 days; after that only **Re-run all jobs** is possible.
 
 If the repository variable `NPM_TRUSTED_PUBLISHING_ENABLED` is not `true`, the run stops after **draft**. Nothing becomes public, so GitHub and npm cannot diverge. The run summary notes this, and the verified tarball stays available in the `npm-package` artifact.
 
 ## Cutting a release
 
 1. Set `[workspace.package].version` in `Cargo.toml` and `"version"` in `npm/package.json` to the same SemVer string. Refresh `Cargo.lock` (`cargo check --workspace`), run the [development checks](../README.md#development), and run `node scripts/npm-release.mjs validate vX.Y.Z`.
-2. Create a signed commit and a matching signed tag, then push both: `git tag -s vX.Y.Z -m "vX.Y.Z"` and `git push origin main vX.Y.Z`.
+2. Create a signed commit and a matching signed tag, then push both: `git tag -s vX.Y.Z -m "vX.Y.Z"` and `git push origin main vX.Y.Z`. The tagged commit must be on `main` (pushing both in one command satisfies this); otherwise the run fails at **version**.
 3. Approve the `npm` deployment when the run asks for it.
 
 ## Repository and npm setup
