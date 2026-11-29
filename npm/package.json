@@ -1,6 +1,6 @@
 {
   "name": "@freesialuo/contrib-scout",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Find open-source issues that accept outside contributions, sharing one GitHub cache, quota, and claim table across agents",
   "homepage": "https://github.com/freesialuo/contrib-scout#readme",
   "repository": {
