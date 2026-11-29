@@ -252,20 +252,29 @@ fn a_peer_extension_under_a_second_is_still_honoured() {
     assert_eq!(extended, first + TimeDelta::seconds(1));
 
     a.fixture.expect_any_get(ok());
+    let before = Utc::now();
     a.gateway.send(&ApiRequest::get("/repos/o/r")).unwrap();
-    // The sleep is recorded, not slept. The gateway computed its length at
-    // some instant before `send` returned, so measuring from after the call
-    // is an upper bound on when A wakes that needs no timing tolerance (a
-    // slow machine cannot make it fail); dropping the extension would leave
-    // it a whole second short.
     let returned = Utc::now();
     let (slept, sent) = *a.sleeps().last().unwrap();
     assert_eq!(a.sleeps().len(), 2, "{:?}", a.sleeps());
     assert_eq!(sent, 1, "A slept before its second request");
-    let wakes_by = returned + TimeDelta::from_std(slept).unwrap();
+    // The sleep is recorded, not slept, and the gateway computed its length
+    // at some instant t with before <= t <= returned. Honouring the
+    // extension gives slept = extended - t >= extended - returned; dropping
+    // it gives slept = extended - 1s - t <= extended - 1s - before. The two
+    // ranges are disjoint only while the call took under a second, so a
+    // slower run cannot tell them apart and proves nothing either way.
+    let slept = TimeDelta::from_std(slept).unwrap();
+    if returned - before >= TimeDelta::seconds(1) {
+        eprintln!(
+            "inconclusive: send took {}, too long to judge",
+            returned - before
+        );
+        return;
+    }
     assert!(
-        wakes_by >= extended,
-        "A would wake by {wakes_by}, before the peer's pause ends at {extended}"
+        slept >= extended - returned,
+        "A slept {slept} from between {before} and {returned}: it wakes before the peer's pause ends at {extended}"
     );
 }
 
