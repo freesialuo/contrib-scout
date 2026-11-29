@@ -30,7 +30,7 @@ $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (Ne
 Register-ScheduledTask -TaskName 'contrib-scout sync' -Action $action -Trigger $trigger
 ```
 
-Or with `schtasks`, giving the full path (a bare `contrib-scout` is not found by the task; `where contrib-scout.cmd` prints the path of an npm install, usually `%APPDATA%\npm\contrib-scout.cmd`):
+Or with `schtasks` from Command Prompt (`cmd.exe`, not PowerShell: the line uses `%APPDATA%` and `\"`), giving the full path. A bare `contrib-scout` is not found by the task; `where contrib-scout.cmd` prints the path of an npm install, usually `%APPDATA%\npm\contrib-scout.cmd`. If that path contains `&` or other characters special to `cmd.exe`, use the PowerShell example above instead:
 
 ```bat
 schtasks /Create /SC MINUTE /MO 30 /TN "contrib-scout sync" /TR "\"%APPDATA%\npm\contrib-scout.cmd\" --agent scheduler sync --all-tracked --max-requests 200"
