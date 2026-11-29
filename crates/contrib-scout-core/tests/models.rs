@@ -221,6 +221,7 @@ fn gate_and_claim_shapes() {
             lease_until: at + chrono::TimeDelta::hours(48),
             status: ClaimStatus::Active,
             branch: None,
+            pr_url: None,
         },
     };
     let value = serde_json::to_value(&outcome).unwrap();

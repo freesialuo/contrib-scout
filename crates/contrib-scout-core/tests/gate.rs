@@ -712,6 +712,69 @@ fn code_forbidden_blocks_start_and_pr_with_human_required() {
 }
 
 #[test]
+fn marks_with_values_from_a_newer_version_block() {
+    type Edit = fn(&mut PolicyMark);
+    let cases: [(Edit, &str); 4] = [
+        (
+            |m| m.stance = Stance::Unknown("forbids_bots".into()),
+            "stance: forbids_bots",
+        ),
+        (
+            |m| m.scope.pr_text = Restriction::Unknown("ai_reviewed".into()),
+            "pr_text: ai_reviewed",
+        ),
+        (
+            |m| m.scope.autonomous_agents = Restriction::Unknown("supervised".into()),
+            "autonomous_agents: supervised",
+        ),
+        (
+            |m| {
+                m.requirements
+                    .push(Requirement::Unknown(json!({"sign_cla": "v2"})))
+            },
+            "sign_cla",
+        ),
+    ];
+    for (edit, why) in cases {
+        let h = harness();
+        put_mark(&h, edit);
+        let report = start(&h, &Spec::default(), "a1");
+        assert_eq!(reasons(&report), [BlockReason::HumanRequired], "{why}");
+        let detail = &report.blocked_by[0].detail;
+        assert!(detail.contains(why), "{why}: {detail}");
+        assert!(detail.contains("does not understand"), "{detail}");
+        assert!(h.gate.claims().list(None).unwrap().is_empty(), "{why}");
+        let report = pr(&h, &Spec::default(), "a1", &PrOptions::default());
+        assert!(
+            reasons(&report).contains(&BlockReason::HumanRequired),
+            "{why}"
+        );
+    }
+}
+
+#[test]
+fn merged_closing_reference_overrides_a_closed_timeline_state() {
+    let h = harness();
+    put_mark(&h, |_| {});
+    // The timeline's cross-reference says closed (no merged_at); GraphQL says merged.
+    let spec = Spec {
+        timeline: vec![linked_pr(12, "someone", "closed")],
+        closing: vec![closing_pr(12, "someone", "MERGED", "fix-widget")],
+        ..Spec::default()
+    };
+    let report = start(&h, &spec, "a1");
+    assert_eq!(reasons(&report), [BlockReason::PrExists]);
+    assert!(
+        report.blocked_by[0].detail.contains("merged"),
+        "{:?}",
+        report.blocked_by
+    );
+    let linked = &report.raw.issue.as_ref().unwrap().linked_prs;
+    assert_eq!(linked.len(), 1, "{linked:?}");
+    assert_eq!(linked[0].state.as_deref(), Some("merged"));
+}
+
+#[test]
 fn sidebar_linked_pr_without_timeline_event_blocks() {
     let h = harness();
     put_mark(&h, |_| {});
@@ -949,4 +1012,532 @@ fn helpers() {
     );
     assert_eq!(pull_api_path("https://github.com/o/r/issues/12"), None);
     assert_eq!(pull_api_path("https://evil.example/o/r/pull/12"), None);
+}
+
+#[test]
+fn submitted_claim_blocks_other_agents_and_gate_pr_keeps_working() {
+    let h = harness();
+    put_mark(&h, |_| {});
+    assert_eq!(start(&h, &Spec::default(), "a1").verdict, GateVerdict::Pass);
+    let pr_url = "https://github.com/o/r/pull/9";
+    h.gate
+        .claims()
+        .submit(&issue_ref(), &agent("a1"), pr_url)
+        .unwrap();
+
+    // Another agent still gets the existing claimed-by-other reason.
+    let other = start(&h, &Spec::default(), "a2");
+    assert_eq!(reasons(&other), [BlockReason::ClaimedByOther]);
+    assert!(other.claim.is_none());
+    let other_pr = pr(&h, &Spec::default(), "a2", &PrOptions::default());
+    assert_eq!(reasons(&other_pr), [BlockReason::ClaimedByOther]);
+
+    // The holder's `gate pr` still finds the held claim, and keeps it submitted.
+    let mine = pr(&h, &Spec::default(), "a1", &branch("fix-7"));
+    assert_eq!(mine.verdict, GateVerdict::Pass, "{:?}", mine.blocked_by);
+    let claim = mine.claim.as_ref().expect("held claim");
+    assert_eq!(claim.status, ClaimStatus::Submitted);
+    assert_eq!(claim.pr_url.as_deref(), Some(pr_url));
+    assert_eq!(claim.branch.as_deref(), Some("fix-7"));
+
+    // A repeated `gate start` by the holder renews without un-submitting.
+    let again = start(&h, &Spec::default(), "a1");
+    assert_eq!(again.verdict, GateVerdict::Pass, "{:?}", again.blocked_by);
+    assert_eq!(again.claim.unwrap().status, ClaimStatus::Submitted);
+}
+
+/// `who` held the claim, recorded `pr_url` with `claim submit`, and the lease
+/// lapsed (written with past timestamps, as a real lapse leaves it).
+fn lapsed_submission(h: &Harness, who: &str, pr_url: &str) {
+    let past = Utc::now() - TimeDelta::days(3);
+    let until = past + TimeDelta::days(1);
+    let mut store = store(h);
+    store
+        .claim_issue(&issue_ref(), &agent(who), past, until, Some("fix-7"))
+        .unwrap();
+    store
+        .submit_claim(&issue_ref(), &agent(who), past, until, pr_url)
+        .unwrap()
+        .expect("submitted");
+}
+
+const OWN_PR: &str = "https://github.com/o/r/pull/8";
+
+#[test]
+fn start_recovers_a_lapsed_claim_on_your_own_submitted_pr() {
+    let h = harness();
+    put_mark(&h, |_| {});
+    lapsed_submission(&h, "a1", OWN_PR);
+    assert!(h.gate.claims().list(None).unwrap().is_empty(), "lapsed");
+
+    let spec = Spec {
+        timeline: vec![linked_pr(8, "me", "open")],
+        ..Spec::default()
+    };
+    let report = start(&h, &spec, "a1");
+    assert_eq!(report.verdict, GateVerdict::Pass, "{:?}", report.blocked_by);
+    let claim = report.claim.as_ref().expect("claim recovered");
+    assert_eq!(claim.agent, agent("a1"));
+    assert_eq!(claim.status, ClaimStatus::Submitted);
+    assert_eq!(claim.pr_url.as_deref(), Some(OWN_PR));
+    assert!(claim.lease_until > Utc::now());
+    let observed = kinds(&report);
+    assert!(
+        observed.contains(&ObservationKind::OwnPrExcluded),
+        "{observed:?}"
+    );
+    assert!(
+        observed.contains(&ObservationKind::ClaimRecovered),
+        "{observed:?}"
+    );
+    let recovered = report
+        .observations
+        .iter()
+        .find(|o| o.kind == ObservationKind::ClaimRecovered)
+        .unwrap();
+    assert_eq!(recovered.url.as_deref(), Some(OWN_PR));
+
+    // The listing is truthful: one live, submitted claim with the PR.
+    let live = h.gate.claims().list(None).unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].status, ClaimStatus::Submitted);
+    assert_eq!(live[0].pr_url.as_deref(), Some(OWN_PR));
+    // The logged report carries the recovered claim.
+    let log = store(&h).gate_reports(Some(&issue_ref())).unwrap();
+    assert_eq!(log.last().unwrap().claim, report.claim);
+
+    // It holds against others again, and the holder's `gate pr` works.
+    let other = start(&h, &spec, "a2");
+    assert!(reasons(&other).contains(&BlockReason::ClaimedByOther));
+    assert!(reasons(&other).contains(&BlockReason::PrExists));
+    let spec_pr = Spec {
+        pulls: vec![pull(8, "me", "fix-7")],
+        ..spec.clone()
+    };
+    let mine = pr(&h, &spec_pr, "a1", &branch("fix-7"));
+    assert_eq!(mine.verdict, GateVerdict::Pass, "{:?}", mine.blocked_by);
+    assert_eq!(mine.claim.unwrap().status, ClaimStatus::Submitted);
+
+    // The recovered claim renews like any held claim and stays submitted.
+    let renewed = h.gate.claims().renew(&issue_ref(), &agent("a1")).unwrap();
+    assert_eq!(renewed.status, ClaimStatus::Submitted);
+    assert_eq!(renewed.pr_url.as_deref(), Some(OWN_PR));
+
+    // The exception is for a lapsed claim only: while the claim is live,
+    // `gate start` treats the linked PR as before.
+    let again = start(&h, &spec, "a1");
+    assert_eq!(reasons(&again), [BlockReason::PrExists]);
+    assert!(!kinds(&again).contains(&ObservationKind::ClaimRecovered));
+}
+
+#[test]
+fn recovery_matches_case_insensitive_logins_and_closing_references() {
+    let h = harness();
+    put_mark(&h, |_| {});
+    // Stored in canonical form by `claim submit`; the PR is found only as a
+    // closing reference, with a differently cased login and repository.
+    lapsed_submission(&h, "a1", OWN_PR);
+    let spec = Spec {
+        viewer: "Me",
+        closing: vec![json!({
+            "number": 8,
+            "url": "https://github.com/O/R/pull/8",
+            "state": "OPEN",
+            "author": {"login": "me"},
+            "headRefName": "fix-7",
+            "merged": false,
+        })],
+        ..Spec::default()
+    };
+    let report = start(&h, &spec, "a1");
+    assert_eq!(report.verdict, GateVerdict::Pass, "{:?}", report.blocked_by);
+    assert_eq!(report.claim.unwrap().status, ClaimStatus::Submitted);
+}
+
+#[test]
+fn recovery_when_both_reads_say_open_and_disagreeing_reads_still_block_others() {
+    // Both reads report the own PR open: recovered.
+    let h = harness();
+    put_mark(&h, |_| {});
+    lapsed_submission(&h, "a1", OWN_PR);
+    let spec = Spec {
+        timeline: vec![linked_pr(8, "me", "open")],
+        closing: vec![closing_pr(8, "me", "OPEN", "fix-7")],
+        ..Spec::default()
+    };
+    let report = start(&h, &spec, "a1");
+    assert_eq!(report.verdict, GateVerdict::Pass, "{:?}", report.blocked_by);
+    assert_eq!(report.claim.unwrap().status, ClaimStatus::Submitted);
+
+    // Unchanged for others' PRs: timeline open + GraphQL closed blocks, and
+    // the merged state shown is the blocking `open`.
+    let h = harness();
+    put_mark(&h, |_| {});
+    let spec = Spec {
+        timeline: vec![linked_pr(8, "someone", "open")],
+        closing: vec![closing_pr(8, "someone", "CLOSED", "x")],
+        ..Spec::default()
+    };
+    let report = start(&h, &spec, "a1");
+    assert_eq!(reasons(&report), [BlockReason::PrExists]);
+    let linked = &report.raw.issue.as_ref().unwrap().linked_prs;
+    assert_eq!(linked[0].state.as_deref(), Some("open"));
+}
+
+#[test]
+fn recovery_fails_closed_unless_it_is_demonstrably_your_own_pr() {
+    type Setup = fn(&Harness) -> (Spec, &'static str);
+    let cases: Vec<(&str, Setup, Vec<BlockReason>)> = vec![
+        (
+            "another agent's lapsed submission",
+            |h| {
+                lapsed_submission(h, "a1", OWN_PR);
+                (
+                    Spec {
+                        timeline: vec![linked_pr(8, "me", "open")],
+                        ..Spec::default()
+                    },
+                    "a2",
+                )
+            },
+            vec![BlockReason::PrExists],
+        ),
+        (
+            "a different PR URL was submitted",
+            |h| {
+                lapsed_submission(h, "a1", "https://github.com/o/r/pull/9");
+                (
+                    Spec {
+                        timeline: vec![linked_pr(8, "me", "open")],
+                        ..Spec::default()
+                    },
+                    "a1",
+                )
+            },
+            vec![BlockReason::PrExists],
+        ),
+        (
+            "the PR is in another repository with the same number",
+            |h| {
+                lapsed_submission(h, "a1", "https://github.com/x/r/pull/8");
+                (
+                    Spec {
+                        timeline: vec![linked_pr(8, "me", "open")],
+                        ..Spec::default()
+                    },
+                    "a1",
+                )
+            },
+            vec![BlockReason::PrExists],
+        ),
+        (
+            "the PR author is someone else",
+            |h| {
+                lapsed_submission(h, "a1", OWN_PR);
+                (
+                    Spec {
+                        timeline: vec![linked_pr(8, "someone", "open")],
+                        ..Spec::default()
+                    },
+                    "a1",
+                )
+            },
+            vec![BlockReason::PrExists],
+        ),
+        (
+            "the PR author is unknown",
+            |h| {
+                lapsed_submission(h, "a1", OWN_PR);
+                (
+                    Spec {
+                        timeline: vec![connected_pr(8, "open")],
+                        ..Spec::default()
+                    },
+                    "a1",
+                )
+            },
+            vec![BlockReason::PrExists],
+        ),
+        (
+            "the authenticated user is someone else",
+            |h| {
+                lapsed_submission(h, "a1", OWN_PR);
+                (
+                    Spec {
+                        viewer: "someone",
+                        timeline: vec![linked_pr(8, "me", "open")],
+                        ..Spec::default()
+                    },
+                    "a1",
+                )
+            },
+            vec![BlockReason::PrExists],
+        ),
+        (
+            "a second linked PR by someone else",
+            |h| {
+                lapsed_submission(h, "a1", OWN_PR);
+                (
+                    Spec {
+                        timeline: vec![linked_pr(8, "me", "open"), linked_pr(9, "someone", "open")],
+                        ..Spec::default()
+                    },
+                    "a1",
+                )
+            },
+            vec![BlockReason::PrExists],
+        ),
+        (
+            "the own PR was merged",
+            |h| {
+                lapsed_submission(h, "a1", OWN_PR);
+                (
+                    Spec {
+                        closing: vec![closing_pr(8, "me", "MERGED", "fix-7")],
+                        ..Spec::default()
+                    },
+                    "a1",
+                )
+            },
+            vec![BlockReason::PrExists],
+        ),
+        (
+            "the timeline says open but the closing reference says closed",
+            |h| {
+                lapsed_submission(h, "a1", OWN_PR);
+                (
+                    Spec {
+                        timeline: vec![linked_pr(8, "me", "open")],
+                        closing: vec![closing_pr(8, "me", "CLOSED", "fix-7")],
+                        ..Spec::default()
+                    },
+                    "a1",
+                )
+            },
+            vec![BlockReason::PrExists],
+        ),
+        (
+            "the timeline says closed but the closing reference says open",
+            |h| {
+                lapsed_submission(h, "a1", OWN_PR);
+                (
+                    Spec {
+                        timeline: vec![linked_pr(8, "me", "closed")],
+                        closing: vec![closing_pr(8, "me", "OPEN", "fix-7")],
+                        ..Spec::default()
+                    },
+                    "a1",
+                )
+            },
+            vec![BlockReason::PrExists],
+        ),
+        (
+            "the timeline says open but the closing reference says merged",
+            |h| {
+                lapsed_submission(h, "a1", OWN_PR);
+                (
+                    Spec {
+                        timeline: vec![linked_pr(8, "me", "open")],
+                        closing: vec![closing_pr(8, "me", "MERGED", "fix-7")],
+                        ..Spec::default()
+                    },
+                    "a1",
+                )
+            },
+            vec![BlockReason::PrExists],
+        ),
+        (
+            "another agent now holds the claim",
+            |h| {
+                lapsed_submission(h, "a1", OWN_PR);
+                h.gate.claims().acquire(&issue_ref(), &agent("a2")).unwrap();
+                (
+                    Spec {
+                        timeline: vec![linked_pr(8, "me", "open")],
+                        ..Spec::default()
+                    },
+                    "a1",
+                )
+            },
+            vec![BlockReason::PrExists, BlockReason::ClaimedByOther],
+        ),
+        (
+            "another agent claimed after the lapse (and lapsed too)",
+            |h| {
+                lapsed_submission(h, "a1", OWN_PR);
+                let past = Utc::now() - TimeDelta::hours(2);
+                store(h)
+                    .claim_issue(
+                        &issue_ref(),
+                        &agent("a2"),
+                        past,
+                        past + TimeDelta::hours(1),
+                        None,
+                    )
+                    .unwrap();
+                (
+                    Spec {
+                        timeline: vec![linked_pr(8, "me", "open")],
+                        ..Spec::default()
+                    },
+                    "a1",
+                )
+            },
+            vec![BlockReason::PrExists],
+        ),
+        (
+            "the submitted claim was released, not lapsed",
+            |h| {
+                assert!(h.gate.claims().acquire(&issue_ref(), &agent("a1")).is_ok());
+                h.gate
+                    .claims()
+                    .submit(&issue_ref(), &agent("a1"), OWN_PR)
+                    .unwrap();
+                assert!(h.gate.claims().release(&issue_ref(), &agent("a1")).unwrap());
+                (
+                    Spec {
+                        timeline: vec![linked_pr(8, "me", "open")],
+                        ..Spec::default()
+                    },
+                    "a1",
+                )
+            },
+            vec![BlockReason::PrExists],
+        ),
+        (
+            "the lapsed claim never recorded a PR",
+            |h| {
+                let past = Utc::now() - TimeDelta::days(3);
+                store(h)
+                    .claim_issue(
+                        &issue_ref(),
+                        &agent("a1"),
+                        past,
+                        past + TimeDelta::days(1),
+                        Some("fix-7"),
+                    )
+                    .unwrap();
+                (
+                    Spec {
+                        timeline: vec![linked_pr(8, "me", "open")],
+                        ..Spec::default()
+                    },
+                    "a1",
+                )
+            },
+            vec![BlockReason::PrExists],
+        ),
+        (
+            "every other check still applies (forbidden label)",
+            |h| {
+                lapsed_submission(h, "a1", OWN_PR);
+                put_mark(h, |m| m.scope.forbidden_labels = vec!["bug".into()]);
+                (
+                    Spec {
+                        timeline: vec![linked_pr(8, "me", "open")],
+                        ..Spec::default()
+                    },
+                    "a1",
+                )
+            },
+            vec![BlockReason::ForbiddenLabel],
+        ),
+        (
+            "every other check still applies (closed issue)",
+            |h| {
+                lapsed_submission(h, "a1", OWN_PR);
+                (
+                    Spec {
+                        state: "closed",
+                        timeline: vec![linked_pr(8, "me", "open")],
+                        ..Spec::default()
+                    },
+                    "a1",
+                )
+            },
+            vec![BlockReason::IssueClosed],
+        ),
+    ];
+    for (name, setup, expected) in cases {
+        let h = harness();
+        put_mark(&h, |_| {});
+        let (spec, who) = setup(&h);
+        let before = h.gate.claims().list(None).unwrap();
+        let report = start(&h, &spec, who);
+        let mut got = reasons(&report);
+        got.sort_by_key(ToString::to_string);
+        let mut want = expected.clone();
+        want.sort_by_key(ToString::to_string);
+        assert_eq!(got, want, "{name}: {:?}", report.blocked_by);
+        assert_eq!(report.verdict, GateVerdict::Blocked, "{name}");
+        assert!(report.claim.is_none(), "{name}");
+        assert!(
+            !kinds(&report).contains(&ObservationKind::ClaimRecovered),
+            "{name}"
+        );
+        // Nothing was acquired or restored.
+        assert_eq!(h.gate.claims().list(None).unwrap(), before, "{name}");
+    }
+}
+
+#[test]
+fn gate_log_lists_newest_first_with_filter_limit_and_full() {
+    let h = harness();
+    put_mark(&h, |_| {});
+    start(&h, &Spec::default(), "a1");
+    start(&h, &Spec::default(), "a2");
+    pr(&h, &Spec::default(), "a1", &PrOptions::default());
+    h.fixture.expect_network_down("/user");
+    assert!(h.gate.start(&issue_ref(), &agent("a3")).is_err());
+    h.fixture.assert_drained();
+    let requests = h.fixture.request_count();
+
+    let entries = store(&h).gate_log(None, 20, false).unwrap();
+    let summary: Vec<_> = entries
+        .iter()
+        .map(|e| (e.kind.as_str(), e.agent.as_str(), e.verdict.as_str()))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("start", "a3", "error"),
+            ("pr", "a1", "pass"),
+            ("start", "a2", "blocked"),
+            ("start", "a1", "pass"),
+        ]
+    );
+    assert!(entries.windows(2).all(|w| w[0].id > w[1].id));
+    assert!(entries.iter().all(|e| e.issue == issue_ref()));
+    assert!(entries.iter().all(|e| e.report.is_none()));
+    assert_eq!(entries[2].reasons.len(), 1);
+    assert_eq!(entries[2].reasons[0].reason, BlockReason::ClaimedByOther);
+    assert!(entries[0].error.as_deref().unwrap().contains("network"));
+    assert_eq!(entries[1].error, None);
+
+    // Limit keeps the newest; the filter matches the issue case-insensitively.
+    let newest = store(&h).gate_log(None, 2, false).unwrap();
+    assert_eq!(newest, entries[..2]);
+    let upper: IssueRef = "O/R#7".parse().unwrap();
+    assert_eq!(
+        store(&h).gate_log(Some(&upper), 20, false).unwrap(),
+        entries
+    );
+    let elsewhere: IssueRef = "o/r#8".parse().unwrap();
+    assert!(store(&h)
+        .gate_log(Some(&elsewhere), 20, false)
+        .unwrap()
+        .is_empty());
+
+    // `full` adds the stored snapshot: the whole report.
+    let full = store(&h).gate_log(None, 20, true).unwrap();
+    let logged = store(&h).gate_reports(None).unwrap();
+    for (entry, report) in full.iter().zip(logged.iter().rev()) {
+        let snapshot: GateReport =
+            serde_json::from_value(entry.report.clone().expect("snapshot")).unwrap();
+        assert_eq!(&snapshot, report);
+        // The listed `as_of` is the indexed column (whole seconds).
+        assert_eq!(entry.as_of.timestamp(), report.as_of.timestamp());
+    }
+    // Reading the log sends nothing.
+    assert_eq!(h.fixture.request_count(), requests);
 }

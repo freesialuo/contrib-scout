@@ -10,6 +10,7 @@ use anyhow::Context;
 use chrono::{DateTime, Utc};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackedRepo {
@@ -17,6 +18,43 @@ pub struct TrackedRepo {
     #[serde(default)]
     pub added_by: Option<AgentId>,
     pub added_at: DateTime<Utc>,
+}
+
+/// A tracked repository with its local sync health (`track list`, `doctor`).
+/// Serialized flat: the [`TrackedRepo`] fields plus the sync fields.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackedStatus {
+    #[serde(flatten)]
+    pub tracked: TrackedRepo,
+    /// When the last sync pass (complete or not) started; `None` when never synced.
+    pub last_sync_at: Option<DateTime<Utc>>,
+    /// The last pass stopped early; `None` when never synced.
+    pub partial: Option<bool>,
+    /// Open issues (not PRs) in the local index; `None` when never synced.
+    pub open_issues: Option<u64>,
+    /// A `Default`-mode sync would send requests: never synced, partial, or
+    /// the last pass is at least `issue_index_ttl` old ([`sync_is_stale`]).
+    pub stale: bool,
+}
+
+impl TrackedStatus {
+    /// No sync of this repository has stored any state yet.
+    pub fn never_synced(&self) -> bool {
+        self.partial.is_none()
+    }
+}
+
+/// Whether a `Default`-mode sync would refresh the index: the same rule the
+/// indexer uses to skip a repository as `fresh` (complete pass younger than `ttl`).
+pub fn sync_is_stale(
+    last_sync_at: Option<DateTime<Utc>>,
+    partial: bool,
+    now: DateTime<Utc>,
+    ttl: Duration,
+) -> bool {
+    let within_ttl =
+        !partial && last_sync_at.is_some_and(|at| (now - at).to_std().is_ok_and(|age| age < ttl));
+    !within_ttl
 }
 
 impl Store {
@@ -72,5 +110,43 @@ impl Store {
                 })
             })
             .collect()
+    }
+
+    /// Every tracked repository with its sync state and open-issue count, by
+    /// name. `ttl` is the configured `issue_index_ttl`. Local only.
+    pub fn tracked_status(&self, now: DateTime<Utc>, ttl: Duration) -> Result<Vec<TrackedStatus>> {
+        let tracked = self.tracked_repos()?;
+        let mut synced = self.conn.prepare(
+            "SELECT EXISTS (SELECT 1 FROM sync_state WHERE repo = ?1),
+                    (SELECT COUNT(*) FROM issues
+                      WHERE repo = ?1 AND state = 'open'
+                        AND (CASE WHEN json_valid(raw_json)
+                                  THEN json_type(raw_json, '$.pull_request') END) IS NULL)",
+        )?;
+        let mut status = Vec::with_capacity(tracked.len());
+        for entry in tracked {
+            let (has_state, open): (bool, i64) = synced
+                .query_row(params![entry.repo.to_string()], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?;
+            let (last_sync_at, partial, open_issues) = if has_state {
+                let state = self.sync_state(&entry.repo)?;
+                (
+                    state.last_sync_at,
+                    Some(state.partial),
+                    Some(u64::try_from(open).unwrap_or_default()),
+                )
+            } else {
+                (None, None, None)
+            };
+            status.push(TrackedStatus {
+                stale: sync_is_stale(last_sync_at, partial.unwrap_or(false), now, ttl),
+                tracked: entry,
+                last_sync_at,
+                partial,
+                open_issues,
+            });
+        }
+        Ok(status)
     }
 }

@@ -2,12 +2,30 @@
 //!
 //! Commands build a [`Report`] with their own human lines, so this file does
 //! not need per-command changes. Reminders are always printed prominently.
+//!
+//! `--ndjson` writes one envelope per output record ([`ndjson_data`]); every
+//! envelope has the same `schema`, `meta` and `page` as the `--json` one:
+//! - `data` is a top-level array: one envelope per element (`data` is the
+//!   element); an empty array is one envelope with `data: []`.
+//! - `data` is an object whose records are the array named by
+//!   [`Report::records`] (e.g. `candidates`): one envelope per record (`data`
+//!   is the record), then one final *summary* envelope whose `data` is the
+//!   `--json` data with that array emptied (`"candidates": []`). The summary
+//!   keeps the counters and other fields (`excluded_claimed`, `failed`, …) in
+//!   the same shape as `--json`, so it parses with the same type, it is the
+//!   only envelope whose `data` holds the records key, and an empty list
+//!   still yields one envelope. Putting the records back into its array
+//!   rebuilds the `--json` data exactly.
+//! - Anything else (a single object): one envelope, as with `--json`.
+//!
+//! `--json` always writes exactly one envelope with the whole `data`.
 
 use crate::args::Cli;
 use contrib_scout_core::envelope::{Envelope, ErrorInfo, Meta, Page};
 use contrib_scout_core::models::Reminder;
 use contrib_scout_core::policy::human_line;
-use serde_json::Value;
+use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::io::{self, IsTerminal, Write};
 
 /// Non-error exit statuses (§10).
@@ -20,6 +38,8 @@ pub enum Exit {
     Changes,
     /// A gate blocked.
     Blocked,
+    /// A successful report that found problems (`doctor`).
+    Problems,
 }
 
 impl Exit {
@@ -28,6 +48,7 @@ impl Exit {
             Self::Ok => 0,
             Self::Changes => 10,
             Self::Blocked => 20,
+            Self::Problems => 1,
         }
     }
 }
@@ -39,6 +60,10 @@ pub struct Report {
     /// Human-readable lines; when empty, `data` is printed as pretty JSON.
     pub human: Vec<String>,
     pub exit: Exit,
+    /// `--ndjson` only: the key of the array in an object `data` that holds
+    /// the output records (see the module docs). `None` for top-level arrays
+    /// (always split) and single objects.
+    pub records: Option<&'static str>,
 }
 
 impl Report {
@@ -49,6 +74,7 @@ impl Report {
             page: None,
             human: Vec::new(),
             exit: Exit::Ok,
+            records: None,
         }
     }
 
@@ -56,23 +82,61 @@ impl Report {
         self.human = lines;
         self
     }
+
+    /// Names the array in `data` that holds the records `--ndjson` splits.
+    pub fn records(mut self, key: &'static str) -> Self {
+        self.records = Some(key);
+        self
+    }
+}
+
+/// The `data` of each `--ndjson` envelope, in order (see the module docs).
+/// Never empty.
+pub fn ndjson_data(report: &Report) -> Vec<Cow<'_, Value>> {
+    match &report.data {
+        Value::Array(records) if !records.is_empty() => records.iter().map(Cow::Borrowed).collect(),
+        Value::Object(map) => match report.records.and_then(|key| Some((key, map.get(key)?))) {
+            Some((key, Value::Array(records))) => {
+                let summary: Map<String, Value> = map
+                    .iter()
+                    .map(|(name, value)| {
+                        let value = if name == key {
+                            Value::Array(Vec::new())
+                        } else {
+                            value.clone()
+                        };
+                        (name.clone(), value)
+                    })
+                    .collect();
+                records
+                    .iter()
+                    .map(Cow::Borrowed)
+                    .chain(std::iter::once(Cow::Owned(Value::Object(summary))))
+                    .collect()
+            }
+            _ => vec![Cow::Borrowed(&report.data)],
+        },
+        _ => vec![Cow::Borrowed(&report.data)],
+    }
+}
+
+/// The machine output: one envelope (`--json`) or [`ndjson_data`]'s envelopes.
+fn write_machine(output: &mut impl Write, report: &Report, ndjson: bool) -> anyhow::Result<()> {
+    if ndjson {
+        for data in ndjson_data(report) {
+            machine(output, report, &data)?;
+        }
+    } else {
+        machine(output, report, &report.data)?;
+    }
+    Ok(())
 }
 
 pub fn write(report: &Report, cli: &Cli) -> anyhow::Result<()> {
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
     if cli.json || cli.ndjson {
-        let records = report
-            .data
-            .as_array()
-            .filter(|records| cli.ndjson && !records.is_empty());
-        if let Some(records) = records {
-            for record in records {
-                machine(&mut stdout, report, record)?;
-            }
-        } else {
-            machine(&mut stdout, report, &report.data)?;
-        }
+        write_machine(&mut stdout, report, cli.ndjson)?;
     } else {
         let color = stdout.is_terminal() && !cli.no_color && std::env::var_os("NO_COLOR").is_none();
         for reminder in &report.meta.reminders {
@@ -118,19 +182,25 @@ fn machine(output: &mut impl Write, report: &Report, data: &Value) -> anyhow::Re
 pub fn write_error(error: &anyhow::Error, json: bool) -> u8 {
     let info = ErrorInfo::from_error(error);
     if json {
-        let meta = Meta {
-            as_of: Some(chrono::Utc::now()),
-            ..Meta::default()
-        };
-        let envelope = Envelope::failure(meta, error);
-        if let Ok(text) = serde_json::to_string(&envelope) {
-            let mut stdout = io::stdout().lock();
-            let _ = writeln!(stdout, "{text}");
-            let _ = stdout.flush();
-        }
+        write_error_envelope(error);
     }
     eprintln!("error: {}", clean(&info.message));
     info.exit_code
+}
+
+/// Writes only the error envelope to stdout, for callers that report the
+/// message on stderr themselves (clap's argument errors).
+pub fn write_error_envelope(error: &anyhow::Error) {
+    let meta = Meta {
+        as_of: Some(chrono::Utc::now()),
+        ..Meta::default()
+    };
+    let envelope = Envelope::failure(meta, error);
+    if let Ok(text) = serde_json::to_string(&envelope) {
+        let mut stdout = io::stdout().lock();
+        let _ = writeln!(stdout, "{text}");
+        let _ = stdout.flush();
+    }
 }
 
 /// One reminder as a human line. The note and hint are agent-written (and
@@ -155,6 +225,197 @@ pub fn clean(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn meta() -> Meta {
+        Meta {
+            as_of: Some("2026-11-28T00:00:00Z".parse().unwrap()),
+            requests: 3,
+            ..Meta::default()
+        }
+    }
+
+    fn report(data: Value) -> Report {
+        Report {
+            meta: meta(),
+            page: Some(Page {
+                page: 1,
+                limit: 2,
+                total: 9,
+            }),
+            ..Report::new(data)
+        }
+    }
+
+    fn lines(report: &Report, ndjson: bool) -> Vec<Value> {
+        let mut out = Vec::new();
+        write_machine(&mut out, report, ndjson).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.ends_with('\n'), "{text:?}");
+        text.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// The `--json` bytes before `--ndjson` learnt record keys.
+    fn pre_change_json(report: &Report) -> String {
+        let envelope = Envelope {
+            page: report.page.clone(),
+            ..Envelope::new(report.meta.clone(), &report.data)
+        };
+        format!("{}\n", serde_json::to_string(&envelope).unwrap())
+    }
+
+    fn datas(envelopes: &[Value]) -> Vec<Value> {
+        for envelope in envelopes {
+            assert_eq!(envelope["schema"], "contrib-scout/v1");
+            assert_eq!(envelope["meta"], serde_json::to_value(meta()).unwrap());
+            assert_eq!(envelope["page"]["total"], 9);
+        }
+        envelopes.iter().map(|e| e["data"].clone()).collect()
+    }
+
+    #[test]
+    fn json_output_is_unchanged_for_every_shape() {
+        for data in [
+            json!([{"a": 1}, {"a": 2}]),
+            json!([]),
+            json!({"candidates": [{"a": 1}], "excluded_claimed": 2}),
+            json!({"claim": {"agent": "a1"}}),
+        ] {
+            let mut keyed = report(data.clone());
+            keyed.records = Some("candidates");
+            for report in [report(data), keyed] {
+                let mut out = Vec::new();
+                write_machine(&mut out, &report, false).unwrap();
+                assert_eq!(String::from_utf8(out).unwrap(), pre_change_json(&report));
+            }
+        }
+    }
+
+    #[test]
+    fn ndjson_splits_top_level_arrays_as_before() {
+        let report = report(json!([{"a": 1}, {"a": 2}]));
+        assert_eq!(
+            datas(&lines(&report, true)),
+            [json!({"a": 1}), json!({"a": 2})]
+        );
+        // Empty: one envelope, so `meta` is still readable.
+        assert_eq!(
+            datas(&lines(&super::tests::report(json!([])), true)),
+            [json!([])]
+        );
+        // A record key does not matter for a top-level array.
+        let keyed = super::tests::report(json!([{"a": 1}])).records("candidates");
+        assert_eq!(datas(&lines(&keyed, true)), [json!({"a": 1})]);
+    }
+
+    #[test]
+    fn ndjson_splits_named_records_and_ends_with_a_summary() {
+        let data = json!({
+            "candidates": [{"issue": "o/r#1"}, {"issue": "o/r#2"}],
+            "excluded_marked": 1,
+            "excluded_claimed": 2,
+            "reminders": [{"kind": "unmarked", "repo": "o/r"}],
+        });
+        let report = report(data.clone()).records("candidates");
+        let got = datas(&lines(&report, true));
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0], json!({"issue": "o/r#1"}));
+        assert_eq!(got[1], json!({"issue": "o/r#2"}));
+        let summary = &got[2];
+        assert_eq!(summary["candidates"], json!([]));
+        assert_eq!(summary["excluded_marked"], 1);
+        assert_eq!(summary["excluded_claimed"], 2);
+        assert_eq!(summary["reminders"], data["reminders"]);
+        // Records put back into the summary rebuild the `--json` data.
+        let mut rebuilt = summary.clone();
+        rebuilt["candidates"] = Value::Array(got[..2].to_vec());
+        assert_eq!(rebuilt, data);
+        // Key order is kept, so the summary serialises like `--json` data.
+        let text = serde_json::to_string(summary).unwrap();
+        let mut expected = data.clone();
+        expected["candidates"] = json!([]);
+        assert_eq!(text, serde_json::to_string(&expected).unwrap());
+    }
+
+    #[test]
+    fn ndjson_empty_named_records_is_one_summary_envelope() {
+        let data = json!({"repos": [], "failed": [{"repo": "o/r"}]});
+        let report = report(data.clone()).records("repos");
+        assert_eq!(datas(&lines(&report, true)), [data]);
+    }
+
+    #[test]
+    fn ndjson_single_objects_and_missing_keys_are_one_envelope() {
+        for (data, key) in [
+            (json!({"claim": {"agent": "a1"}}), None),
+            (json!({"claim": {"agent": "a1"}}), Some("candidates")),
+            (json!({"candidates": 3}), Some("candidates")),
+            (Value::Null, Some("candidates")),
+        ] {
+            let mut report = report(data.clone());
+            report.records = key;
+            assert_eq!(datas(&lines(&report, true)), [data]);
+        }
+    }
+
+    #[test]
+    fn discover_report_records_are_its_repos() {
+        use contrib_scout_core::discover::{DiscoverReport, DiscoveredRepo};
+        use contrib_scout_core::models::RepoProfile;
+        let profile = |name: &str| RepoProfile {
+            repo: name.parse().unwrap(),
+            description: None,
+            archived: false,
+            fork: false,
+            license: None,
+            default_branch: None,
+            language: Some("Rust".into()),
+            topics: Vec::new(),
+            stars: 5,
+            pushed_at: None,
+            fetched_at: "2026-11-28T00:00:00Z".parse().unwrap(),
+            activity: None,
+        };
+        let result = DiscoverReport {
+            query: "q".into(),
+            repos: vec![
+                DiscoveredRepo {
+                    profile: profile("o/one"),
+                    score: 2.0,
+                    candidates: Vec::new(),
+                },
+                DiscoveredRepo {
+                    profile: profile("o/two"),
+                    score: 1.0,
+                    candidates: Vec::new(),
+                },
+            ],
+            excluded_marked: 4,
+            excluded_skipped: 1,
+            excluded: Vec::new(),
+            new_repos: 2,
+            reminders: Vec::new(),
+            warnings: Vec::new(),
+            partial: false,
+        };
+        let data = serde_json::to_value(&result).unwrap();
+        let report = report(data.clone()).records("repos");
+        let got = datas(&lines(&report, true));
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0]["profile"]["repo"], "o/one");
+        assert_eq!(got[1]["profile"]["repo"], "o/two");
+        assert_eq!(got[2]["repos"], json!([]));
+        assert_eq!(got[2]["excluded_marked"], 4);
+        assert_eq!(got[2]["new_repos"], 2);
+        // Each envelope parses on its own: records as repos, the summary as the report.
+        let _: DiscoveredRepo = serde_json::from_value(got[0].clone()).unwrap();
+        let summary: DiscoverReport = serde_json::from_value(got[2].clone()).unwrap();
+        assert!(summary.repos.is_empty());
+        // `--json` keeps one envelope with every repo.
+        assert_eq!(datas(&lines(&report, false)), [data]);
+    }
 
     #[test]
     fn reminder_lines_strip_terminal_escapes() {

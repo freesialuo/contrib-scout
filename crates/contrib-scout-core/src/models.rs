@@ -1009,12 +1009,21 @@ pub struct IssueDetail {
 // ---------------------------------------------------------------------------
 
 open_enum! {
-    /// Lifecycle of a local claim.
+    /// Lifecycle of a local claim. `active` and `submitted` are both live: they
+    /// block other agents until released or the lease lapses (§9).
     ClaimStatus, "claim status" {
         Active => "active",
         Released => "released",
         Expired => "expired",
+        /// The holder opened its PR (`claim submit`); still held and leased.
         Submitted => "submitted",
+    }
+}
+
+impl ClaimStatus {
+    /// Live statuses hold the issue (subject to the lease).
+    pub fn is_live(&self) -> bool {
+        matches!(self, Self::Active | Self::Submitted)
     }
 }
 
@@ -1028,6 +1037,32 @@ pub struct Claim {
     pub status: ClaimStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// The PR recorded by `claim submit` (canonical `https://github.com/o/r/pull/N`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+}
+
+/// One stored gate decision, as listed by `gate log` (newest first).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GateLogEntry {
+    /// Monotonic row id; newer decisions have larger ids.
+    pub id: i64,
+    /// `start` or `pr` (kept as stored, so values from a newer version still list).
+    pub kind: String,
+    pub issue: IssueRef,
+    pub agent: AgentId,
+    /// `pass`, `blocked`, or `error` (kept as stored).
+    pub verdict: String,
+    /// The blocking findings (`blocked_by` of the report).
+    #[serde(default)]
+    pub reasons: Vec<GateFinding>,
+    /// Set when the verdict is `error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub as_of: DateTime<Utc>,
+    /// `gate log --full` only: the whole stored [`GateReport`] snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<serde_json::Value>,
 }
 
 /// Result of trying to claim or renew.
@@ -1141,6 +1176,9 @@ open_enum! {
         IssueMark => "issue_mark",
         /// A policy file whose text was truncated.
         PolicyFileTruncated => "policy_file_truncated",
+        /// `gate start` re-acquired the agent's lapsed claim on its own
+        /// submitted PR and restored it to `submitted` with the same `pr_url`.
+        ClaimRecovered => "claim_recovered",
     }
 }
 

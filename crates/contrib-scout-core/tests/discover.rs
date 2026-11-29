@@ -9,7 +9,7 @@ use contrib_scout_core::discover::{
 use contrib_scout_core::gateway::{Budget, Gateway, HostPolicy};
 use contrib_scout_core::index::{IssueIndexer, SyncReport};
 use contrib_scout_core::models::{
-    Evidence, IssueDetail, IssueRef, PolicyMark, PolicyScope, ReminderKind, Stance,
+    ClaimStatus, Evidence, IssueDetail, IssueRef, PolicyMark, PolicyScope, ReminderKind, Stance,
 };
 use contrib_scout_core::store::{SharedStore, Store};
 use contrib_scout_core::transport::fixture::Recorded;
@@ -337,6 +337,35 @@ fn discover_cold_then_warm_within_ttl_makes_zero_requests() {
 }
 
 #[test]
+fn a_search_run_saved_in_the_future_counts_as_expired() {
+    let h = harness("future-run", 50);
+    h.store
+        .lock()
+        .unwrap()
+        .put_mark(&mark("b/banned", Stance::Bans))
+        .unwrap();
+    script_cold_run(&h);
+    h.pipeline.discover(&query(), Freshness::Default).unwrap();
+    h.fixture.assert_drained();
+
+    // The clock was a day ahead when the run was saved, then corrected.
+    let future = (Utc::now() + TimeDelta::days(1)).timestamp();
+    let conn = Connection::open(&h.db).unwrap();
+    conn.execute("UPDATE discover_runs SET fetched_at = ?1", params![future])
+        .unwrap();
+    h.pipeline.discover(&query(), Freshness::Default).unwrap();
+    // Not reused as fresh: the search was read again (here from the HTTP
+    // cache, whose own clock check passed) and the run re-saved.
+    let saved: i64 = conn
+        .query_row("SELECT MAX(fetched_at) FROM discover_runs", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert!(saved <= Utc::now().timestamp(), "run kept its future time");
+    assert_eq!(h.fixture.request_count(), 4);
+}
+
+#[test]
 fn include_marked_keeps_bans_repo_without_activity() {
     let h = harness("include", 50);
     h.store
@@ -617,4 +646,303 @@ fn candidates_language_filter_uses_cached_profiles() {
         .map(|c| c.issue.issue.number)
         .collect();
     assert_eq!(numbers, [1]);
+}
+
+// --- claim-aware, filterable candidates ---
+
+fn numbers_of(report: &contrib_scout_core::discover::CandidatesReport) -> Vec<u64> {
+    let mut numbers: Vec<u64> = report
+        .candidates
+        .iter()
+        .map(|c| c.issue.issue.number)
+        .collect();
+    numbers.sort_unstable();
+    numbers
+}
+
+fn claim(h: &Harness, issue: &str, agent: &str, started_hours_ago: i64, lease_hours: i64) {
+    let start = Utc::now() - TimeDelta::hours(started_hours_ago);
+    h.store
+        .lock()
+        .unwrap()
+        .claim_issue(
+            &issue.parse().unwrap(),
+            &agent.parse().unwrap(),
+            start,
+            start + TimeDelta::hours(lease_hours),
+            None,
+        )
+        .unwrap();
+}
+
+fn submit(h: &Harness, issue: &str, agent: &str, lease_hours: i64) {
+    let now = Utc::now();
+    let submitted = h
+        .store
+        .lock()
+        .unwrap()
+        .submit_claim(
+            &issue.parse().unwrap(),
+            &agent.parse().unwrap(),
+            now,
+            now + TimeDelta::hours(lease_hours),
+            "https://github.com/a/one/pull/99",
+        )
+        .unwrap();
+    assert!(submitted.is_some(), "{agent} holds {issue}");
+}
+
+#[test]
+fn candidates_treat_submitted_claims_as_claimed() {
+    let h = harness("submitted-claims", 50);
+    let gfi = &["good first issue"][..];
+    for number in 1..=3 {
+        insert_issue(&h.db, "a/one", number, "open", gfi, &[], 0, json!({}));
+    }
+    claim(&h, "a/one#1", "agent-b", 0, 48);
+    submit(&h, "a/one#1", "agent-b", 48);
+    claim(&h, "a/one#2", "agent-a", 0, 48);
+    submit(&h, "a/one#2", "agent-a", 48);
+    // Submitted, then the lease lapsed: it no longer hides anything.
+    claim(&h, "a/one#3", "agent-b", 0, 48);
+    submit(&h, "a/one#3", "agent-b", 0);
+
+    let as_agent = |agent: Option<&str>, include_claimed: bool| {
+        h.pipeline
+            .candidates(&CandidateQuery {
+                limit: 20,
+                agent: agent.map(|a| a.parse().unwrap()),
+                include_claimed,
+                ..CandidateQuery::default()
+            })
+            .unwrap()
+    };
+    let claim_of = |report: &contrib_scout_core::discover::CandidatesReport, number: u64| {
+        report
+            .candidates
+            .iter()
+            .find(|c| c.issue.issue.number == number)
+            .unwrap()
+            .claim
+            .clone()
+    };
+
+    // Another agent's submitted claim hides the issue; the holder sees its own.
+    let mine = as_agent(Some("agent-a"), false);
+    assert_eq!(numbers_of(&mine), [2, 3]);
+    assert_eq!(mine.excluded_claimed, 1);
+    let own = claim_of(&mine, 2).expect("own submitted claim is reported");
+    assert_eq!(own.agent.as_str(), "agent-a");
+    assert_eq!(own.status, ClaimStatus::Submitted);
+    assert_eq!(
+        own.pr_url.as_deref(),
+        Some("https://github.com/a/one/pull/99")
+    );
+    assert_eq!(
+        claim_of(&mine, 3),
+        None,
+        "a lapsed submitted claim hides nothing"
+    );
+
+    let all = as_agent(Some("agent-a"), true);
+    assert_eq!(numbers_of(&all), [1, 2, 3]);
+    let other = claim_of(&all, 1).expect("shown with --include-claimed");
+    assert_eq!(other.agent.as_str(), "agent-b");
+    assert_eq!(other.status, ClaimStatus::Submitted);
+    let value = serde_json::to_value(&all).unwrap();
+    let listed = value["candidates"].as_array().unwrap();
+    let one = listed
+        .iter()
+        .find(|c| c["issue"]["issue"] == "a/one#1")
+        .unwrap();
+    assert_eq!(one["claim"]["status"], "submitted", "{one}");
+    assert_eq!(one["claim"]["pr_url"], "https://github.com/a/one/pull/99");
+
+    assert_eq!(numbers_of(&as_agent(None, false)), [3]);
+}
+
+#[test]
+fn candidates_hide_issues_actively_claimed_by_other_agents() {
+    let h = harness("claims", 50);
+    let gfi = &["good first issue"][..];
+    for number in 1..=3 {
+        insert_issue(&h.db, "a/one", number, "open", gfi, &[], 0, json!({}));
+    }
+    claim(&h, "a/one#1", "agent-b", 0, 48);
+    claim(&h, "a/one#2", "agent-a", 0, 48);
+    // Started 3h ago with a 1h lease: expired, hides nothing.
+    claim(&h, "a/one#3", "agent-b", 3, 1);
+
+    let as_agent = |agent: Option<&str>, include_claimed: bool| {
+        h.pipeline
+            .candidates(&CandidateQuery {
+                limit: 20,
+                agent: agent.map(|a| a.parse().unwrap()),
+                include_claimed,
+                ..CandidateQuery::default()
+            })
+            .unwrap()
+    };
+
+    let mine = as_agent(Some("agent-a"), false);
+    assert_eq!(numbers_of(&mine), [2, 3], "other agent's claim hidden");
+    assert_eq!(mine.excluded_claimed, 1);
+    let own = mine
+        .candidates
+        .iter()
+        .find(|c| c.issue.issue.number == 2)
+        .unwrap();
+    let own_claim = own.claim.as_ref().expect("own claim is reported");
+    assert_eq!(own_claim.agent.as_str(), "agent-a");
+    assert!(own_claim.lease_until > Utc::now());
+    let expired = mine
+        .candidates
+        .iter()
+        .find(|c| c.issue.issue.number == 3)
+        .unwrap();
+    assert_eq!(expired.claim, None, "an expired lease is not a claim");
+
+    let anonymous = as_agent(None, false);
+    assert_eq!(numbers_of(&anonymous), [3], "no agent id hides every claim");
+    assert_eq!(anonymous.excluded_claimed, 2);
+
+    let all = as_agent(None, true);
+    assert_eq!(numbers_of(&all), [1, 2, 3]);
+    assert_eq!(all.excluded_claimed, 0);
+    let other = all
+        .candidates
+        .iter()
+        .find(|c| c.issue.issue.number == 1)
+        .unwrap();
+    assert_eq!(other.claim.as_ref().unwrap().agent.as_str(), "agent-b");
+    let value = serde_json::to_value(&all).unwrap();
+    assert_eq!(value["excluded_claimed"], 0);
+    let listed = value["candidates"].as_array().unwrap();
+    let with_claim = listed
+        .iter()
+        .find(|c| c["issue"]["issue"] == "a/one#1")
+        .unwrap_or_else(|| panic!("{value}"));
+    assert_eq!(with_claim["claim"]["agent"], "agent-b");
+    assert!(
+        with_claim["claim"]["lease_until"].is_string(),
+        "{with_claim}"
+    );
+    let without = listed
+        .iter()
+        .find(|c| c["issue"]["issue"] == "a/one#3")
+        .unwrap();
+    assert!(without.get("claim").is_none(), "{without}");
+
+    // Released claims stop hiding the issue.
+    let released = h
+        .store
+        .lock()
+        .unwrap()
+        .release_claim(
+            &"a/one#1".parse().unwrap(),
+            &"agent-b".parse().unwrap(),
+            Utc::now(),
+        )
+        .unwrap();
+    assert!(released);
+    let after = as_agent(Some("agent-a"), false);
+    assert_eq!(numbers_of(&after), [1, 2, 3]);
+    assert_eq!(after.excluded_claimed, 0);
+    assert_eq!(
+        h.fixture.request_count(),
+        0,
+        "candidates makes zero requests"
+    );
+}
+
+#[test]
+fn candidates_lease_expiry_makes_the_issue_visible_again() {
+    let h = harness("claims-expiry", 50);
+    insert_issue(
+        &h.db,
+        "a/one",
+        1,
+        "open",
+        &["good first issue"],
+        &[],
+        0,
+        json!({}),
+    );
+    // A lease that ends in the past is expired, even before any write marks it so.
+    claim(&h, "a/one#1", "agent-b", 2, 1);
+    let report = h
+        .pipeline
+        .candidates(&CandidateQuery {
+            limit: 20,
+            ..CandidateQuery::default()
+        })
+        .unwrap();
+    assert_eq!(numbers_of(&report), [1]);
+    assert_eq!(report.excluded_claimed, 0);
+    assert_eq!(report.candidates[0].claim, None);
+}
+
+#[test]
+fn candidates_filter_by_repo_and_labels() {
+    let h = harness("filters", 50);
+    insert_issue(
+        &h.db,
+        "a/one",
+        1,
+        "open",
+        &["Good First Issue", "help wanted"],
+        &[],
+        0,
+        json!({}),
+    );
+    insert_issue(
+        &h.db,
+        "a/one",
+        2,
+        "open",
+        &["good first issue"],
+        &[],
+        0,
+        json!({}),
+    );
+    insert_issue(
+        &h.db,
+        "B/Two",
+        3,
+        "open",
+        &["good first issue", "Help Wanted"],
+        &[],
+        0,
+        json!({}),
+    );
+    insert_issue(&h.db, "c/three", 4, "open", &["bug"], &[], 0, json!({}));
+    claim(&h, "c/three#4", "agent-b", 0, 48);
+
+    let run = |repos: &[&str], labels: &[&str]| {
+        h.pipeline
+            .candidates(&CandidateQuery {
+                limit: 20,
+                repos: repos.iter().map(|r| r.parse().unwrap()).collect(),
+                labels: labels.iter().map(|l| (*l).to_owned()).collect(),
+                ..CandidateQuery::default()
+            })
+            .unwrap()
+    };
+
+    // Repository match is case-insensitive, for one repo and for several.
+    assert_eq!(numbers_of(&run(&["b/two"], &[])), [3]);
+    assert_eq!(numbers_of(&run(&["a/one", "B/TWO"], &[])), [1, 2, 3]);
+    // A claimed issue outside the filter is not counted.
+    assert_eq!(run(&["a/one"], &[]).excluded_claimed, 0);
+    assert_eq!(run(&[], &[]).excluded_claimed, 1);
+
+    // Labels: case-insensitive, and several labels must all be present.
+    assert_eq!(numbers_of(&run(&[], &["GOOD FIRST ISSUE"])), [1, 2, 3]);
+    assert_eq!(
+        numbers_of(&run(&[], &["good first issue", "HELP WANTED"])),
+        [1, 3]
+    );
+    assert_eq!(numbers_of(&run(&["a/one"], &["help wanted"])), [1]);
+    assert_eq!(numbers_of(&run(&[], &["nope"])), Vec::<u64>::new());
+    assert_eq!(h.fixture.request_count(), 0);
 }

@@ -3,8 +3,10 @@
 use chrono::{DateTime, TimeDelta, TimeZone, Utc};
 use contrib_scout_core::config::Config;
 use contrib_scout_core::gateway::{Budget, Gateway, HostPolicy};
-use contrib_scout_core::index::{GitHubIndexer, IssueIndexer, SyncSkip};
-use contrib_scout_core::store::{IssueFilter, SharedStore, Store, SyncState};
+use contrib_scout_core::index::{parse_issue_row, GitHubIndexer, IssueIndexer, SyncSkip};
+use contrib_scout_core::issue_marks::{mark_issue, IssueVerdict, NewIssueMark};
+use contrib_scout_core::store::issues::GONE_STATE;
+use contrib_scout_core::store::{CachedResponse, IssueFilter, SharedStore, Store, SyncState};
 use contrib_scout_core::transport::fixture::Recorded;
 use contrib_scout_core::transport::{ApiResponse, FixtureTransport};
 use contrib_scout_core::{Freshness, IssueRef, RepoName, ScoutError};
@@ -390,13 +392,132 @@ fn mid_pass_update_cannot_skip_an_item() {
     assert!(state.since.unwrap() >= before - TimeDelta::seconds(1));
 }
 
+const CLUSTER_PAGE2: &str =
+    "https://api.github.com/repositories/1/issues?state=all&since=2026-11-20T09:50:00Z&page=2";
+
+/// Page 1 of `since=09:50` holds only items at 09:50 itself (no keyset
+/// progress), so the pass follows `Link` to [`CLUSTER_PAGE2`].
+fn script_cluster(h: &Harness, cluster: [u64; 2], page2: Vec<Value>) {
+    h.fixture.expect_get(
+        format!("{ALL_SINCE}2026-11-20T09:50:00Z"),
+        page(
+            cluster
+                .iter()
+                .map(|&n| issue(n, at(9, 50), "open", 0))
+                .collect(),
+            Some(CLUSTER_PAGE2),
+        ),
+    );
+    h.fixture.expect_get(CLUSTER_PAGE2, page(page2, None));
+}
+
 #[test]
-fn a_full_page_at_one_timestamp_follows_link_and_keeps_the_watermark() {
+fn a_full_page_at_one_timestamp_follows_link_and_advances_when_nothing_moved() {
     let h = harness(10);
     seed_incremental(&h);
-    let page2 =
-        "https://api.github.com/repositories/1/issues?state=all&since=2026-11-20T09:50:00Z&page=2";
-    // Every item is at the `since` time itself: no progress by keyset.
+    script_cluster(&h, [5, 6], vec![issue(7, at(10, 30), "open", 0)]);
+    let before = Utc::now();
+    let report = h.indexer.sync(&repo(), Freshness::Default).unwrap();
+    h.fixture.assert_drained();
+    assert!(!report.partial);
+    assert_eq!(report.new_issues, 3);
+    // Page numbers only skip an item when the listing shifts mid-pass. An
+    // update shifts it and the updated item comes back at the end; nothing
+    // came back, so the pass covered everything and the watermark advances
+    // (pinning it would re-list the cluster on every later pass, forever).
+    let state = h.store.lock().unwrap().sync_state(&repo()).unwrap();
+    assert!(!state.partial);
+    assert!(state.since.unwrap() >= before - TimeDelta::seconds(1));
+    assert!(report.watermark.unwrap() >= before);
+}
+
+#[test]
+fn a_capped_pass_that_saw_an_item_move_keeps_the_watermark_and_the_next_pass_advances() {
+    let h = harness(10);
+    seed_incremental(&h);
+    // Issue 5 is updated while the pass pages by number: it comes back at
+    // the end, and the item that slid onto page 1 may have been skipped.
+    script_cluster(
+        &h,
+        [5, 6],
+        vec![
+            issue(7, at(10, 30), "open", 0),
+            issue(5, at(10, 45), "closed", 1),
+        ],
+    );
+    let report = h.indexer.sync(&repo(), Freshness::Default).unwrap();
+    h.fixture.assert_drained();
+    assert!(!report.partial);
+    assert_eq!(report.watermark, Some(at(10, 0)), "pinned");
+    let state = h.store.lock().unwrap().sync_state(&repo()).unwrap();
+    assert!(!state.partial);
+    assert_eq!(state.since, Some(at(10, 0)));
+
+    // The next pass re-reads the cluster (here issue 8 had slid onto page 1)
+    // and, with nothing moving this time, advances.
+    script_cluster(
+        &h,
+        [6, 8],
+        vec![
+            issue(7, at(10, 30), "open", 0),
+            issue(5, at(10, 45), "closed", 1),
+        ],
+    );
+    let before = Utc::now();
+    let report = h.indexer.sync(&repo(), Freshness::Fresh).unwrap();
+    h.fixture.assert_drained();
+    assert!(!report.partial);
+    assert_eq!(report.since, Some(at(9, 50)));
+    assert_eq!(report.new_issues, 1, "issue 8");
+    let state = h.store.lock().unwrap().sync_state(&repo()).unwrap();
+    assert!(state.since.unwrap() >= before - TimeDelta::seconds(1));
+    assert!(h
+        .store
+        .lock()
+        .unwrap()
+        .issue(&issue_ref(8))
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn a_capped_first_pass_pins_to_the_cluster_and_the_next_pass_advances() {
+    let h = harness(10);
+    let page2 = "https://api.github.com/repositories/1/issues?state=open&page=2";
+    let cluster = || vec![issue(1, at(1, 0), "open", 0), issue(2, at(1, 0), "open", 0)];
+    h.fixture.expect_get(FIRST, page(cluster(), Some(page2)));
+    h.fixture.expect_get(
+        format!("{FIRST}&since=2026-11-20T01:00:00Z"),
+        page(cluster(), Some(page2)),
+    );
+    h.fixture
+        .expect_get(page2, page(vec![issue(3, at(2, 0), "open", 0)], None));
+    let report = h.indexer.sync(&repo(), Freshness::Default).unwrap();
+    h.fixture.assert_drained();
+    assert!(report.first_pass && !report.partial);
+    // `state=open`: an issue closed mid-pass leaves the listing without
+    // coming back, so a capped first pass always pins to the cluster time.
+    assert_eq!(report.watermark, Some(at(1, 0)));
+
+    let all = |since: &str| format!("{ALL_SINCE}{since}");
+    let page2 = "https://api.github.com/repositories/1/issues?state=all&page=2";
+    h.fixture
+        .expect_get(all("2026-11-20T00:50:00Z"), page(cluster(), Some(page2)));
+    h.fixture
+        .expect_get(all("2026-11-20T01:00:00Z"), page(cluster(), Some(page2)));
+    h.fixture
+        .expect_get(page2, page(vec![issue(3, at(2, 0), "open", 0)], None));
+    let before = Utc::now();
+    let report = h.indexer.sync(&repo(), Freshness::Fresh).unwrap();
+    h.fixture.assert_drained();
+    assert!(!report.first_pass && !report.partial);
+    assert!(report.watermark.unwrap() >= before - TimeDelta::seconds(1));
+}
+
+#[test]
+fn a_capped_pass_stopped_early_keeps_the_pin() {
+    let h = harness(1);
+    seed_incremental(&h);
     h.fixture.expect_get(
         format!("{ALL_SINCE}2026-11-20T09:50:00Z"),
         page(
@@ -404,21 +525,80 @@ fn a_full_page_at_one_timestamp_follows_link_and_keeps_the_watermark() {
                 issue(5, at(9, 50), "open", 0),
                 issue(6, at(9, 50), "open", 0),
             ],
-            Some(page2),
+            Some(CLUSTER_PAGE2),
         ),
     );
-    h.fixture
-        .expect_get(page2, page(vec![issue(7, at(10, 30), "open", 0)], None));
     let report = h.indexer.sync(&repo(), Freshness::Default).unwrap();
     h.fixture.assert_drained();
-    assert!(!report.partial);
-    assert_eq!(report.new_issues, 3);
-    // Page numbers can skip items, so the watermark does not move past the
-    // one this pass started from.
+    assert!(report.partial);
     let state = h.store.lock().unwrap().sync_state(&repo()).unwrap();
-    assert!(!state.partial);
+    assert!(state.partial);
     assert_eq!(state.since, Some(at(10, 0)));
-    assert_eq!(report.watermark, Some(at(10, 0)));
+}
+
+fn temp_db(name: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!(
+            "{name}-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ))
+        .join("scout.db")
+}
+
+#[test]
+fn waiting_for_another_syncer_does_not_hold_the_store_mutex() {
+    let db = temp_db("sync-lock");
+    let store = Store::open(&db).unwrap().shared();
+    let h = harness_on(
+        store.clone(),
+        10,
+        Config {
+            lock_wait: "1s".into(),
+            ..Config::default()
+        },
+    );
+    // Another process holds the repository's sync lock.
+    let other = Store::open(&db).unwrap();
+    let held = other
+        .lock_scope("sync o/r", std::time::Duration::ZERO)
+        .unwrap();
+    assert!(held.is_some());
+
+    std::thread::scope(|scope| {
+        let syncing = scope.spawn(|| h.indexer.sync(&repo(), Freshness::Default).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        // While the sync waits, this process can still use the store.
+        let free = (0..30).any(|_| {
+            let free = store.try_lock().is_ok();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            free
+        });
+        assert!(free, "the store mutex was held while waiting for the lock");
+        let report = syncing.join().unwrap();
+        assert_eq!(report.skipped, Some(SyncSkip::Locked));
+    });
+    assert_eq!(h.fixture.request_count(), 0);
+    drop(held);
+}
+
+#[test]
+fn stored_index_json_drops_the_body() {
+    let db = temp_db("index-body");
+    let h = harness_on(Store::open(&db).unwrap().shared(), 10, Config::default());
+    h.fixture
+        .expect_get(FIRST, page(vec![issue(1, at(1, 0), "open", 0)], None));
+    h.indexer.sync(&repo(), Freshness::Default).unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let raw: String = conn
+        .query_row("SELECT raw_json FROM issues WHERE number = 1", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let raw: Value = serde_json::from_str(&raw).unwrap();
+    assert!(raw.get("body").is_none(), "{raw}");
+    assert_eq!(raw["number"], 1);
+    assert_eq!(raw["title"], "Issue 1");
 }
 
 // ---------------------------------------------------------------------------
@@ -756,4 +936,325 @@ fn issue_detail_says_when_the_number_is_a_pull_request() {
         .issue(&issue_ref(9))
         .unwrap()
         .is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Issues that left the repository (transferred, deleted, converted)
+// ---------------------------------------------------------------------------
+
+/// Indexes open issues 8 and 9 as fetched an hour ago and puts a shortlist
+/// mark on 9.
+fn seed_indexed(h: &Harness) {
+    let fetched = Utc::now() - TimeDelta::hours(1);
+    let rows: Vec<_> = [8, 9]
+        .into_iter()
+        .map(|n| {
+            let raw = issue(n, at(1, 0), "open", 0);
+            (parse_issue_row(&repo(), &raw, fetched).unwrap(), raw)
+        })
+        .collect();
+    let mut store = h.store.lock().unwrap();
+    store.save_issues(&rows).unwrap();
+    mark_issue(
+        &mut store,
+        NewIssueMark {
+            issue: issue_ref(9),
+            verdict: IssueVerdict::Shortlist,
+            reason: None,
+            note: "worth doing".into(),
+            expires_at: None,
+        },
+        &"agent-a".parse().unwrap(),
+        Utc::now(),
+    )
+    .unwrap();
+}
+
+/// What `candidates` and `discover` read from the index.
+fn candidate_numbers(h: &Harness) -> Vec<u64> {
+    let mut numbers: Vec<u64> = h
+        .store
+        .lock()
+        .unwrap()
+        .open_unassigned_issues(&[])
+        .unwrap()
+        .iter()
+        .map(|indexed| indexed.row.issue.number)
+        .collect();
+    numbers.sort_unstable();
+    numbers
+}
+
+fn stored_state(h: &Harness, number: u64) -> String {
+    let store = h.store.lock().unwrap();
+    let row = store.issue(&issue_ref(number)).unwrap().unwrap().data;
+    row.state.as_str().to_owned()
+}
+
+/// The issue mark and its history survive a tombstone.
+fn assert_mark_kept(h: &Harness) {
+    let store = h.store.lock().unwrap();
+    let status = store.issue_mark_status(&issue_ref(9), Utc::now()).unwrap();
+    assert_eq!(status.unwrap().mark.note, "worth doing");
+    assert_eq!(store.issue_mark_history(&issue_ref(9)).unwrap().len(), 1);
+}
+
+fn assert_gone_error(error: &anyhow::Error, reason: &str) {
+    assert!(
+        matches!(ScoutError::find(error), Some(ScoutError::NotFound { .. })),
+        "{error:#}"
+    );
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("issue o/r#9 no longer exists in o/r"),
+        "{message}"
+    );
+    assert!(message.contains(reason), "{message}");
+    assert!(
+        message.contains("it is no longer offered as a candidate"),
+        "{message}"
+    );
+}
+
+#[test]
+fn detail_404_takes_the_issue_out_of_candidates_and_keeps_its_mark() {
+    let h = harness(10);
+    seed_indexed(&h);
+    assert_eq!(candidate_numbers(&h), [8, 9]);
+    h.fixture.expect_get(
+        ISSUE,
+        ApiResponse::json(404, &json!({"message": "Not Found"})),
+    );
+    let error = h
+        .indexer
+        .issue(&issue_ref(9), Freshness::Default)
+        .unwrap_err();
+    assert_gone_error(&error, "HTTP 404");
+    assert_eq!(candidate_numbers(&h), [8]);
+    assert_eq!(stored_state(&h, 9), GONE_STATE);
+    assert_mark_kept(&h);
+
+    // The cached 404 answers again without touching anything else.
+    let again = h
+        .indexer
+        .issue(&issue_ref(9), Freshness::Default)
+        .unwrap_err();
+    assert!(
+        format!("{again:#}").contains("no longer exists"),
+        "{again:#}"
+    );
+    assert_eq!(h.fixture.request_count(), 1);
+}
+
+#[test]
+fn live_410_and_301_take_the_issue_out_of_candidates() {
+    for (status, reason) in [(410, "HTTP 410"), (301, "HTTP 301: transferred")] {
+        let h = harness(10);
+        seed_indexed(&h);
+        h.fixture.expect_get(
+            ISSUE,
+            ApiResponse::json(status, &json!({"message": "gone or moved"})),
+        );
+        let live = Freshness::Live.live().unwrap();
+        let error = h.indexer.issue_live(&issue_ref(9), live).unwrap_err();
+        assert_gone_error(&error, reason);
+        assert_eq!(candidate_numbers(&h), [8], "HTTP {status}");
+        assert_mark_kept(&h);
+    }
+}
+
+#[test]
+fn followed_transfer_redirect_takes_the_issue_out_of_candidates() {
+    let h = harness(10);
+    seed_indexed(&h);
+    // `gh` followed the 301: the answer is the issue in its new repository.
+    let mut moved = issue(12, at(2, 0), "open", 0);
+    moved["repository_url"] = json!("https://api.github.com/repos/new/home");
+    moved["html_url"] = json!("https://github.com/new/home/issues/12");
+    h.fixture.expect_get(ISSUE, ApiResponse::json(200, &moved));
+    let error = h
+        .indexer
+        .issue(&issue_ref(9), Freshness::Fresh)
+        .unwrap_err();
+    assert_gone_error(&error, "now new/home#12");
+    h.fixture.assert_drained();
+    assert_eq!(candidate_numbers(&h), [8]);
+    // The new issue is not stored under the old repository.
+    let store = h.store.lock().unwrap();
+    assert!(store.issue(&issue_ref(12)).unwrap().is_none());
+    drop(store);
+    assert_mark_kept(&h);
+
+    // The same number under another name is a renamed repository, whose
+    // listing `gh` follows too: the issue stays a candidate.
+    let h = harness(10);
+    seed_indexed(&h);
+    let mut renamed = issue(9, at(2, 0), "open", 0);
+    renamed["repository_url"] = json!("https://api.github.com/repos/o/renamed");
+    renamed["html_url"] = json!("https://github.com/o/renamed/issues/9");
+    h.fixture
+        .expect_get(ISSUE, ApiResponse::json(200, &renamed));
+    h.fixture
+        .expect_get(TIMELINE, ApiResponse::json(200, &json!([])));
+    h.indexer.issue(&issue_ref(9), Freshness::Fresh).unwrap();
+    h.fixture.assert_drained();
+    assert_eq!(candidate_numbers(&h), [8, 9]);
+}
+
+#[test]
+fn a_cached_404_tombstones_only_rows_fetched_before_it() {
+    let cached_404 = |h: &Harness, at: DateTime<Utc>| {
+        h.store
+            .lock()
+            .unwrap()
+            .save_response(
+                &CachedResponse {
+                    key: format!("GET {ISSUE}"),
+                    status: 404,
+                    etag: None,
+                    last_modified: None,
+                    headers: Vec::new(),
+                    body: br#"{"message":"Not Found"}"#.to_vec(),
+                },
+                at,
+            )
+            .unwrap();
+    };
+    // A 404 cached after the row was indexed (e.g. before this rule existed).
+    let h = harness(10);
+    seed_indexed(&h);
+    cached_404(&h, Utc::now());
+    let error = h
+        .indexer
+        .issue(&issue_ref(9), Freshness::Offline)
+        .unwrap_err();
+    assert_gone_error(&error, "HTTP 404");
+    assert_eq!(candidate_numbers(&h), [8]);
+    assert_eq!(h.fixture.request_count(), 0);
+
+    // A 404 cached before the row was indexed says nothing about it.
+    let h = harness(10);
+    seed_indexed(&h);
+    cached_404(&h, Utc::now() - TimeDelta::hours(2));
+    let error = h
+        .indexer
+        .issue(&issue_ref(9), Freshness::Offline)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("was not found in o/r"),
+        "{error:#}"
+    );
+    assert_eq!(candidate_numbers(&h), [8, 9]);
+}
+
+#[test]
+fn transient_failures_never_remove_an_issue() {
+    let h = harness(10);
+    seed_indexed(&h);
+    h.fixture.expect_get(
+        ISSUE,
+        ApiResponse::json(500, &json!({"message": "Server Error"})),
+    );
+    let error = h
+        .indexer
+        .issue(&issue_ref(9), Freshness::Fresh)
+        .unwrap_err();
+    assert!(matches!(
+        ScoutError::find(&error),
+        Some(ScoutError::HttpStatus { status: 500, .. })
+    ));
+    h.fixture.expect_network_down(ISSUE);
+    let live = Freshness::Live.live().unwrap();
+    let error = h.indexer.issue_live(&issue_ref(9), live).unwrap_err();
+    assert!(matches!(
+        ScoutError::find(&error),
+        Some(ScoutError::NetworkUnavailable { .. })
+    ));
+    h.fixture.expect_get(
+        ISSUE,
+        ApiResponse::json(429, &json!({"message": "rate limited"})),
+    );
+    assert!(h.indexer.issue(&issue_ref(9), Freshness::Fresh).is_err());
+    h.fixture.assert_drained();
+    assert_eq!(candidate_numbers(&h), [8, 9]);
+    assert_eq!(stored_state(&h, 9), "open");
+}
+
+#[test]
+fn a_pull_request_detail_takes_the_number_out_of_candidates() {
+    let h = harness(10);
+    seed_indexed(&h);
+    let mut body = issue(9, at(2, 0), "open", 0);
+    body["pull_request"] = json!({"html_url": "https://github.com/o/r/pull/9"});
+    h.fixture.expect_get(ISSUE, ApiResponse::json(200, &body));
+    h.fixture
+        .expect_get(TIMELINE, ApiResponse::json(200, &json!([])));
+    let detail = h.indexer.issue(&issue_ref(9), Freshness::Fresh).unwrap();
+    assert!(detail.is_pull_request);
+    assert_eq!(candidate_numbers(&h), [8]);
+    assert_mark_kept(&h);
+}
+
+#[test]
+fn a_tombstone_survives_stale_pages_and_yields_to_a_later_listing() {
+    let h = harness(10);
+    seed_indexed(&h);
+    let gone_at = Utc::now() - TimeDelta::minutes(10);
+    assert!(h
+        .store
+        .lock()
+        .unwrap()
+        .mark_issue_gone(&issue_ref(9), gone_at)
+        .unwrap());
+    assert_eq!(candidate_numbers(&h), [8]);
+
+    // A page fetched before the "gone" answer (a sync racing the detail
+    // read) does not bring it back, even with a newer `updated_at`.
+    let raw = issue(9, at(3, 0), "open", 1);
+    let stale = parse_issue_row(&repo(), &raw, gone_at - TimeDelta::minutes(1)).unwrap();
+    let stats = h
+        .store
+        .lock()
+        .unwrap()
+        .save_issues(&[(stale, raw)])
+        .unwrap();
+    assert_eq!(stats.unchanged, 1);
+    assert_eq!(candidate_numbers(&h), [8]);
+    assert_eq!(stored_state(&h, 9), GONE_STATE);
+
+    // A sync that does not list it leaves the tombstone alone...
+    h.fixture
+        .expect_get(FIRST, page(vec![issue(8, at(1, 0), "open", 0)], None));
+    h.indexer.sync(&repo(), Freshness::Fresh).unwrap();
+    assert_eq!(candidate_numbers(&h), [8]);
+
+    // ...and one that lists it again (GitHub says it is back) re-adds it.
+    h.fixture.expect_any_get(page(
+        vec![issue(8, at(1, 0), "open", 0), issue(9, at(1, 0), "open", 0)],
+        None,
+    ));
+    let report = h.indexer.sync(&repo(), Freshness::Fresh).unwrap();
+    h.fixture.assert_drained();
+    assert!(report.has_changes());
+    assert_eq!(candidate_numbers(&h), [8, 9]);
+    assert_mark_kept(&h);
+}
+
+#[test]
+fn a_404_for_an_unindexed_issue_does_not_claim_it_was_removed() {
+    let h = harness(10);
+    h.fixture.expect_get(
+        ISSUE,
+        ApiResponse::json(404, &json!({"message": "Not Found"})),
+    );
+    let error = h
+        .indexer
+        .issue(&issue_ref(9), Freshness::Fresh)
+        .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("was not found in o/r (HTTP 404"),
+        "{message}"
+    );
+    assert!(!message.contains("no longer"), "{message}");
 }

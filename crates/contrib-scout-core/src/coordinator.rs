@@ -3,6 +3,9 @@
 //! - single-flight: one process fetches a key, others wait briefly and read its result;
 //! - shared quota: every response's `x-ratelimit-*` is recorded, and requests must
 //!   `reserve` first (refused at or below the reserve, or when the global window is full);
+//! - shared server pauses: a `Retry-After` / exhausted-quota / secondary-limit
+//!   pause one agent receives is stored (`pause`) and handed to every agent's
+//!   next reservation ([`Reservation::pause`]);
 //! - claim leases: local, lease-based issue claims (default 48h).
 
 use crate::config::{Config, QuotaReserves, WindowLimits};
@@ -115,6 +118,25 @@ impl QuotaSnapshot {
     }
 }
 
+/// The longest server-requested pause the shared store accepts: the hourly
+/// primary-quota reset window (one hour) plus five minutes of margin for
+/// clock skew. Longer pauses are stored clamped to this; a stored pause
+/// further in the future than this (a peer with a fast clock, or a damaged
+/// row) is ignored and cleared, so skew can never block a resource forever.
+pub const MAX_SHARED_PAUSE: Duration = Duration::from_secs(3600 + 300);
+
+/// A pause GitHub asked one agent for, shared with every agent (table
+/// `rate_pauses`): no request for `resource` may be sent before `blocked_until`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RatePause {
+    pub resource: Resource,
+    pub blocked_until: DateTime<Utc>,
+    /// The HTTP status (429 or 403) whose response asked for the pause.
+    pub status: u16,
+    /// When the pause was last set or extended.
+    pub set_at: DateTime<Utc>,
+}
+
 /// Key for single-flight locks and `http_cache`: a URL, or repo plus data kind.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CacheKey(String);
@@ -174,6 +196,13 @@ pub struct Reservation {
     /// `request_log` rows to settle with the final status.
     #[serde(skip)]
     pub log_ids: Vec<i64>,
+    /// An unexpired server pause for `resource` that some agent recorded
+    /// ([`Coordinator::pause`]), read in the same transaction as the
+    /// reservation. The caller must not send before it ends: it waits or
+    /// fails exactly as for a pause it received itself, and settles the
+    /// reservation as never sent (`None`) if it gives up.
+    #[serde(skip)]
+    pub pause: Option<RatePause>,
 }
 
 pub trait Coordinator: Send + Sync {
@@ -188,13 +217,22 @@ pub trait Coordinator: Send + Sync {
     fn reserve(&self, resource: Resource, n: u32) -> Result<Reservation>;
 
     /// Records the final HTTP status of a reservation's requests in
-    /// `request_log` (`None` when no response arrived). Default: nothing.
+    /// `request_log` (`Some(0)` when sent but no response arrived; `None` when
+    /// never sent, which deletes the rows). Default: nothing.
     fn settle(&self, _reservation: &Reservation, _status: Option<u16>) -> Result<()> {
         Ok(())
     }
 
     /// Records the `x-ratelimit-*` headers of a response.
     fn observe(&self, snapshot: &QuotaSnapshot) -> Result<()>;
+
+    /// Shares a server-requested pause: no agent may send a `resource`
+    /// request before `until`. Keeps the later of the stored and the new
+    /// instant, so a pause is never shortened. Default: nothing (the pause
+    /// then stays in the calling process only).
+    fn pause(&self, _resource: Resource, _until: DateTime<Utc>, _status: u16) -> Result<()> {
+        Ok(())
+    }
 
     /// Acquires the claim, renews it if `agent` already holds it, or reports the holder.
     /// Expired leases are released automatically.
@@ -273,7 +311,7 @@ impl Coordinator for SqliteCoordinator {
 
     fn reserve(&self, resource: Resource, n: u32) -> Result<Reservation> {
         let now = Utc::now();
-        let log_ids = self.store().reserve_requests(
+        let reserved = self.store().reserve_requests(
             resource,
             n,
             Some(&self.agent),
@@ -285,7 +323,8 @@ impl Coordinator for SqliteCoordinator {
             resource,
             n,
             granted_at: now,
-            log_ids,
+            log_ids: reserved.ids,
+            pause: reserved.pause,
         })
     }
 
@@ -295,6 +334,11 @@ impl Coordinator for SqliteCoordinator {
 
     fn observe(&self, snapshot: &QuotaSnapshot) -> Result<()> {
         self.store().record_quota(snapshot)
+    }
+
+    fn pause(&self, resource: Resource, until: DateTime<Utc>, status: u16) -> Result<()> {
+        self.store()
+            .record_pause(resource, until, status, Utc::now())
     }
 
     fn claim(&self, issue: &IssueRef, agent: &AgentId, lease: Duration) -> Result<ClaimOutcome> {

@@ -18,16 +18,27 @@
 //!   `updated_at`). A page-1 answer is always a consistent prefix of the
 //!   remaining items. Only when a page makes no progress (no item newer than
 //!   the `since` it was asked with, e.g. more than a page of items share one
-//!   timestamp) is its `Link: rel="next"` page followed instead; such a pass
-//!   can skip items again, so its watermark never advances past the one the
-//!   pass started from (on a first pass: the `since` of that request).
+//!   timestamp) is its `Link: rel="next"` page followed instead. Page numbers
+//!   only skip an item when the listing shifts while the pass pages through
+//!   it, and every skipped item is at or after that `since`. With `state=all`
+//!   a shift comes from an update, and the updated item comes back at the end
+//!   of the listing, which a completed pass reads: so a completed pass that
+//!   saw no stored item come back with a newer `updated_at` skipped nothing
+//!   and advances normally (pinning it instead would make every later pass
+//!   re-list the same cluster, forever). A pass that stopped early, saw an
+//!   item move, or lists `state=open` (a closed issue leaves without coming
+//!   back) keeps its watermark at the one the pass started from (on a first
+//!   pass: the `since` of that request), so the next pass reads the cluster
+//!   again. A deletion or transfer mid-pass also shifts the listing and
+//!   cannot be seen; that window is the seconds spent paging a cluster.
 //! - Because every keyset page is a prefix in ascending `updated_at` order,
 //!   after any page every item updated before the largest `updated_at` seen so
 //!   far is stored. An interrupted pass therefore checkpoints `since = max
 //!   updated_at seen` (never moving backwards) and is marked `partial`; the
 //!   next run resumes from there and ignores the TTL.
 //! - A completed pass sets the watermark to the time its earliest run
-//!   *started* (local clock), unless it had to follow `Link` pages (above). Anything updated while the pass was running, or
+//!   *started* (local clock), unless it keeps a pin from `Link` pages (above).
+//!   Anything updated while the pass was running, or
 //!   while it was interrupted, is newer than that and is listed again by the
 //!   next pass; `index_overlap` (default 10m) absorbs clock skew between this
 //!   machine and GitHub. Using the start time rather than the newest
@@ -35,7 +46,8 @@
 //! - `Default` sends nothing when the last complete pass started within
 //!   `issue_index_ttl`; `Fresh` ignores the TTL; `Offline` never sends.
 //! - One process syncs a repository at a time (`Store::lock_scope`); a second
-//!   one waits up to `lock_wait` and then re-checks the TTL.
+//!   one waits up to `lock_wait` and then re-checks the TTL. It polls the lock
+//!   without holding the store mutex, so its other threads keep the database.
 //! - List pages are sent uncached (`Gateway::send`): their `since` changes on
 //!   every pass, so conditional caching would only grow `http_cache`.
 //!
@@ -46,6 +58,22 @@
 //! with `Gateway::get_live` for gates. Timeline `Link` pages must stay on
 //! `https://api.github.com` and end in `/timeline` (dwave `safe_api_url`);
 //! anything else is refused, since a gate cannot vouch for linked PRs it did not read.
+//!
+//! # Issues that left the repository
+//! A transferred, deleted, or discussion-converted issue drops out of the
+//! repository's listing, so no sync ever closes its row. A detail read is
+//! where GitHub says so: a 404 or 410, a 301 (transfer; `HttpTransport` does
+//! not follow redirects), or, through `gh`, which follows them, an issue
+//! with another number (a transfer; a renamed repository keeps its numbers
+//! and is not treated as gone). The row becomes a tombstone
+//! ([`crate::store::issues::GONE_STATE`]) unless it was fetched after that
+//! answer, and leaves `candidates`; the read fails with
+//! [`ScoutError::NotFound`] naming the reason, as a 404 always did. A
+//! network detail read showing the number is a pull request tombstones the
+//! row too (the detail is still returned). Issue marks and their history are
+//! untouched. Transient failures (5xx, rate limits, network) change nothing.
+//! A tombstone is kept rather than deleted so a listing page fetched before
+//! it cannot resurrect the issue; GitHub listing it again later does.
 
 use crate::config::Config;
 use crate::error::{Result, ScoutError};
@@ -54,7 +82,8 @@ use crate::gateway::Gateway;
 use crate::models::{
     IssueComment, IssueDetail, IssueRef, IssueRow, IssueState, LinkedPr, RepoName,
 };
-use crate::store::{SharedStore, Store, SyncState};
+use crate::store::issues::GONE_STATE;
+use crate::store::{ScopeLock, SharedStore, Store, SyncState};
 use crate::transport::{ApiRequest, ApiResponse};
 use anyhow::{anyhow, bail, Context};
 use chrono::{DateTime, Utc};
@@ -62,7 +91,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Why a sync sent no requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -397,6 +427,20 @@ impl GitHubIndexer {
         self.store.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// [`Store::lock_scope`], polled so the store mutex is only held for each
+    /// attempt, not while another process keeps the lock.
+    fn lock_scope(&self, scope: &str, max_wait: Duration) -> Result<Option<ScopeLock>> {
+        let start = Instant::now();
+        loop {
+            let lock = self.store().lock_scope(scope, Duration::ZERO)?;
+            let elapsed = start.elapsed();
+            if lock.is_some() || elapsed >= max_wait {
+                return Ok(lock);
+            }
+            thread::sleep(Duration::from_millis(25).min(max_wait - elapsed));
+        }
+    }
+
     fn within_ttl(state: &SyncState, now: DateTime<Utc>, ttl: Duration) -> bool {
         !state.partial
             && state
@@ -422,7 +466,7 @@ impl GitHubIndexer {
         // One syncer per repository across processes. The guard owns a file
         // handle, not the store mutex, so the gateway can still use the store.
         let scope = format!("sync {}", repo.key());
-        let guard = self.store().lock_scope(&scope, self.config.lock_wait())?;
+        let guard = self.lock_scope(&scope, self.config.lock_wait())?;
         let Some(_guard) = guard else {
             report.skipped = Some(SyncSkip::Locked);
             report
@@ -463,8 +507,12 @@ impl GitHubIndexer {
         let mut watermark = state.since;
         // Set once a page made no progress and its `Link` page was followed:
         // page numbers can skip items, so the watermark stays at the pass's
-        // starting one (or the `since` of that request when there was none).
+        // starting one (or the `since` of that request when there was none)
+        // unless the pass completes without seeing an item move.
         let mut capped: Option<Option<DateTime<Utc>>> = None;
+        // An item stored by this pass came back with a newer `updated_at`:
+        // the listing shifted, so `Link` pages may have skipped an item.
+        let mut moved = false;
         let mut cursor = since;
         // Issue number -> `updated_at` already stored by this pass.
         let mut seen: BTreeMap<u64, DateTime<Utc>> = BTreeMap::new();
@@ -516,8 +564,10 @@ impl GitHubIndexer {
                 }
                 // `since` is inclusive: skip what this pass already stored.
                 if let (Some(number), Some(updated)) = (item["number"].as_u64(), updated) {
-                    if seen.insert(number, updated) == Some(updated) {
-                        continue;
+                    match seen.insert(number, updated) {
+                        Some(before) if before == updated => continue,
+                        Some(_) => moved = true,
+                        None => {}
                     }
                 }
                 if item.get("pull_request").is_some() {
@@ -570,7 +620,11 @@ impl GitHubIndexer {
 
         let final_state = if complete {
             SyncState {
-                since: capped.unwrap_or(Some(pass_started)),
+                // Complete, so every shift by an update was seen (module docs).
+                since: match capped {
+                    Some(pin) if first_pass || moved => pin,
+                    _ => Some(pass_started),
+                },
                 last_full_at: if first_pass {
                     Some(started)
                 } else {
@@ -647,22 +701,51 @@ impl GitHubIndexer {
             warnings.extend(stale);
         };
 
-        let (page, stale) = self.read(&base, read, ttl)?;
-        note(&page, stale, &mut warnings);
-        if page.response.status == 404 {
-            return Err(ScoutError::NotFound {
-                what: format!("issue {issue}"),
+        let (page, stale) = match self.read(&base, read, ttl) {
+            Ok(read) => read,
+            // A definitive answer that the issue left the repository. Every
+            // other failure (5xx, rate limit, network) is transient and
+            // changes nothing.
+            Err(error) => {
+                let why = match ScoutError::find(&error) {
+                    Some(ScoutError::HttpStatus { status: 410, .. }) => "HTTP 410: deleted",
+                    Some(ScoutError::HttpStatus { status: 301, .. }) => {
+                        "HTTP 301: transferred, or the repository was renamed"
+                    }
+                    _ => return Err(error),
+                };
+                return Err(self.gone(issue, why.to_owned(), Utc::now())?);
             }
-            .into());
+        };
+        note(&page, stale, &mut warnings);
+        // Only an answer GitHub just gave refreshes the index.
+        let confirmed = (page.origin != Origin::Cache).then_some(page.fetched_at);
+        if page.response.status == 404 {
+            // A cached 404 is still GitHub's answer as of its `fetched_at`
+            // (it may predate this rule, or the row may have been indexed
+            // after it); `mark_issue_gone` leaves rows fetched later alone.
+            let why = "HTTP 404: deleted, transferred, or converted to a discussion";
+            return Err(self.gone(issue, why.to_owned(), page.fetched_at)?);
         }
         let body: Value = page
             .response
             .json_body()
             .with_context(|| format!("issue {issue}"))?;
+        if let Some(moved) = moved_to(issue, &body) {
+            // `gh` follows the 301 of a transferred issue to its new home.
+            let why = format!("now {moved}: transferred");
+            return Err(self.gone(issue, why, page.fetched_at)?);
+        }
         let row = parse_issue_row(&issue.repo, &body, page.fetched_at)?;
-        if body.get("pull_request").is_none() && page.origin != Origin::Cache {
-            // Keep the index current; `save_issues` ignores older copies.
-            self.store().save_issues(&[(row.clone(), body.clone())])?;
+        if let Some(at) = confirmed {
+            let mut store = self.store();
+            if body.get("pull_request").is_none() {
+                // Keep the index current; `save_issues` ignores older copies.
+                store.save_issues(&[(row.clone(), body.clone())])?;
+            } else {
+                // The number is a pull request: never an open issue candidate.
+                store.mark_issue_gone(issue, at)?;
+            }
         }
 
         // The last `gate_comments` comments: at most the last two pages of size N.
@@ -739,6 +822,42 @@ impl GitHubIndexer {
         })
     }
 
+    /// The error for an issue GitHub says is no longer in its repository
+    /// (`why` names the evidence). The indexed row becomes a tombstone
+    /// unless it was fetched after `confirmed` (when GitHub gave that
+    /// answer), which takes it out of `candidates`; issue marks and their
+    /// history are kept. The error is
+    /// [`ScoutError::NotFound`], as a plain 404 always was, so exit codes and
+    /// the gates' fail-closed handling are unchanged.
+    fn gone(
+        &self,
+        issue: &IssueRef,
+        why: String,
+        confirmed: DateTime<Utc>,
+    ) -> Result<anyhow::Error> {
+        let removed = {
+            let mut store = self.store();
+            store.mark_issue_gone(issue, confirmed)?;
+            store
+                .issue(issue)?
+                .is_some_and(|row| row.data.state.as_str() == GONE_STATE)
+        };
+        // Without a tombstone the issue was never indexed, or was indexed
+        // after this answer; do not claim it left.
+        let message = if removed {
+            format!(
+                "issue {issue} no longer exists in {} ({why}); it is no longer offered as a candidate",
+                issue.repo
+            )
+        } else {
+            format!("issue {issue} was not found in {} ({why})", issue.repo)
+        };
+        Ok(anyhow::Error::new(ScoutError::NotFound {
+            what: format!("issue {issue}"),
+        })
+        .context(message))
+    }
+
     /// [`IssueIndexer::issue`] with the stale-cache warnings and `as_of` the
     /// envelope needs. Also refreshes the issue's index row when the read
     /// reached the network.
@@ -754,6 +873,32 @@ impl GitHubIndexer {
             warnings: read.warnings,
         })
     }
+}
+
+/// `owner/repo#N` of the issue in `body` when GitHub answered a request for
+/// `issue` with another issue: a followed transfer redirect. A transfer gives
+/// the issue the destination's next number, so only a different `number`
+/// counts. The same number under another repository name is a renamed
+/// repository, whose listing `gh` also follows; tombstoning it would flip
+/// the row between gone and open on every sync.
+fn moved_to(issue: &IssueRef, body: &Value) -> Option<String> {
+    let number = body["number"].as_u64()?;
+    if number == issue.number {
+        return None;
+    }
+    let from_api = body["repository_url"]
+        .as_str()
+        .and_then(|url| url.split_once("/repos/"))
+        .map(|(_, repo)| repo.trim_end_matches('/').to_owned());
+    let from_html = || {
+        let path = body["html_url"].as_str()?.split_once("://")?.1;
+        let mut parts = path.split('/').skip(1);
+        Some(format!("{}/{}", parts.next()?, parts.next()?))
+    };
+    let repo = from_api
+        .or_else(from_html)
+        .unwrap_or_else(|| issue.repo.to_string());
+    Some(format!("{repo}#{number}"))
 }
 
 fn parse_comment(value: &Value) -> Option<IssueComment> {

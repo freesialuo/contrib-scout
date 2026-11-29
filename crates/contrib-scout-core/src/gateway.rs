@@ -16,9 +16,22 @@
 //! Choices:
 //! - Only GETs are retried (max `max_attempts`, default 3; exponential backoff
 //!   with full jitter). `Retry-After` and, for exhausted quota,
-//!   `x-ratelimit-reset` replace the backoff; a wait longer than
-//!   `max_retry_wait` fails immediately instead of sleeping. Transport errors
-//!   ([`ScoutError::NetworkUnavailable`], e.g. timeouts) are retried too.
+//!   `x-ratelimit-reset` replace the backoff; a 429 or secondary-rate-limit
+//!   403 with neither header waits [`RATE_LIMIT_PAUSE`] (GitHub: at least one
+//!   minute). A server wait longer than `max_retry_wait` fails immediately
+//!   instead of sleeping, and later calls in this process fail fast until it
+//!   passes; shorter ones are waited out before each caller's token wait.
+//!   With a coordinator the pause is also shared ([`Coordinator::pause`]):
+//!   every agent's reservation returns the stored pause
+//!   ([`Reservation::pause`]) and the agent treats it exactly like one it
+//!   received itself — waits up to `max_retry_wait`, fails fast with the same
+//!   [`ScoutError::HttpStatus`] beyond that, and never sends meanwhile. The
+//!   store keeps the pause at one-second resolution (rounded up), so a pause
+//!   read back from it may run up to a second past `max_retry_wait` and still
+//!   be waited out; the later deadline always wins. The store bounds pauses by
+//!   [`crate::coordinator::MAX_SHARED_PAUSE`].
+//!   Transport errors ([`ScoutError::NetworkUnavailable`], e.g. timeouts) are
+//!   retried too.
 //! - A full all-agent *per-minute* window gets one bounded wait
 //!   ([`Gateway::window_wait`], default 3s) and one more reservation attempt;
 //!   a full per-hour window, or a quota at its reserve, fails immediately.
@@ -28,13 +41,15 @@
 //! - 2xx and 404 (negative cache) responses are cached; 304s refresh
 //!   `fetched_at`; 403 / 5xx are never cached.
 
-use crate::coordinator::{CacheKey, Coordinator, QuotaSnapshot, Reservation, Resource, API_ORIGIN};
+use crate::coordinator::{
+    CacheKey, Coordinator, QuotaSnapshot, RatePause, Reservation, Resource, API_ORIGIN,
+};
 use crate::error::{Result, ScoutError};
 use crate::freshness::{Freshness, Live, LiveRead, Origin};
 use crate::store::{Cached, CachedResponse, SharedStore, Store};
 use crate::transport::{ApiRequest, ApiResponse, Transport};
 use anyhow::{anyhow, bail};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -141,7 +156,8 @@ impl Budget {
 pub enum Disposition {
     Success,
     NotModified,
-    /// 429, 5xx, or 403 with rate-limit / `retry-after` signals.
+    /// 429, 5xx, or 403 with rate-limit / `retry-after` signals or a
+    /// "secondary rate limit" message.
     Retryable,
     /// Anything else (including 404, which callers may treat as "absent").
     Fatal,
@@ -157,9 +173,24 @@ pub fn classify(response: &ApiResponse) -> Disposition {
         {
             Disposition::Retryable
         }
+        403 if mentions_secondary_rate_limit(response) => Disposition::Retryable,
         _ => Disposition::Fatal,
     }
 }
+
+/// The pause after a 429 or secondary rate limit that names no wait: GitHub
+/// documents waiting at least one minute when neither `retry-after` nor
+/// `x-ratelimit-reset` applies.
+pub const RATE_LIMIT_PAUSE: Duration = Duration::from_secs(60);
+
+fn mentions_secondary_rate_limit(response: &ApiResponse) -> bool {
+    String::from_utf8_lossy(&response.body)
+        .to_ascii_lowercase()
+        .contains("secondary rate limit")
+}
+
+/// The resolution of a pause in the shared store (whole seconds, rounded up).
+const SHARED_PAUSE_ROUNDING: Duration = Duration::from_secs(1);
 
 /// Sleeps for a duration; injectable so tests run without waiting.
 pub type SleepFn = Arc<dyn Fn(Duration) + Send + Sync>;
@@ -192,8 +223,12 @@ impl Fetched {
 struct Bucket {
     tokens: f64,
     updated: Instant,
-    /// Set by `Retry-After` / `x-ratelimit-reset`; later requests wait for it.
-    retry_at: Option<(Instant, u16)>,
+    /// Set by `Retry-After` / `x-ratelimit-reset` (here or, via the store, in
+    /// another agent); later requests wait for it. The third field is how far
+    /// the pause may exceed `max_retry_wait` and still be waited out: zero for
+    /// a pause received here, [`SHARED_PAUSE_ROUNDING`] for one read back from
+    /// the store, whose whole seconds were rounded up.
+    retry_at: Option<(Instant, u16, Duration)>,
 }
 
 impl Bucket {
@@ -575,8 +610,12 @@ impl Gateway {
                     return Err(error);
                 }
             };
+            // Another agent's server pause counts as this process's own.
+            if let Some(pause) = reservation.as_ref().and_then(|r| r.pause.as_ref()) {
+                self.adopt_pause(resource, pause);
+            }
             if let Err(error) = self.throttle(resource, policy, url) {
-                // Nothing was sent: give the budget unit back and close the log row.
+                // Nothing was sent: give the budget unit back and drop the log row.
                 self.budget.refund();
                 if let (Some(coordinator), Some(reservation)) = (&self.coordinator, &reservation) {
                     coordinator.settle(reservation, None)?;
@@ -591,9 +630,12 @@ impl Gateway {
             let result = send();
             let now = Utc::now();
             if let Some(coordinator) = &self.coordinator {
-                let status = result.as_ref().ok().map(|response| response.status);
+                // A transport failure may still have reached GitHub: settle it
+                // as status 0, so it leaves the in-flight count but stays in
+                // the windows.
+                let status = result.as_ref().map_or(0, |response| response.status);
                 if let Some(reservation) = &reservation {
-                    coordinator.settle(reservation, status)?;
+                    coordinator.settle(reservation, Some(status))?;
                 }
                 if let Some(snapshot) = result
                     .as_ref()
@@ -641,15 +683,25 @@ impl Gateway {
                         url: url.to_owned(),
                     };
                     let delay = server_delay(&response, policy, SystemTime::now());
+                    // A failed shared write keeps the HTTP error (so callers
+                    // still classify it, e.g. for a stale-cache fallback) and
+                    // names the store failure as context.
+                    let shared = |result: Result<()>| -> Result<()> {
+                        result.map_err(|store| {
+                            anyhow::Error::from(error.clone()).context(format!(
+                                "could not share the server pause with other agents: {store:#}"
+                            ))
+                        })
+                    };
                     if last || delay.is_some_and(|delay| delay > policy.max_retry_wait) {
                         if let Some(delay) = delay {
-                            self.defer(resource, delay, response.status);
+                            shared(self.defer(resource, delay, response.status))?;
                         }
                         return Err(error.into());
                     }
                     match delay {
                         // `throttle` sleeps it off before the next attempt.
-                        Some(delay) => self.defer(resource, delay, response.status),
+                        Some(delay) => shared(self.defer(resource, delay, response.status))?,
                         None => (self.sleep)(backoff(policy, attempt)),
                     }
                 }
@@ -682,6 +734,9 @@ impl Gateway {
     }
 
     /// Per-process token bucket plus any server-requested pause for `resource`.
+    /// Callers behind a pause wait for it to end and then for their own token,
+    /// so they stay spaced by the bucket rate. Only the server pause is checked
+    /// against `max_retry_wait`; the token wait is this process's own pacing.
     fn throttle(&self, resource: Resource, policy: HostPolicy, url: &str) -> Result<()> {
         let delay = {
             let mut buckets = lock(&self.buckets);
@@ -689,11 +744,13 @@ impl Gateway {
             let bucket = buckets
                 .entry(resource)
                 .or_insert_with(|| Bucket::new(policy, now));
-            let pause = match bucket.retry_at.take() {
-                Some((until, status)) => {
+            // The pause stays set until it has passed, so every caller waits for it.
+            let pause = match bucket.retry_at {
+                Some((until, status, tolerance)) => {
                     let pause = until.saturating_duration_since(now);
-                    if pause > policy.max_retry_wait {
-                        bucket.retry_at = Some((until, status));
+                    if pause.is_zero() {
+                        bucket.retry_at = None;
+                    } else if pause > policy.max_retry_wait.saturating_add(tolerance) {
                         return Err(ScoutError::HttpStatus {
                             status,
                             url: url.to_owned(),
@@ -704,7 +761,7 @@ impl Gateway {
                 }
                 None => Duration::ZERO,
             };
-            pause.max(bucket.acquire(policy, now))
+            pause.saturating_add(bucket.acquire(policy, now))
         };
         if !delay.is_zero() {
             (self.sleep)(delay);
@@ -712,26 +769,64 @@ impl Gateway {
         Ok(())
     }
 
-    fn defer(&self, resource: Resource, delay: Duration, status: u16) {
+    /// Records a server-requested pause of `delay` for `resource`: in this
+    /// process's bucket and, with a coordinator, in the shared store for
+    /// every other agent. Neither ever shortens an existing pause.
+    fn defer(&self, resource: Resource, delay: Duration, status: u16) -> Result<()> {
+        if let Some(until) = Instant::now().checked_add(delay) {
+            self.pause_until(resource, until, status, Duration::ZERO);
+        }
+        if let (Some(coordinator), false) = (&self.coordinator, delay.is_zero()) {
+            let until = TimeDelta::from_std(delay)
+                .ok()
+                .and_then(|delay| Utc::now().checked_add_signed(delay))
+                .unwrap_or(DateTime::<Utc>::MAX_UTC);
+            coordinator.pause(resource, until, status)?;
+        }
+        Ok(())
+    }
+
+    /// Adopts a shared pause read with a reservation. The later deadline
+    /// always wins, even by a fraction of a second: a peer's extension must
+    /// never be dropped. Because the store keeps whole seconds rounded up, an
+    /// adopted pause may exceed `max_retry_wait` by up to that rounding and
+    /// still be waited out, so a pause of exactly `max_retry_wait` (this
+    /// process's own read back, or a peer's) is waited for, as it would be
+    /// had this process received it.
+    fn adopt_pause(&self, resource: Resource, pause: &RatePause) {
+        let Ok(remaining) = (pause.blocked_until - Utc::now()).to_std() else {
+            return; // already over
+        };
+        if let Some(until) = Instant::now().checked_add(remaining) {
+            self.pause_until(resource, until, pause.status, SHARED_PAUSE_ROUNDING);
+        }
+    }
+
+    /// Sets the bucket's pause to `until` if it ends later than the current
+    /// one (a pause is never shortened). `tolerance` is how far the new pause
+    /// may exceed `max_retry_wait` and still be waited out (see
+    /// [`Bucket::retry_at`]); it only affects that decision, never which
+    /// deadline is kept.
+    fn pause_until(&self, resource: Resource, until: Instant, status: u16, tolerance: Duration) {
         let mut buckets = lock(&self.buckets);
         let now = Instant::now();
         let policy = self.policy_for(resource);
         let bucket = buckets
             .entry(resource)
             .or_insert_with(|| Bucket::new(policy, now));
-        if let Some(until) = now.checked_add(delay) {
-            if bucket.retry_at.is_none_or(|(current, _)| current < until) {
-                bucket.retry_at = Some((until, status));
-            }
+        if bucket
+            .retry_at
+            .is_none_or(|(current, _, _)| current < until)
+        {
+            bucket.retry_at = Some((until, status, tolerance));
         }
     }
 }
 
+/// A `fetched_at` in the future (clock skew) counts as expired, not as age 0.
 fn needs_fetch(cached: &Cached<CachedResponse>, freshness: Freshness, ttl: Duration) -> bool {
-    let age = (Utc::now() - cached.fetched_at)
-        .to_std()
-        .unwrap_or_default();
-    freshness.needs_fetch(Some(age), ttl)
+    let age = (Utc::now() - cached.fetched_at).to_std().ok();
+    freshness.needs_fetch(age, ttl)
 }
 
 fn to_response(data: &CachedResponse) -> ApiResponse {
@@ -780,7 +875,8 @@ fn backoff(policy: HostPolicy, attempt: u32) -> Duration {
 
 /// The wait the server asked for: `Retry-After` (seconds or HTTP date), and
 /// for exhausted quota (`x-ratelimit-remaining: 0`) the time until
-/// `x-ratelimit-reset`; the longer of the two.
+/// `x-ratelimit-reset`; the longer of the two. A rate-limited 429 / 403 with
+/// neither gets [`RATE_LIMIT_PAUSE`]. Only called for retryable responses.
 fn server_delay(response: &ApiResponse, policy: HostPolicy, now: SystemTime) -> Option<Duration> {
     if !policy.honor_retry_after {
         return None;
@@ -794,7 +890,9 @@ fn server_delay(response: &ApiResponse, policy: HostPolicy, now: SystemTime) -> 
         .and_then(|value| value.trim().parse::<u64>().ok())
         .and_then(|seconds| UNIX_EPOCH.checked_add(Duration::from_secs(seconds)))
         .map(|reset| reset.duration_since(now).unwrap_or_default());
-    retry_after.max(reset)
+    retry_after
+        .max(reset)
+        .or_else(|| matches!(response.status, 403 | 429).then_some(RATE_LIMIT_PAUSE))
 }
 
 /// `Retry-After`: delay seconds or an HTTP date.
@@ -855,6 +953,37 @@ mod tests {
         assert_eq!(bucket.acquire(policy, start), Duration::from_millis(1000));
         let later = start + Duration::from_secs(10);
         assert_eq!(bucket.acquire(policy, later), Duration::ZERO);
+    }
+
+    #[test]
+    fn callers_behind_a_pause_keep_their_token_spacing() {
+        let sleeps = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&sleeps);
+        let gateway = Gateway::new(
+            Arc::new(crate::transport::FixtureTransport::new()),
+            HostPolicy::default(),
+            Budget::new(10),
+        )
+        .with_sleep(Arc::new(move |d| log.lock().unwrap().push(d)));
+        let policy = HostPolicy::search(); // burst 1, one token every 2s
+        gateway
+            .defer(Resource::Search, Duration::from_secs(7), 429)
+            .unwrap();
+        for _ in 0..3 {
+            gateway
+                .throttle(Resource::Search, policy, "https://api.github.com/search/x")
+                .unwrap();
+        }
+        let sleeps = sleeps.lock().unwrap().clone();
+        assert_eq!(sleeps.len(), 3, "{sleeps:?}");
+        assert!(sleeps[0] > Duration::from_millis(6900), "{sleeps:?}");
+        for pair in sleeps.windows(2) {
+            let gap = pair[1].saturating_sub(pair[0]);
+            assert!(
+                gap > Duration::from_millis(1900) && gap <= Duration::from_secs(2),
+                "{sleeps:?}"
+            );
+        }
     }
 
     #[test]
