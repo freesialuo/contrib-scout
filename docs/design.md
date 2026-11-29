@@ -14,7 +14,7 @@ dwave（`freesialuo/dwave`）已经验证过一套做法：本地 SQLite 共享�
 - 发现阶段可以用缓存；**开工前和提 PR 前必须看 GitHub 上的原始实时数据**。
 - 复用 `gh`。
 
-状态：设计已确认（2026-11-25）。v0.1.0 实现了最初确认的设计。之后在 main 上加入、尚未发布的部分（v0.2）：`doctor`、`claim submit`、`claim list --status`、`gate log`、`policy list`、`cache prune --gate-log-older-than`、`candidates` 的认领感知与 `--repo` / `--label`、`track list` 的同步状态、`sync` 刷新仓库元数据、跨进程共享的服务端退避（`rate_pauses`）、已离开仓库的 issue 的 `gone` 标记、`gate start` 恢复自己已提交 PR 的过期认领、`--ndjson` 对带记录列表的对象结果逐条输出。§10 的命令列表描述的是 main。
+状态：设计已确认（2026-11-25）。v0.1.0 实现了最初确认的设计。v0.2.0 在此之上加入：`doctor`、`claim submit`、`claim list --status`、`gate log`、`policy list`、`cache prune --gate-log-older-than`、`candidates` 的认领感知与 `--repo` / `--label`、`track list` 的同步状态、`sync` 刷新仓库元数据、跨进程共享的服务端退避（`rate_pauses`）、已离开仓库的 issue 的 `gone` 标记、`gate start` 恢复自己已提交 PR 的过期认领、`--ndjson` 对带记录列表的对象结果逐条输出。§10 的命令列表描述的是 v0.2.0。
 
 目标是做到四点：发现阶段尽量不访问网络；关卡（gate）阶段一定访问网络，并且失败即拒绝（fail closed）；多个 Agent 共用同一份数据、同一份配额和同一张认领表；不另起服务。
 
