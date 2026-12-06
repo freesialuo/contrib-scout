@@ -1,0 +1,273 @@
+//! Command logic against a fake GitHub: what agents see once marks exist.
+
+use super::*;
+use std::cell::{Cell, RefCell};
+
+#[derive(Default)]
+struct FakeApi {
+    rest: RefCell<Vec<Value>>,
+    graphql: RefCell<Vec<Value>>,
+    calls: Cell<usize>,
+}
+
+impl gh::Api for FakeApi {
+    fn rest_get(&self, _path: &str, _params: &[(&str, String)]) -> Result<Value> {
+        self.calls.set(self.calls.get() + 1);
+        Ok(self.rest.borrow_mut().remove(0))
+    }
+    fn graphql(&self, _query: &str, _vars: &Value) -> Result<(Value, Vec<gh::GraphqlError>)> {
+        self.calls.set(self.calls.get() + 1);
+        gh::split_graphql(self.graphql.borrow_mut().remove(0))
+    }
+}
+
+fn store(name: &str) -> Store {
+    let dir = std::env::temp_dir().join(format!("contrib-scout-app-{name}-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("state.db");
+    let _ = std::fs::remove_file(&path);
+    Store::open(&path).unwrap()
+}
+
+fn issue_node(number: u64, updated: &str) -> Value {
+    json!({
+        "number": number, "title": format!("issue {number}"), "url": "u",
+        "createdAt": "2020-01-01T00:00:00Z", "updatedAt": updated,
+        "author": {"login": "a"}, "labels": {"nodes": [{"name": "bug"}]},
+        "assignees": {"nodes": []}, "comments": {"totalCount": 0},
+        "closedByPullRequestsReferences": {"nodes": [{"number": 9, "url": "p", "state": "OPEN", "isDraft": false, "author": {"login": "b"}}]},
+        "bodyText": "x".repeat(500),
+    })
+}
+
+fn issues_page(nodes: Vec<Value>, next: Option<&str>) -> Value {
+    json!({"data": {"repository": {"nameWithOwner": "o/r", "isArchived": false, "issues": {
+        "totalCount": 3,
+        "pageInfo": {"hasNextPage": next.is_some(), "endCursor": next},
+        "nodes": nodes,
+    }}}})
+}
+
+#[test]
+fn issues_split_by_mark_and_come_from_cache() {
+    let mut store = store("issues");
+    let api = FakeApi::default();
+    api.graphql.borrow_mut().extend([
+        issues_page(
+            vec![
+                issue_node(1, "2020-01-01T00:00:00Z"),
+                issue_node(2, "2020-01-01T00:00:00Z"),
+            ],
+            Some("c1"),
+        ),
+        issues_page(vec![issue_node(3, "2999-01-01T00:00:00Z")], None),
+    ]);
+    let repo: Repo = "o/r".parse().unwrap();
+    store
+        .set_marks(
+            &["o/r#2".parse().unwrap(), "o/r#3".parse().unwrap()],
+            Status::Skip,
+            "taken",
+            &[],
+            "x",
+        )
+        .unwrap();
+
+    let out = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .issues(&repo, 100)
+    .unwrap();
+    assert_eq!(api.calls.get(), 2, "two pages");
+    assert_eq!(out["listed"], 3);
+    assert_eq!(out["unmarked"][0]["number"], 1);
+    assert_eq!(out["unmarked"][0]["linked_prs"][0]["number"], 9);
+    assert!(
+        out["unmarked"][0]["excerpt"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .count()
+            <= github::EXCERPT_CHARS + 1
+    );
+    assert_eq!(out["marked"][0]["number"], 2);
+    assert_eq!(out["marked"][0]["note"], "taken");
+    // #3 was updated on GitHub after it was marked.
+    assert_eq!(out["changed_since_marked"][0]["number"], 3);
+    assert_eq!(out["changed_since_marked"][0]["mark"]["status"], "skip");
+
+    // A second agent: no request, same answer, and the new mark shows up.
+    store
+        .set_marks(&["o/r#1".parse().unwrap()], Status::Wip, "", &[], "y")
+        .unwrap();
+    let again = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .issues(&repo, 100)
+    .unwrap();
+    assert_eq!(api.calls.get(), 2);
+    assert_eq!(again["meta"]["cached"], true);
+    assert_eq!(again["unmarked_total"], 0);
+    assert_eq!(again["marked"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn search_annotates_and_hides() {
+    let mut store = store("search");
+    let api = FakeApi::default();
+    let page = json!({"total_count": 3, "items": [
+        {"full_name": "A/Skipped", "pushed_at": "2999-01-01T00:00:00Z"},
+        {"full_name": "a/good"},
+        {"full_name": "a/new"},
+    ]});
+    api.rest.borrow_mut().extend([page.clone(), page]);
+    store
+        .set_marks(
+            &["a/skipped".parse().unwrap()],
+            Status::Skip,
+            "no AI PRs",
+            &[],
+            "x",
+        )
+        .unwrap();
+    store
+        .set_marks(
+            &["a/good".parse().unwrap()],
+            Status::Info,
+            "AI ok with human review",
+            &[],
+            "x",
+        )
+        .unwrap();
+    let args = |hide| SearchArgs {
+        query: vec!["q".into()],
+        limit: 30,
+        sort: None,
+        hide_marked: hide,
+    };
+
+    let all = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .search(args(false), false)
+    .unwrap();
+    assert_eq!(all["items"][0]["mark"]["note"], "no AI PRs");
+    assert_eq!(all["items"][2]["mark"], Value::Null);
+
+    // A newer push does not lift a repository mark; info never hides.
+    let shown = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .search(args(true), false)
+    .unwrap();
+    assert_eq!(shown["hidden_marked"], 1);
+    let names: Vec<&str> = shown["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["repo"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["a/good", "a/new"]);
+    assert_eq!(api.calls.get(), 1, "same query served from cache");
+}
+
+#[test]
+fn policy_reads_repo_and_org_files() {
+    let mut store = store("policy");
+    let api = FakeApi::default();
+    api.graphql.borrow_mut().extend([
+        json!({
+            "data": {
+                "repository": {"nameWithOwner": "o/r", "isArchived": false,
+                    "root": {"entries": [{"name": "README.md", "type": "blob"}, {"name": "AGENTS.md", "type": "blob"}]},
+                    "github": {"entries": [{"name": "CONTRIBUTING.md", "type": "blob"}, {"name": "ISSUE_TEMPLATE", "type": "tree"}]},
+                    "docs": null},
+                "org": null
+            },
+            "errors": [{"type": "NOT_FOUND", "path": ["org"], "message": "no .github"}]
+        }),
+        json!({"data": {
+            "f0": {"object": {"text": "be nice", "byteSize": 7, "isBinary": false}},
+            "f1": {"object": {"text": "No AI PRs.", "byteSize": 10, "isBinary": false}},
+        }}),
+    ]);
+    let out = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .policy(&"o/r".parse().unwrap())
+    .unwrap();
+    let files = out["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0]["path"], "AGENTS.md");
+    assert_eq!(files[1]["path"], ".github/CONTRIBUTING.md");
+    assert_eq!(files[1]["text"], "No AI PRs.");
+}
+
+#[test]
+fn missing_repo_is_an_error() {
+    let mut store = store("missing");
+    let api = FakeApi::default();
+    api.graphql.borrow_mut().push(json!({
+        "data": {"repository": null},
+        "errors": [{"type": "NOT_FOUND", "path": ["repository"], "message": "Could not resolve to a Repository"}]
+    }));
+    let error = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .issues(&"o/gone".parse().unwrap(), 10)
+    .unwrap_err();
+    assert!(error.to_string().contains("Could not resolve"));
+}
+
+#[test]
+fn skip_needs_a_note() {
+    let mut store = store("note");
+    let api = FakeApi::default();
+    let mark = |status, note: &str| Command::Mark {
+        targets: vec!["o/r".parse().unwrap()],
+        status,
+        note: note.into(),
+        tags: vec!["AI:Banned".into(), "ai:banned".into()],
+    };
+    let app = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    };
+    assert!(app.dispatch(mark(Status::Skip, "  "), "a").is_err());
+    let app = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    };
+    assert!(app.dispatch(mark(Status::Skip, "a\nb"), "a").is_err());
+    let app = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    };
+    let out = app.dispatch(mark(Status::Wip, ""), "a").unwrap();
+    assert_eq!(out["marked"][0]["target"], "o/r");
+    assert_eq!(out["marked"][0]["tags"], json!(["ai:banned"]));
+    let app = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    };
+    assert!(
+        app.dispatch(mark(Status::Info, ""), "a").is_err(),
+        "info needs a note too"
+    );
+}

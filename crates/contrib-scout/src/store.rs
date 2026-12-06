@@ -1,0 +1,453 @@
+//! The shared state: one SQLite file every agent on the machine opens.
+//!
+//! Two tables and nothing else:
+//! - `cache`: the last answer GitHub gave for a key (search, issue list,
+//!   issue, policy files), so a second agent reads it instead of asking again;
+//! - `marks`: what agents concluded about a repository or an issue.
+//!
+//! [`Store::fetch`] is the single-flight: a per-key lock file makes a second
+//! process wait for the first one's answer instead of sending its own request.
+
+use crate::model::{Repo, Status, Target};
+use anyhow::{bail, Context, Result};
+use chrono::{DateTime, TimeZone, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+use serde_json::Value;
+use std::fs::{self, File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS cache (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    fetched_at INTEGER NOT NULL   -- unix milliseconds
+);
+CREATE TABLE IF NOT EXISTS marks (
+    repo      TEXT NOT NULL,
+    number    INTEGER NOT NULL,   -- 0: the repository itself
+    status    TEXT NOT NULL,
+    note      TEXT NOT NULL,
+    tags      TEXT NOT NULL DEFAULT '[]',   -- JSON array of strings
+    agent     TEXT NOT NULL,
+    marked_at INTEGER NOT NULL,   -- unix seconds
+    PRIMARY KEY (repo, number)
+);
+";
+
+pub struct Store {
+    conn: Connection,
+    lock_dir: PathBuf,
+}
+
+/// A cached or freshly fetched value.
+#[derive(Clone, Debug)]
+pub struct Fetched {
+    pub value: Value,
+    pub fetched_at: DateTime<Utc>,
+    /// `true` when no request was sent by this call.
+    pub cached: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Mark {
+    pub target: String,
+    pub status: Status,
+    pub note: String,
+    pub tags: Vec<String>,
+    pub agent: String,
+    pub marked_at: DateTime<Utc>,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        conn.busy_timeout(Duration::from_secs(30))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version > SCHEMA_VERSION {
+            bail!(
+                "{} was written by a newer contrib-scout (schema {version}); upgrade this binary",
+                path.display()
+            );
+        }
+        conn.execute_batch(SCHEMA)?;
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        let mut lock_dir = path.as_os_str().to_owned();
+        lock_dir.push(".locks");
+        Ok(Self {
+            conn,
+            lock_dir: lock_dir.into(),
+        })
+    }
+
+    fn cached(&self, key: &str) -> Result<Option<(Value, i64)>> {
+        let row: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT value, fetched_at FROM cache WHERE key = ?1",
+                [key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        // A row that no longer parses is treated as missing and refetched.
+        Ok(row.and_then(|(text, at)| serde_json::from_str(&text).ok().map(|value| (value, at))))
+    }
+
+    /// Returns the cached value for `key` if younger than `ttl` (and not
+    /// `refresh`), else calls `fetch` and caches its answer.
+    ///
+    /// Only one process fetches a key at a time; the others wait on its lock
+    /// file and then read what it stored. With `refresh`, a value stored by
+    /// another process while this one waited counts as fresh.
+    pub fn fetch(
+        &self,
+        key: &str,
+        ttl: Duration,
+        refresh: bool,
+        fetch: impl FnOnce() -> Result<Value>,
+    ) -> Result<Fetched> {
+        let started = Utc::now().timestamp_millis();
+        let ttl = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
+        // With `refresh`, only a value stored after this call began will do.
+        let fresh = |at: i64| {
+            if refresh {
+                at > started
+            } else {
+                started.saturating_sub(at) < ttl
+            }
+        };
+        if !refresh {
+            if let Some((value, at)) = self.cached(key)? {
+                if fresh(at) {
+                    return Ok(Fetched {
+                        value,
+                        fetched_at: from_millis(at),
+                        cached: true,
+                    });
+                }
+            }
+        }
+        let _lock = self.lock(key)?;
+        if let Some((value, at)) = self.cached(key)? {
+            if fresh(at) {
+                return Ok(Fetched {
+                    value,
+                    fetched_at: from_millis(at),
+                    cached: true,
+                });
+            }
+        }
+        let value = fetch()?;
+        let now = Utc::now().timestamp_millis();
+        self.conn.execute(
+            "INSERT INTO cache (key, value, fetched_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, fetched_at = excluded.fetched_at",
+            params![key, serde_json::to_string(&value)?, now],
+        )?;
+        Ok(Fetched {
+            value,
+            fetched_at: from_millis(now),
+            cached: false,
+        })
+    }
+
+    /// An exclusive lock on `key`, held until the returned file is dropped.
+    fn lock(&self, key: &str) -> Result<File> {
+        fs::create_dir_all(&self.lock_dir)
+            .with_context(|| format!("creating {}", self.lock_dir.display()))?;
+        let path = self.lock_dir.join(format!("{:016x}.lock", fnv1a(key)));
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        file.lock()
+            .with_context(|| format!("locking {}", path.display()))?;
+        Ok(file)
+    }
+
+    /// Sets (or replaces) the marks on `targets` in one transaction.
+    pub fn set_marks(
+        &mut self,
+        targets: &[Target],
+        status: Status,
+        note: &str,
+        tags: &[String],
+        agent: &str,
+    ) -> Result<Vec<Mark>> {
+        let now = Utc::now().timestamp();
+        let tags_json = serde_json::to_string(tags)?;
+        let tx = self.conn.transaction()?;
+        for target in targets {
+            let (repo, number) = columns(target);
+            tx.execute(
+                "INSERT INTO marks (repo, number, status, note, tags, agent, marked_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(repo, number) DO UPDATE SET status = excluded.status,
+                   note = excluded.note, tags = excluded.tags, agent = excluded.agent,
+                   marked_at = excluded.marked_at",
+                params![repo, number, status.as_str(), note, tags_json, agent, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(targets
+            .iter()
+            .map(|target| Mark {
+                target: target.to_string(),
+                status,
+                note: note.to_owned(),
+                tags: tags.to_vec(),
+                agent: agent.to_owned(),
+                marked_at: from_unix(now),
+            })
+            .collect())
+    }
+
+    /// Removes the marks on `targets`; returns the ones that existed.
+    pub fn unmark(&mut self, targets: &[Target]) -> Result<Vec<String>> {
+        let tx = self.conn.transaction()?;
+        let mut removed = Vec::new();
+        for target in targets {
+            let (repo, number) = columns(target);
+            if tx.execute(
+                "DELETE FROM marks WHERE repo = ?1 AND number = ?2",
+                params![repo, number],
+            )? > 0
+            {
+                removed.push(target.to_string());
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    pub fn mark(&self, target: &Target) -> Result<Option<Mark>> {
+        let (repo, number) = columns(target);
+        Ok(self
+            .query_marks(
+                "SELECT repo, number, status, note, agent, marked_at, tags FROM marks
+                 WHERE repo = ?1 AND number = ?2",
+                params![repo, number],
+            )?
+            .pop())
+    }
+
+    /// Every mark, optionally limited to one repository (its own mark and
+    /// its issues'), newest first.
+    pub fn marks(&self, repo: Option<&Repo>) -> Result<Vec<Mark>> {
+        match repo {
+            Some(repo) => self.query_marks(
+                "SELECT repo, number, status, note, agent, marked_at, tags FROM marks
+                 WHERE repo = ?1 ORDER BY number",
+                params![repo.key()],
+            ),
+            None => self.query_marks(
+                "SELECT repo, number, status, note, agent, marked_at, tags FROM marks
+                 ORDER BY marked_at DESC, repo, number",
+                params![],
+            ),
+        }
+    }
+
+    fn query_marks(&self, sql: &str, args: impl rusqlite::Params) -> Result<Vec<Mark>> {
+        let mut statement = self.conn.prepare(sql)?;
+        let rows = statement.query_map(args, |row| {
+            let repo: String = row.get(0)?;
+            let number: i64 = row.get(1)?;
+            let status: String = row.get(2)?;
+            let tags: String = row.get(6)?;
+            Ok((
+                repo,
+                number,
+                status,
+                row.get(3)?,
+                row.get(4)?,
+                row.get::<_, i64>(5)?,
+                tags,
+            ))
+        })?;
+        let mut marks = Vec::new();
+        for row in rows {
+            let (repo, number, status, note, agent, at, tags) = row?;
+            marks.push(Mark {
+                target: if number == 0 {
+                    repo
+                } else {
+                    format!("{repo}#{number}")
+                },
+                status: status.parse()?,
+                note,
+                tags: serde_json::from_str(&tags).unwrap_or_default(),
+                agent,
+                marked_at: from_unix(at),
+            });
+        }
+        Ok(marks)
+    }
+}
+
+fn columns(target: &Target) -> (String, i64) {
+    match target {
+        Target::Repo(repo) => (repo.key(), 0),
+        Target::Issue(repo, number) => (repo.key(), i64::try_from(*number).unwrap_or(i64::MAX)),
+    }
+}
+
+fn from_millis(millis: i64) -> DateTime<Utc> {
+    Utc.timestamp_millis_opt(millis)
+        .single()
+        .unwrap_or_default()
+}
+
+fn from_unix(seconds: i64) -> DateTime<Utc> {
+    Utc.timestamp_opt(seconds, 0).single().unwrap_or_default()
+}
+
+/// Stable across builds and platforms, unlike `DefaultHasher`.
+fn fnv1a(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::cell::Cell;
+
+    fn temp_store(name: &str) -> (Store, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("contrib-scout-test-{name}-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("state.db");
+        let _ = fs::remove_file(&path);
+        (Store::open(&path).unwrap(), path)
+    }
+
+    #[test]
+    fn fetch_caches_within_ttl() {
+        let (store, _) = temp_store("ttl");
+        let calls = Cell::new(0);
+        let get = || {
+            calls.set(calls.get() + 1);
+            Ok(json!({"n": calls.get()}))
+        };
+        let first = store
+            .fetch("k", Duration::from_secs(60), false, get)
+            .unwrap();
+        assert!(!first.cached);
+        let second = store
+            .fetch("k", Duration::from_secs(60), false, || unreachable!())
+            .unwrap();
+        assert!(second.cached);
+        assert_eq!(second.value, json!({"n": 1}));
+        let refreshed = store
+            .fetch("k", Duration::from_secs(60), true, || Ok(json!({"n": 2})))
+            .unwrap();
+        assert_eq!(refreshed.value, json!({"n": 2}));
+        let expired = store
+            .fetch("k", Duration::ZERO, false, || Ok(json!({"n": 3})))
+            .unwrap();
+        assert!(!expired.cached);
+    }
+
+    #[test]
+    fn failed_fetch_keeps_old_value() {
+        let (store, _) = temp_store("fail");
+        store
+            .fetch("k", Duration::ZERO, false, || Ok(json!(1)))
+            .unwrap();
+        assert!(store
+            .fetch("k", Duration::ZERO, false, || bail!("offline"))
+            .is_err());
+        let again = store
+            .fetch("k", Duration::from_secs(60), false, || unreachable!())
+            .unwrap();
+        assert_eq!(again.value, json!(1));
+    }
+
+    #[test]
+    fn marks_round_trip() {
+        let (mut store, _) = temp_store("marks");
+        let repo: Target = "A/B".parse().unwrap();
+        let issue: Target = "a/b#7".parse().unwrap();
+        store
+            .set_marks(
+                std::slice::from_ref(&repo),
+                Status::Skip,
+                "no AI PRs",
+                &["ai:banned".into()],
+                "x",
+            )
+            .unwrap();
+        store
+            .set_marks(
+                std::slice::from_ref(&issue),
+                Status::Shortlist,
+                "small fix",
+                &[],
+                "y",
+            )
+            .unwrap();
+        let repo_mark = store.mark(&repo).unwrap().unwrap();
+        assert_eq!(
+            (repo_mark.status, repo_mark.tags),
+            (Status::Skip, vec!["ai:banned".to_owned()])
+        );
+        let all = store.marks(Some(&"a/b".parse().unwrap())).unwrap();
+        assert_eq!(
+            all.iter().map(|m| m.target.as_str()).collect::<Vec<_>>(),
+            ["a/b", "a/b#7"]
+        );
+        store
+            .set_marks(
+                std::slice::from_ref(&issue),
+                Status::Skip,
+                "taken",
+                &[],
+                "z",
+            )
+            .unwrap();
+        assert_eq!(store.mark(&issue).unwrap().unwrap().agent, "z");
+        assert_eq!(
+            store.unmark(&[issue.clone(), issue.clone()]).unwrap(),
+            ["a/b#7"]
+        );
+        assert!(store.mark(&issue).unwrap().is_none());
+    }
+
+    #[test]
+    fn single_flight_across_handles() {
+        let (_, path) = temp_store("flight");
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let path = path.clone();
+                let calls = calls.clone();
+                std::thread::spawn(move || {
+                    let store = Store::open(&path).unwrap();
+                    store
+                        .fetch("shared", Duration::from_secs(60), false, || {
+                            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(200));
+                            Ok(json!("v"))
+                        })
+                        .unwrap()
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert_eq!(handle.join().unwrap().value, json!("v"));
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+}

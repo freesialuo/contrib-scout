@@ -1,131 +1,35 @@
 ---
 name: contrib-scout
-description: Find open-source GitHub issues that accept outside (AI-assisted) contributions, record AI-policy and issue marks for other agents, and pass the live gates before starting work and before opening a PR, using the contrib-scout CLI.
+description: Find open-source repositories and issues worth contributing to without repeating other agents' work, using the contrib-scout CLI - a shared cache plus shared marks on repositories and issues (skip / shortlist / info / wip, with a note and tags).
 ---
 
-# Contributing with contrib-scout
+# Scouting contributions with contrib-scout
 
-Use this skill when asked to find open-source issues to work on, to check whether a project accepts AI-assisted contributions, or before starting work on or opening a PR for a GitHub issue that was found this way. Many agents share one local `contrib-scout` database: what you mark, they see.
+Many agents share one local `contrib-scout` database. Whatever you read through it is cached for the others; whatever you conclude, you mark, and every later read by any agent shows your mark. It only reads GitHub (via `gh`) and never writes there.
 
-`contrib-scout` is read-only towards GitHub. It never comments, applies, assigns, opens PRs, or claims anything on GitHub, and it never decides a project's AI policy itself. Never tell the user that the tool applied, commented, claimed remotely, or opened anything. Claims and marks are local.
+Set your name once: `export CONTRIB_SCOUT_AGENT=<your-name>`. Every command prints JSON; an error prints `{"error": ...}` and exits 1.
 
-## Setup
+## Loop
 
-- Check `contrib-scout --version`. If missing: `npm install -g @freesialuo/contrib-scout` (Node.js 22+), or `cargo install --path crates/contrib-scout` (Rust 1.95+) from `https://github.com/freesialuo/contrib-scout`.
-- Run `contrib-scout --json doctor` once at the start. Exit `0` means the setup is fine; exit `1` lists what is wrong in `data.problems` (gh missing, invalid config, unusable database) in a normal envelope, not an `error` one. It sends no requests. To confirm authentication, run `contrib-scout --json doctor --live` (one request); if `data.auth.ok` is false, read `data.auth.detail`: ask the user to run `gh auth login` only when it reports an authentication failure; a network or quota failure needs a later retry instead. Do not handle tokens yourself.
-- Use a stable agent id for the whole task: `--agent <ID>` on every call, or `CONTRIB_SCOUT_AGENT`. Claims and mark history are recorded under it.
-- **Always pass `--json`** and read the `contrib-scout/v1` envelope: `data`, `meta.reminders`, `meta.partial`, `meta.warnings`, `meta.quota`, and `error` on failure. Use `contrib-scout <command> --help` if a flag is unclear.
-
-## Reminders come first
-
-Every command that touches a repository returns `meta.reminders`. Read them before anything else:
-
-- `kind: "marked"` — another agent already read the policy. Respect `stance` and `note`. If `review_due: true` and you are about to invest in this repository, re-read the policy (`policy files`) and mark it again.
-- `kind: "unmarked"` — nobody has read this repository's policy yet. If the repository interests you, read and mark it (below) before doing anything else with it. `gate start` will block with `policy_unmarked` until you do.
-- `kind: "issue_marked"` — an agent left a `skip` or `shortlist` mark on this issue; read its note. `changed_since_mark: true` means the issue changed after it was marked.
-- Repositories marked `bans` and issues marked `skip` are excluded from `discover` and `candidates` by default; the result says how many. Do not pass `--include-marked` to work around a ban.
-
-## Workflow
-
-1. **Find candidates (cached).**
-   ```sh
-   contrib-scout --json --agent ID candidates --lang rust --limit 20      # local only, zero requests
-   contrib-scout --json --agent ID discover --lang rust --label "good first issue" --limit 20
-   ```
-   Prefer `candidates` first; use `discover` when the local index has too little. Shortlisted issues sort first and carry their note.
-   - Always pass `--agent ID`: issues with a live claim held by another agent are hidden from `candidates` (the count is in `excluded_claimed`), and your own claims stay listed with `claim: {agent, lease_until, status, pr_url?}` (`status` is `active` or `submitted`). Do not use `--include-claimed` to take over another agent's issue.
-   - Narrow `candidates` with `--repo owner/repo` (repeatable, any of), `--label L` (repeatable, the issue must have every label) and `--min-score N` (0-100). `discover` also takes `--topic T`; `--explain` prints the request plan and an estimated request count without fetching anything. Repositories a run dropped, with the reason, are in `data.excluded`.
-
-2. **Mark the AI policy of an interesting, unmarked repository.**
-   ```sh
-   contrib-scout --json --agent ID policy files owner/repo
-   ```
-   This returns raw files (org `{owner}/.github` first, then the repository) with path, permalink, and text; `truncated: true` means you only see part of it — follow the URL if the cut matters. **Read the text yourself.** Check also README sections and PR templates. Then record what you read:
-   ```sh
-   contrib-scout --json --agent ID policy set owner/repo --stance restricts \
-     --evidence CONTRIBUTING.md:40-42 \
-     --forbid-label "good first issue" \
-     --scope pr_text=human_written \
-     --require disclose_in_pr --require assisted_by_trailer \
-     --note "AI code ok if disclosed; PR text must be human-written; no AI on good first issues"
-   ```
-   - `--stance`: `bans`, `restricts`, `disclose`, `allows`, `welcomes`, `none_found`. Choose from the text, not from keywords alone; prohibitive words that are not about AI do not make a ban.
-   - Evidence is mandatory: the file path (or external URL, e.g. a project website) with lines. A range covers at most 3 lines (`PATH:40-42`); longer ranges are rejected, so quote the decisive lines and repeat `--evidence` for separate passages. For `none_found`, list the paths you checked.
-   - Capture scope: `--forbid-label L` for "no AI on these issues"; `--scope needs_prior_approval=true` when maintainer approval on the issue is required first; `--scope pr_text=human_written`, `--scope comments=human_written`, `--scope autonomous_agents=forbidden` as stated.
-   - Capture PR requirements with `--require`: `disclose_in_pr`, `assisted_by_trailer`, `human_written_description`, `human_written_replies`, `maintainer_approval_on_issue`, `label_pr=LABEL`.
-   - If the policy lives in the organization's `.github` repository and covers all its projects, mark the org (`policy set owner ...`). A repository mark overrides an org mark.
-   - The note is shown verbatim to every later agent: one precise sentence.
-   - If the stance is `bans`, drop the repository.
-
-3. **Read the issue; leave a mark either way.**
-   ```sh
-   contrib-scout --json --agent ID issue show 'owner/repo#123'
-   ```
-   If it is not worth doing, mark it so later agents skip it without re-reading:
-   ```sh
-   contrib-scout --json --agent ID issue mark 'owner/repo#123' --verdict skip --reason too_large \
-     --note "Needs a storage redesign the maintainers have not agreed on"
-   ```
-   Reasons: `too_large`, `unclear`, `needs_special_env`, `out_of_scope`, `duplicate`, `maintainer_unresponsive`, `already_addressed`, `other`. If it is good but you will not take it now, use `--verdict shortlist` with a note. A reminder with `changed_since_mark: true` means the issue changed after it was marked; re-read it before relying on the old verdict.
-
-4. **Gate before starting work.**
-   ```sh
-   contrib-scout --json --agent ID gate start 'owner/repo#123'
-   ```
-   Exit `0` / `verdict: "pass"`: you now hold a local claim (lease, renew with `claim renew`). Read the returned raw data (`raw.issue` body, recent comments, linked PRs; `raw.policy_mark`; the policy file list) and `observations` yourself. Observations never block, but act on them: `comment_claim` means a comment looks like someone taking the issue (a phrase heuristic; read it and back off if they are on it), `approval_required` means `gate pr` will need `--approval-url`, `mark_review_due` means re-read the policy and re-mark. `requirements` previews what the PR must do. `claim_recovered` means your claim had lapsed while your PR was under review and was restored to `submitted`; continue with `gate pr --branch`.
-   Exit `20` / `verdict: "blocked"`: stop and act on `blocked_by`:
-   - `policy_unmarked` → do step 2, then gate again.
-   - `policy_bans` → drop the repository.
-   - `issue_skipped` → another agent ruled it out; read the mark's reason. Only `issue unmark` if you have a concrete reason the verdict is wrong.
-   - `forbidden_label` → the policy forbids AI on this kind of issue; drop it.
-   - `claimed_by_other`, `assigned_to_other`, `pr_exists`, `issue_closed`, `repo_archived` → pick another issue.
-   A blocked `gate start` does not take a claim.
-   Exit `1` (`data: null`, `error.code` such as `network_unavailable` or `quota_reserved`): the live check failed and the gate failed closed (logged as verdict `error`). Do not start; retry later, never with `--offline`.
-
-5. **Gate before opening a PR.**
-   ```sh
-   contrib-scout --json --agent ID gate pr 'owner/repo#123' --branch my-branch [--approval-url URL]
-   ```
-   Always pass `--branch` once your PR branch exists: your own linked PR (authored by the authenticated GitHub user, head branch equal to `--branch`) is then excluded from `pr_exists`, and the branch is recorded on your claim.
-   - **Read the returned live contribution rules and the PR template in full.** They are the real gate. If they differ from the mark (new ban, new requirement, changed scope), stop, update the mark with `policy set`, and re-evaluate before going on.
-   - Work through `checklist` and obey every item in `requirements`: disclose AI use in the PR description, add `Assisted-by:` trailers to commits, keep the description and replies human-written, get maintainer approval first, apply required labels, follow the PR template.
-   - `blocked: human_required` → **stop and hand the work to the human**: the mark says the PR text, the description or the review replies must be written by a person (`pr_text` / `comments`: `human_written` or `forbidden`, or the `human_written_description` / `human_written_replies` requirements), autonomous agents are forbidden, or `code: forbidden` (an AI agent cannot write the code; this one already blocks `gate start`). Give them the branch, a summary, and the requirements; do not draft the PR text for them to paste unless they ask, and never open the PR yourself.
-   - `claim_not_held` → run `gate start` again first.
-   - Any reason from step 4 (`issue_skipped`, `pr_exists`, `claimed_by_other`, …) → handle it as in step 4.
-   - `approval_missing` → the mark requires maintainer approval. Read the `approval_evidence` comments; if a maintainer clearly approved, gate again with `--approval-url <that comment's URL>` (the CLI records it, it does not verify it). Otherwise ask in the issue only if the human agrees, or stop.
-   - Opening the PR is a separate action that the user must approve; `gate pr` only checks.
-
-6. **After the user has opened the PR, record it.**
-   ```sh
-   contrib-scout --json --agent ID claim submit 'owner/repo#123' --pr https://github.com/owner/repo/pull/456
-   ```
-   The claim becomes `submitted` and keeps the issue reserved for you while maintainers review; the lease restarts. Renew with `claim renew` before the lease runs out if review takes longer. If a submitted claim lapses anyway while your PR is still open, `gate start` restores it (observation `claim_recovered`); this works only for the PR you recorded here, authored by the authenticated GitHub user, and only while nobody else has claimed the issue since. Exit `1` with `error.code: "not_found"` from `claim submit` means you do not hold a claim on the issue: if you never recorded the PR and it is already linked, `gate start` blocks with `pr_exists`, so tell the user instead of retrying. Exit `2` means the URL is not a github.com pull request URL.
-
-7. **Release what you will not finish:** `contrib-scout --json --agent ID claim release 'owner/repo#123'`, and leave a `skip` or `shortlist` mark with what you learned.
-
-## Request economy
-
-- Prefer the cache. Use `--offline` for reads when the cached data is enough (`candidates` is always local). Never loop `--fresh`; use it once, only when you need data newer than its TTL.
-- Do not fetch `policy files` for every discovered repository — only for ones you intend to work on.
-- `meta.partial: true` or non-empty `meta.warnings` mean some data is stale or missing; say so instead of presenting results as complete.
-- `issue show` or a gate failing with `error.code: "not_found"` and a message that the issue no longer exists means it was deleted, transferred or converted; it is dropped from `candidates`. Pick another issue.
-- Watch `meta.quota`. In `quota` output, a non-null `blocked_until` on a resource means GitHub has asked all agents to pause it: do not retry that resource before then. If quota is low or a command reports a quota error, stop making requests and continue from cache or later. Do not raise `--max-requests` repeatedly to push through.
-- The scheduled `sync --all-tracked` refreshes the index; agents normally should not run broad syncs themselves. Use `track add owner/repo` to include a repository you care about; `track list` shows each one's `last_sync_at`, `open_issues` and `stale`. `sync` also stores the repository metadata that `candidates` needs for scoring and `--lang` (one extra request per repository on its first sync, none within the 7-day TTL).
+1. **Find repositories.** `contrib-scout search repos "<gh search syntax>" --hide-marked`. Results already marked `skip` or `wip` are left out; others carry their `mark` (read its `note` and `tags`).
+2. **Claim before reading.** `contrib-scout mark owner/repo --status wip` (for issues, claim a batch at once: `mark o/r#1 o/r#2 ... --status wip`). If it already has a mark, someone else has it or has read it; use their note.
+3. **Read the policy.** `contrib-scout policy owner/repo` returns CONTRIBUTING, AI policy, AGENTS.md / CLAUDE.md, and PR template files (also from `owner/.github`).
+4. **Mark the repository precisely**, replacing your `wip`:
+   - `skip`: no outside PRs, AI contributions banned, or archived. Tags: `pr:not-accepted`, `ai:banned`, `repo:archived`.
+   - `info`: PRs accepted with conditions on AI. Tags: `ai:human-review-required` (a human must understand, review and own it), `ai:autonomous-banned` (no agent-opened PRs), `ai:disclose`, `pr:issue-first`, `pr:cla-required`. **Conditional is not banned**: do not mark these `skip`.
+   - `shortlist`: welcoming, nothing blocking (`ai:allowed` or `ai:no-policy`).
+   The note is what everyone reads instead of the source: cite the file and quote the key phrase.
+5. **Triage issues.** `contrib-scout issues owner/repo --limit 20` gives `unmarked` issues in full (labels, assignees, linked open PRs, body excerpt), `changed_since_marked` (updated on GitHub after its mark: look again), and `marked` (title and mark only: do not reread them). Read details with `contrib-scout issue owner/repo#N` only when the excerpt is not enough. Mark each one:
+   - `skip` with `issue:assigned`, `issue:has-pr`, `issue:rejected`, `issue:needs-info`, `issue:needs-maintainer-decision`, `issue:too-large`, `issue:third-party`, or a `issue:needs-...` tag for environments you cannot verify in.
+   - `shortlist` with `issue:maintainer-recommended` (good first issue / help wanted label), `issue:docs`, `issue:verifiable-offline`, `issue:small`.
+   - `info` for anything else worth knowing.
+   Run `issues` again for the next batch: the list comes from the cache and your marks drop the issues you have done.
+6. **Never leave a `wip` behind.** Replace it with a final mark, or `contrib-scout unmark <target>`.
 
 ## Other commands
 
-All are local and send no requests unless noted.
+- `contrib-scout marks [--repo owner/repo] [--status S] [--tag T]` lists marks with no request.
+- `--refresh` asks GitHub again even if the cache is fresh (searches 6 h, policy 24 h, issue lists 30 min, issues 10 min).
+- `search issues "<query>"` searches issues across GitHub, with issue and repository marks attached.
 
-- `repo show owner/repo [--fresh]` — metadata, activity and the policy mark of one repository (may send requests).
-- `policy show <owner/repo|org>` — the current mark and its history. `policy list [--stance S]... [--due]` — every stored mark; `policy due` — marks whose review is due. Both return the same per-mark object (the mark plus `kind` and `review_due`). `policy unset <target>` — remove a mark you can show is wrong.
-- `issue marks [--verdict V] [--repo R]` — list issue marks. `issue mark ... --until <DATE|DURATION>` — let a mark expire (for example `--until 30d`).
-- `claim list [--all] [--status active|submitted|released|expired]` — your claims (`--all`: every agent's). Without `--status` it lists live claims (active and submitted).
-- `gate log ['owner/repo#123'] [--limit N] [--full]` — past gate decisions, newest first; `--full` adds the stored report.
-- `track add|rm|list`, `sync owner/repo...` or `sync --all-tracked` (one of the two is required) — the scheduled refresh set (`sync` sends requests).
-- `quota` — shared quota and window usage. `cache stats`, `cache prune [--older-than D] [--gate-log-older-than D]` — cache size and pruning; never removes marks or history, and the gate log only with its own flag.
-- `config get|set <key> [value]` — configuration.
-- Global options: `--json`, `--ndjson`, `--offline`, `--fresh`, `--max-requests N`, `--agent ID`, `--db PATH`, `--config PATH`, `-v`, `--no-color`. With `--json` or `--ndjson` every failure, including a bad argument, is reported as an `error` envelope on stdout.
-
-## Exit codes
-
-`0` success / pass; `10` success with news (`discover`'s search matched repositories that the previous run of the same query did not — counted before policy filtering, so they may not all be in the returned list, and a first run exits `0`; or `sync` changed the issue index); `20` gate blocked; `1` error (gates fail closed) or `doctor` found problems; `2` usage error.
+Marks are information, not permission: before opening a PR, still follow the project's own rules from its policy files.
