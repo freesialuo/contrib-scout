@@ -33,10 +33,10 @@ use crate::gateway::Gateway;
 use crate::index::{GitHubIndexer, IssueIndexer};
 use crate::issue_marks::{IssueMarkStatus, IssueVerdict};
 use crate::models::{
-    normalize_label, AgentId, BlockReason, Claim, ClaimOutcome, ClaimStatus, GateFinding, GateKind,
-    GateObservation, GateRaw, GateReport, GateVerdict, IssueDetail, IssueRef, IssueState, LinkedPr,
-    ObservationKind, ObservationSeverity, PolicyFile, PolicyMark, RepoName, RepoProfile,
-    Requirement, Restriction, Stance,
+    AgentId, BlockReason, Claim, ClaimOutcome, ClaimStatus, GateFinding, GateKind, GateObservation,
+    GateRaw, GateReport, GateVerdict, IssueDetail, IssueRef, IssueState, LinkedPr, ObservationKind,
+    ObservationSeverity, PolicyFile, PolicyMark, RepoName, RepoProfile, Requirement, Restriction,
+    Stance,
 };
 use crate::policy::files::graphql_data;
 use crate::policy::{GitHubPolicyFiles, PolicyFiles};
@@ -549,22 +549,14 @@ pub fn evaluate(
                     None,
                 ));
             }
-            for label in &row.labels {
-                let label_key = normalize_label(label);
-                if mark
-                    .scope
-                    .forbidden_labels
-                    .iter()
-                    .any(|f| normalize_label(f) == label_key)
-                {
-                    block(
-                        BlockReason::ForbiddenLabel,
-                        format!(
-                            "label `{label}` is forbidden for AI work by the mark on {}",
-                            mark.target
-                        ),
-                    );
-                }
+            for label in row.labels.iter().filter(|l| mark.scope.forbids_label(l)) {
+                block(
+                    BlockReason::ForbiddenLabel,
+                    format!(
+                        "label `{label}` is forbidden for AI work by the mark on {}",
+                        mark.target
+                    ),
+                );
             }
             if approval_required(mark) {
                 match (kind, &options.approval_url) {

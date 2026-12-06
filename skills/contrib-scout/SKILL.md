@@ -24,7 +24,7 @@ Every command that touches a repository returns `meta.reminders`. Read them befo
 - `kind: "marked"` — another agent already read the policy. Respect `stance` and `note`. If `review_due: true` and you are about to invest in this repository, re-read the policy (`policy files`) and mark it again.
 - `kind: "unmarked"` — nobody has read this repository's policy yet. If the repository interests you, read and mark it (below) before doing anything else with it. `gate start` will block with `policy_unmarked` until you do.
 - `kind: "issue_marked"` — an agent left a `skip` or `shortlist` mark on this issue; read its note. `changed_since_mark: true` means the issue changed after it was marked.
-- Repositories marked `bans` and issues marked `skip` are excluded from `discover` and `candidates` by default; the result says how many. Do not pass `--include-marked` to work around a ban.
+- Repositories marked `bans`, issues marked `skip`, and issues carrying a label the policy mark forbids for AI (`--forbid-label`) are excluded from `discover` and `candidates` by default; the result says how many. Do not pass `--include-marked` to work around a ban or a forbidden label.
 
 ## Workflow
 

@@ -28,7 +28,8 @@ pub struct CandidatesArgs {
     /// Maximum issues to return.
     #[arg(long, value_name = "N", default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=1000))]
     pub limit: u32,
-    /// Do not exclude repositories marked as banning AI or skip-marked issues.
+    /// Do not exclude repositories marked as banning AI, skip-marked issues, or
+    /// issues with a label the policy mark forbids for AI.
     #[arg(long)]
     pub include_marked: bool,
     /// Also show issues with a live (active or submitted) claim held by another
@@ -109,6 +110,12 @@ pub fn run(ctx: &mut Context<'_>, args: &CandidatesArgs) -> Result<Report> {
         human.push(format!(
             "Excluded {} skip-marked issues (use --include-marked to show them)",
             result.excluded_skipped
+        ));
+    }
+    if result.excluded_forbidden_label > 0 {
+        human.push(format!(
+            "Excluded {} issues with labels the policy mark forbids for AI (use --include-marked to show them)",
+            result.excluded_forbidden_label
         ));
     }
     if result.excluded_claimed > 0 {

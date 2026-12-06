@@ -26,6 +26,13 @@
 //! from `min_score`; active `skip`-marked issues are excluded unless
 //! `include_marked` (§5b).
 //!
+//! Issues carrying a label the effective (repo, else org) policy mark lists in
+//! `scope.forbidden_labels` are excluded the same way and counted in
+//! `excluded_forbidden_label`, compared with
+//! [`PolicyScope::forbids_label`](crate::models::PolicyScope::forbids_label),
+//! the gate's own check; with `include_marked` they are listed with
+//! `forbidden_label` set.
+//!
 //! `candidates` also hides issues with a live claim (§9: `active` or
 //! `submitted`, lease unexpired) held by another agent — every claimed issue
 //! when the caller has no agent id — unless `include_claimed`, and counts them
@@ -76,7 +83,8 @@ pub struct DiscoverQuery {
     pub limit: u32,
     /// Print the plan and estimated request count instead of running ([`Discovery::plan`]).
     pub explain: bool,
-    /// Do not exclude `Bans` repos or `skip`-marked issues.
+    /// Do not exclude `Bans` repos, `skip`-marked issues, or issues with a
+    /// label the policy mark forbids.
     pub include_marked: bool,
 }
 
@@ -164,6 +172,10 @@ pub struct Candidate {
     /// claim; `discover` leaves it empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<CandidateClaim>,
+    /// The issue's label (as spelled on the issue) that the effective policy
+    /// mark forbids for AI work; only listed with `include_marked`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forbidden_label: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -184,6 +196,9 @@ pub struct DiscoverReport {
     /// Issues excluded because of an active `skip` mark (§5b).
     #[serde(default)]
     pub excluded_skipped: u32,
+    /// Issues excluded because they carry a label the policy mark forbids for AI.
+    #[serde(default)]
+    pub excluded_forbidden_label: u32,
     /// Every repository dropped, with the stage and reason.
     #[serde(default)]
     pub excluded: Vec<Exclusion>,
@@ -253,6 +268,9 @@ pub struct CandidatesReport {
     /// Issues excluded because of an active `skip` mark.
     #[serde(default)]
     pub excluded_skipped: u32,
+    /// Issues excluded because they carry a label the policy mark forbids for AI.
+    #[serde(default)]
+    pub excluded_forbidden_label: u32,
     /// Issues that passed every other filter but are hidden because another
     /// agent (or, without an agent id, anyone) holds a live (active or
     /// submitted) claim.
@@ -560,7 +578,19 @@ fn make_candidate(
         reasons,
         mark,
         claim: None,
+        forbidden_label: None,
     }
+}
+
+/// The first of the issue's labels (as spelled on the issue) that the
+/// effective policy mark forbids for AI work
+/// ([`PolicyScope::forbids_label`](crate::models::PolicyScope::forbids_label)).
+fn forbidden_label(row: &IssueRow, mark: Option<&PolicyMark>) -> Option<String> {
+    let scope = &mark?.scope;
+    row.labels
+        .iter()
+        .find(|label| scope.forbids_label(label))
+        .cloned()
 }
 
 /// Every label in `wanted` is on the issue, compared case-insensitively.
@@ -664,6 +694,7 @@ impl Discovery for Pipeline {
                 repos: Vec::new(),
                 excluded_marked: 0,
                 excluded_skipped: 0,
+                excluded_forbidden_label: 0,
                 excluded: Vec::new(),
                 new_repos: 0,
                 reminders: Vec::new(),
@@ -794,6 +825,7 @@ impl Discovery for Pipeline {
             }
             let rows = lock(&self.store).open_unassigned_issues(std::slice::from_ref(repo))?;
             let mut candidates = Vec::new();
+            let (mut forbidden_here, mut skipped_here) = (0u32, 0u32);
             for indexed in rows {
                 if indexed.is_pull_request
                     || !indexed
@@ -804,22 +836,39 @@ impl Discovery for Pipeline {
                 {
                     continue;
                 }
-                let mark = issue_marks.get(&indexed.row.issue.to_string().to_ascii_lowercase());
-                if mark.is_some_and(StoredIssueMark::is_skip) && !query.include_marked {
-                    run.report.excluded_skipped += 1;
+                let forbidden = forbidden_label(&indexed.row, mark);
+                if forbidden.is_some() && !query.include_marked {
+                    run.report.excluded_forbidden_label += 1;
+                    forbidden_here += 1;
                     continue;
                 }
-                candidates.push(make_candidate(indexed.row, Some(&profile), mark, now));
+                let issue_mark =
+                    issue_marks.get(&indexed.row.issue.to_string().to_ascii_lowercase());
+                if issue_mark.is_some_and(StoredIssueMark::is_skip) && !query.include_marked {
+                    run.report.excluded_skipped += 1;
+                    skipped_here += 1;
+                    continue;
+                }
+                let mut candidate = make_candidate(indexed.row, Some(&profile), issue_mark, now);
+                candidate.forbidden_label = forbidden;
+                candidates.push(candidate);
             }
             if candidates.is_empty() {
-                run.exclude(
-                    repo,
-                    Stage::Index,
-                    format!(
+                let reason = match (forbidden_here, skipped_here) {
+                    (0, 0) => format!(
                         "no indexed open, unassigned issue labelled {}",
                         query.effective_labels().join(" or ")
                     ),
-                );
+                    (forbidden, 0) => format!(
+                        "every matching issue ({forbidden}) carries a label the policy mark forbids for AI"
+                    ),
+                    (0, skipped) => format!("every matching issue ({skipped}) is skip-marked"),
+                    (forbidden, skipped) => format!(
+                        "every matching issue ({}) is excluded: {forbidden} with a label the policy mark forbids for AI, {skipped} skip-marked",
+                        forbidden + skipped
+                    ),
+                };
+                run.exclude(repo, Stage::Index, reason);
                 continue;
             }
 
@@ -1000,6 +1049,7 @@ impl Discovery for Pipeline {
             candidates: Vec::new(),
             excluded_marked: 0,
             excluded_skipped: 0,
+            excluded_forbidden_label: 0,
             excluded_claimed: 0,
             reminders: Vec::new(),
         };
@@ -1021,8 +1071,15 @@ impl Discovery for Pipeline {
                     continue;
                 }
             }
-            if is_bans(marks.get(&repo.key())) && !query.include_marked {
+            let policy = marks.get(&repo.key());
+            if is_bans(policy) && !query.include_marked {
                 report.excluded_marked += 1;
+                remind.insert(repo.key(), repo);
+                continue;
+            }
+            let forbidden = forbidden_label(&indexed.row, policy);
+            if forbidden.is_some() && !query.include_marked {
+                report.excluded_forbidden_label += 1;
                 remind.insert(repo.key(), repo);
                 continue;
             }
@@ -1033,6 +1090,7 @@ impl Discovery for Pipeline {
             }
             let claim = claims.get(&indexed.row.issue.to_string().to_ascii_lowercase());
             let mut candidate = make_candidate(indexed.row, profile, mark, now);
+            candidate.forbidden_label = forbidden;
             let shortlisted = candidate
                 .mark
                 .as_ref()

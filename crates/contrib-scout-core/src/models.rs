@@ -482,6 +482,16 @@ impl PolicyScope {
         "forbidden_label",
     ];
 
+    /// The issue label `label` is in [`PolicyScope::forbidden_labels`],
+    /// compared with [`normalize_label`]. The one comparison shared by
+    /// `gate start`/`gate pr` (`forbidden_label`) and `candidates`/`discover`.
+    pub fn forbids_label(&self, label: &str) -> bool {
+        let key = normalize_label(label);
+        self.forbidden_labels
+            .iter()
+            .any(|forbidden| normalize_label(forbidden) == key)
+    }
+
     /// `gate pr` blocks with `human_required` when this holds (§8): the PR
     /// text or the review replies must be written by a human (or must not
     /// come from AI at all), autonomous agents are forbidden, or the code

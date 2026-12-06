@@ -946,3 +946,331 @@ fn candidates_filter_by_repo_and_labels() {
     assert_eq!(numbers_of(&run(&[], &["nope"])), Vec::<u64>::new());
     assert_eq!(h.fixture.request_count(), 0);
 }
+
+// --- labels the policy mark forbids for AI work (scope.forbidden_labels) ---
+
+fn restricts(target: &str, forbidden: &[&str]) -> PolicyMark {
+    let mut mark = mark(target, Stance::Restricts);
+    mark.scope.forbidden_labels = forbidden.iter().map(|l| (*l).to_owned()).collect();
+    mark
+}
+
+#[test]
+fn candidates_exclude_issues_with_labels_the_policy_mark_forbids() {
+    let h = harness("forbidden", 50);
+    {
+        let mut store = h.store.lock().unwrap();
+        // Repo mark, spelled differently from the issue's label.
+        store
+            .put_mark(&restricts("a/one", &["good-first-issue"]))
+            .unwrap();
+        // Org mark applies to every repository of the org.
+        store.put_mark(&restricts("o", &["help wanted"])).unwrap();
+        // A repo mark overrides its org's mark.
+        store
+            .put_mark(&restricts("p", &["good first issue"]))
+            .unwrap();
+        store.put_mark(&restricts("p/kept", &[])).unwrap();
+    }
+    insert_issue(
+        &h.db,
+        "a/one",
+        1,
+        "open",
+        &["bug", "Good First Issue"],
+        &[],
+        0,
+        json!({}),
+    );
+    insert_issue(&h.db, "a/one", 2, "open", &["bug"], &[], 0, json!({}));
+    insert_issue(&h.db, "o/x", 3, "open", &["Help_Wanted"], &[], 0, json!({}));
+    insert_issue(
+        &h.db,
+        "p/kept",
+        4,
+        "open",
+        &["good first issue"],
+        &[],
+        0,
+        json!({}),
+    );
+    insert_issue(
+        &h.db,
+        "p/other",
+        5,
+        "open",
+        &["good first issue"],
+        &[],
+        0,
+        json!({}),
+    );
+
+    let report = h
+        .pipeline
+        .candidates(&CandidateQuery {
+            limit: 20,
+            ..CandidateQuery::default()
+        })
+        .unwrap();
+    assert_eq!(numbers_of(&report), [2, 4]);
+    assert_eq!(report.excluded_forbidden_label, 3);
+    assert_eq!(report.excluded_marked, 0);
+    assert!(report
+        .candidates
+        .iter()
+        .all(|c| c.forbidden_label.is_none()));
+    let data = serde_json::to_value(&report).unwrap();
+    assert_eq!(data["excluded_forbidden_label"], 3);
+    assert!(
+        data["candidates"][0].get("forbidden_label").is_none(),
+        "absent unless set: {data}"
+    );
+
+    // --include-marked shows them, annotated with the label as on the issue.
+    let all = h
+        .pipeline
+        .candidates(&CandidateQuery {
+            limit: 20,
+            include_marked: true,
+            ..CandidateQuery::default()
+        })
+        .unwrap();
+    assert_eq!(numbers_of(&all), [1, 2, 3, 4, 5]);
+    assert_eq!(all.excluded_forbidden_label, 0);
+    let mut annotated: Vec<(u64, Option<&str>)> = all
+        .candidates
+        .iter()
+        .map(|c| (c.issue.issue.number, c.forbidden_label.as_deref()))
+        .collect();
+    annotated.sort_unstable();
+    assert_eq!(
+        annotated,
+        [
+            (1, Some("Good First Issue")),
+            (2, None),
+            (3, Some("Help_Wanted")),
+            (4, None),
+            (5, Some("good first issue")),
+        ]
+    );
+    assert_eq!(
+        h.fixture.request_count(),
+        0,
+        "candidates makes zero requests"
+    );
+}
+
+/// `candidates` uses the gate's own comparison ([`PolicyScope::forbids_label`]),
+/// so every spelling `gate start` blocks (see `tests/gate.rs`) is hidden here too.
+#[test]
+fn candidates_and_gate_share_the_forbidden_label_comparison() {
+    for (n, (label, forbidden)) in [
+        ("good-first-issue", "Good First Issue"),
+        ("Good_First  Issue ", "good first issue"),
+        ("ÄRGER-Label", "ärger label"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let h = harness(&format!("forbidden-agree-{n}"), 50);
+        let scope = PolicyScope {
+            forbidden_labels: vec![forbidden.into()],
+            ..PolicyScope::default()
+        };
+        assert!(scope.forbids_label(label), "{label:?} vs {forbidden:?}");
+        assert!(!scope.forbids_label("good first"), "no prefix match");
+        h.store
+            .lock()
+            .unwrap()
+            .put_mark(&restricts("a/one", &[forbidden]))
+            .unwrap();
+        insert_issue(&h.db, "a/one", 1, "open", &[label], &[], 0, json!({}));
+        let report = h
+            .pipeline
+            .candidates(&CandidateQuery {
+                limit: 20,
+                ..CandidateQuery::default()
+            })
+            .unwrap();
+        assert_eq!(numbers_of(&report), Vec::<u64>::new(), "{label:?}");
+        assert_eq!(report.excluded_forbidden_label, 1, "{label:?}");
+    }
+}
+
+#[test]
+fn discover_excludes_issues_with_labels_the_policy_mark_forbids() {
+    let h = harness("discover-forbidden", 50);
+    h.store
+        .lock()
+        .unwrap()
+        .put_mark(&restricts("a", &["Good-First-Issue"]))
+        .unwrap();
+    insert_issue(
+        &h.db,
+        "a/one",
+        1,
+        "open",
+        &["good first issue"],
+        &[],
+        0,
+        json!({}),
+    );
+    insert_issue(
+        &h.db,
+        "a/one",
+        2,
+        "open",
+        &["help wanted"],
+        &[],
+        0,
+        json!({}),
+    );
+    let q = DiscoverQuery {
+        labels: vec!["good first issue".into(), "help wanted".into()],
+        ..query()
+    };
+    h.fixture.expect_get(
+        search_path(&search_query(&q)),
+        ApiResponse::json(200, &search_json(&["a/one"])),
+    );
+    h.fixture.expect_get(
+        "/repos/a/one",
+        ApiResponse::json(200, &repo_json("a/one", false)),
+    );
+    h.fixture
+        .expect_graphql(ApiResponse::json(200, &activity_json()));
+
+    let report = h.pipeline.discover(&q, Freshness::Default).unwrap();
+    h.fixture.assert_drained();
+    assert_eq!(report.repos.len(), 1);
+    let numbers: Vec<u64> = report.repos[0]
+        .candidates
+        .iter()
+        .map(|c| c.issue.issue.number)
+        .collect();
+    assert_eq!(numbers, [2]);
+    assert_eq!(report.excluded_forbidden_label, 1);
+    assert_eq!(report.excluded_marked, 0);
+
+    // Warm run with include_marked: shown and annotated, no new requests.
+    let all = h
+        .pipeline
+        .discover(
+            &DiscoverQuery {
+                include_marked: true,
+                ..q
+            },
+            Freshness::Default,
+        )
+        .unwrap();
+    assert_eq!(h.fixture.request_count(), 3);
+    assert_eq!(all.excluded_forbidden_label, 0);
+    let mut annotated: Vec<(u64, Option<String>)> = all.repos[0]
+        .candidates
+        .iter()
+        .map(|c| (c.issue.issue.number, c.forbidden_label.clone()))
+        .collect();
+    annotated.sort_unstable();
+    assert_eq!(
+        annotated,
+        [(1, Some("good first issue".to_owned())), (2, None)]
+    );
+}
+
+#[test]
+fn discover_says_why_a_repo_lost_every_matching_issue_to_marks() {
+    let h = harness("discover-all-forbidden", 50);
+    {
+        let mut store = h.store.lock().unwrap();
+        // a/one: both matching issues carry the forbidden label.
+        store
+            .put_mark(&restricts("a/one", &["good first issue"]))
+            .unwrap();
+        // b/two: one forbidden, one skip-marked.
+        store
+            .put_mark(&restricts("b/two", &["help wanted"]))
+            .unwrap();
+    }
+    let gfi = &["good first issue"][..];
+    insert_issue(&h.db, "a/one", 1, "open", gfi, &[], 0, json!({}));
+    insert_issue(
+        &h.db,
+        "a/one",
+        2,
+        "open",
+        &["Good-First-Issue", "bug"],
+        &[],
+        0,
+        json!({}),
+    );
+    insert_issue(
+        &h.db,
+        "b/two",
+        3,
+        "open",
+        &["good first issue", "help wanted"],
+        &[],
+        0,
+        json!({}),
+    );
+    insert_issue(&h.db, "b/two", 4, "open", gfi, &[], 0, json!({}));
+    insert_issue_mark(&h.db, "b/two", 4, "skip", 0, None);
+    // c/three: no policy mark, its only matching issue is skip-marked.
+    insert_issue(&h.db, "c/three", 5, "open", gfi, &[], 0, json!({}));
+    insert_issue_mark(&h.db, "c/three", 5, "skip", 0, None);
+    // d/four: no matching issue at all.
+    insert_issue(&h.db, "d/four", 6, "open", &["bug"], &[], 0, json!({}));
+
+    let q = query();
+    let repos = ["a/one", "b/two", "c/three", "d/four"];
+    h.fixture.expect_get(
+        search_path(&search_query(&q)),
+        ApiResponse::json(200, &search_json(&repos)),
+    );
+    for repo in repos {
+        h.fixture.expect_get(
+            format!("/repos/{repo}"),
+            ApiResponse::json(200, &repo_json(repo, false)),
+        );
+        h.fixture
+            .expect_graphql(ApiResponse::json(200, &activity_json()));
+    }
+
+    let report = h.pipeline.discover(&q, Freshness::Default).unwrap();
+    h.fixture.assert_drained();
+    assert!(report.repos.is_empty());
+    assert_eq!(report.excluded_forbidden_label, 3);
+    assert_eq!(report.excluded_skipped, 2);
+    let reasons: Vec<(String, Stage, String)> = report
+        .excluded
+        .iter()
+        .map(|e| (e.repo.to_string(), e.stage, e.reason.clone()))
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            (
+                "a/one".to_owned(),
+                Stage::Index,
+                "every matching issue (2) carries a label the policy mark forbids for AI"
+                    .to_owned()
+            ),
+            (
+                "b/two".to_owned(),
+                Stage::Index,
+                "every matching issue (2) is excluded: 1 with a label the policy mark forbids for AI, 1 skip-marked"
+                    .to_owned()
+            ),
+            (
+                "c/three".to_owned(),
+                Stage::Index,
+                "every matching issue (1) is skip-marked".to_owned()
+            ),
+            (
+                "d/four".to_owned(),
+                Stage::Index,
+                "no indexed open, unassigned issue labelled good first issue".to_owned()
+            ),
+        ]
+    );
+}

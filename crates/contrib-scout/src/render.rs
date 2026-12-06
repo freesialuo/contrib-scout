@@ -398,6 +398,7 @@ mod tests {
             ],
             excluded_marked: 4,
             excluded_skipped: 1,
+            excluded_forbidden_label: 0,
             excluded: Vec::new(),
             new_repos: 2,
             reminders: Vec::new(),

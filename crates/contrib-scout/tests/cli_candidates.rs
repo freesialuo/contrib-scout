@@ -1,7 +1,7 @@
 //! `candidates`: claim awareness and `--repo` / `--label` filters, end to end.
 
 use chrono::{TimeDelta, Utc};
-use contrib_scout_core::models::{IssueRow, IssueState};
+use contrib_scout_core::models::{Evidence, IssueRow, IssueState, PolicyMark, PolicyScope, Stance};
 use contrib_scout_core::store::Store;
 use serde_json::{json, Value};
 use std::{
@@ -281,4 +281,66 @@ fn candidates_work_offline_with_zero_requests() {
     assert_eq!(listed(&envelope), ["a/one#2", "a/one#3"]);
     assert_eq!(envelope["data"]["excluded_claimed"], 1);
     assert_eq!(envelope["meta"]["requests"], 0);
+}
+
+#[test]
+fn candidates_hide_labels_the_policy_mark_forbids() {
+    let fixture = seeded("cand-forbidden");
+    let now = Utc::now();
+    fixture
+        .store()
+        .put_mark(&PolicyMark {
+            target: "a".parse().unwrap(),
+            stance: Stance::Restricts,
+            scope: PolicyScope {
+                forbidden_labels: vec!["good-first-issue".into()],
+                ..PolicyScope::default()
+            },
+            requirements: Vec::new(),
+            evidence: vec![Evidence {
+                path: "CONTRIBUTING.md".into(),
+                lines: None,
+                url: "https://github.com/a/.github/blob/abc/CONTRIBUTING.md".into(),
+                excerpt: "No AI on good first issues.".into(),
+            }],
+            note: "no AI on good first issues".into(),
+            marked_by: "agent-a".parse().unwrap(),
+            marked_at: now,
+            expires_at: now + TimeDelta::days(30),
+        })
+        .unwrap();
+
+    let hidden = envelope(&fixture.run(&["--json", "candidates", "--include-claimed"]));
+    assert_eq!(listed(&hidden), ["b/two#4"]);
+    assert_eq!(hidden["data"]["excluded_forbidden_label"], 3);
+    let human = stdout(&fixture.run(&["candidates", "--include-claimed"]));
+    assert!(
+        human.contains("Excluded 3 issues with labels the policy mark forbids for AI"),
+        "{human}"
+    );
+
+    let all = envelope(&fixture.run(&[
+        "--json",
+        "candidates",
+        "--include-claimed",
+        "--include-marked",
+    ]));
+    assert_eq!(listed(&all), ["a/one#1", "a/one#2", "a/one#3", "b/two#4"]);
+    assert_eq!(all["data"]["excluded_forbidden_label"], 0);
+    let third = all["data"]["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["issue"]["issue"] == "a/one#3")
+        .unwrap();
+    assert_eq!(third["forbidden_label"], "Good First Issue");
+    let human = stdout(&fixture.run(&["candidates", "--include-claimed", "--include-marked"]));
+    let line = human
+        .lines()
+        .find(|l| l.contains("a/one#3"))
+        .unwrap_or_else(|| panic!("{human}"));
+    assert!(
+        line.contains("(label `Good First Issue` forbidden for AI by the policy mark)"),
+        "{line}"
+    );
 }

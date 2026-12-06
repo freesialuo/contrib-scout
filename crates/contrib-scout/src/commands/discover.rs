@@ -27,7 +27,8 @@ pub struct DiscoverArgs {
     /// Print the plan and an estimated request count without fetching anything.
     #[arg(long)]
     pub explain: bool,
-    /// Do not exclude repositories marked as banning AI or skip-marked issues.
+    /// Do not exclude repositories marked as banning AI, skip-marked issues, or
+    /// issues with a label the policy mark forbids for AI.
     #[arg(long)]
     pub include_marked: bool,
 }
@@ -48,6 +49,11 @@ pub(crate) fn candidate_line(candidate: &Candidate) -> String {
         if mark.changed_since_mark {
             line.push_str(" [changed since mark]");
         }
+    }
+    if let Some(label) = &candidate.forbidden_label {
+        line.push_str(&format!(
+            "  (label `{label}` forbidden for AI by the policy mark)"
+        ));
     }
     line
 }
@@ -131,6 +137,12 @@ pub fn run(ctx: &mut Context<'_>, args: &DiscoverArgs) -> Result<Report> {
         human.push(format!(
             "Excluded {} skip-marked issues (use --include-marked to show them)",
             result.excluded_skipped
+        ));
+    }
+    if result.excluded_forbidden_label > 0 {
+        human.push(format!(
+            "Excluded {} issues with labels the policy mark forbids for AI (use --include-marked to show them)",
+            result.excluded_forbidden_label
         ));
     }
     let mut by_stage: BTreeMap<String, u32> = BTreeMap::new();

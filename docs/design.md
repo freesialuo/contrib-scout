@@ -179,6 +179,7 @@ struct IssueMark {
 
 - `issue mark <ref> --verdict skip|shortlist [--reason R] --note T [--until D]`：写入或覆盖；`issue unmark <ref>`。每次写入追加历史。
 - `candidates` 和 `discover` 默认排除 `Skip` 的 issue，并在结果里注明"已排除 N 个"；`--include-marked` 可以显示它们。`Shortlist` 的 issue 排序靠前，并附上标记说明。
+- `candidates` 和 `discover` 同样默认排除带有策略标记 `forbidden_labels` 中标签的 issue（仓库标记优先，否则用组织标记；与 `gate start` 用同一套标签比较），在 `excluded_forbidden_label` 里给出数量；`--include-marked` 可以显示它们，并附上 `forbidden_label`。
 - **变化提示（不额外请求）**：索引同步后，如果 issue 的 `updated_at` 或评论数与标记时的快照不同，在提醒里加 `changed_since_mark: true`。被标为 `Skip` 的 issue 仍然默认排除，只在 `--include-marked` 和 `issue show` 里显示这个提示。是否重读由 Agent 决定。
 - 已关闭、已指派、已有 PR 这些情况由索引自动识别，不需要手动标记。
 - `gate start` 遇到被标为 `Skip` 的 issue，给出 `blocked: issue_skipped`，并附上标记原因。Agent 要先 `issue unmark` 才能继续。
