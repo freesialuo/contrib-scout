@@ -108,6 +108,43 @@ impl RawEvent {
     }
 }
 
+/// Upserts one issue mark and appends its `mark` history row, inside `tx`.
+fn upsert_mark(tx: &Transaction<'_>, mark: &IssueMark) -> Result<()> {
+    tx.execute(
+        "INSERT INTO issue_marks (issue_ref, repo, number, verdict, reason, note,
+             seen_updated_at, seen_comments, marked_by, marked_at, expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(issue_ref) DO UPDATE SET repo = excluded.repo,
+             number = excluded.number, verdict = excluded.verdict,
+             reason = excluded.reason, note = excluded.note,
+             seen_updated_at = excluded.seen_updated_at,
+             seen_comments = excluded.seen_comments, marked_by = excluded.marked_by,
+             marked_at = excluded.marked_at, expires_at = excluded.expires_at",
+        params![
+            mark.issue.to_string(),
+            mark.issue.repo.to_string(),
+            i64::try_from(mark.issue.number)?,
+            mark.verdict.as_str(),
+            mark.reason.as_ref().map(SkipReason::as_str),
+            mark.note,
+            mark.seen_updated_at.map(|t| t.timestamp()),
+            mark.seen_comments.map(i64::from),
+            mark.marked_by.as_str(),
+            mark.marked_at.timestamp(),
+            mark.expires_at.map(|t| t.timestamp()),
+        ],
+    )?;
+    history_row(
+        tx,
+        &mark.issue,
+        IssueMarkAction::Mark,
+        Some(mark),
+        &mark.marked_by,
+        mark.marked_at,
+    )?;
+    Ok(())
+}
+
 fn history_row(
     tx: &Transaction<'_>,
     issue: &IssueRef,
@@ -144,41 +181,18 @@ impl Store {
     /// Upserts the mark and appends a `mark` history row in one transaction.
     /// Callers validate first ([`IssueMark::validate`]).
     pub fn put_issue_mark(&mut self, mark: &IssueMark) -> Result<()> {
+        self.put_issue_marks(std::slice::from_ref(mark))
+    }
+
+    /// [`Store::put_issue_mark`] for each mark, in order, in one transaction:
+    /// all are written or none is.
+    pub fn put_issue_marks(&mut self, marks: &[IssueMark]) -> Result<()> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO issue_marks (issue_ref, repo, number, verdict, reason, note,
-                 seen_updated_at, seen_comments, marked_by, marked_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-             ON CONFLICT(issue_ref) DO UPDATE SET repo = excluded.repo,
-                 number = excluded.number, verdict = excluded.verdict,
-                 reason = excluded.reason, note = excluded.note,
-                 seen_updated_at = excluded.seen_updated_at,
-                 seen_comments = excluded.seen_comments, marked_by = excluded.marked_by,
-                 marked_at = excluded.marked_at, expires_at = excluded.expires_at",
-            params![
-                mark.issue.to_string(),
-                mark.issue.repo.to_string(),
-                i64::try_from(mark.issue.number)?,
-                mark.verdict.as_str(),
-                mark.reason.as_ref().map(SkipReason::as_str),
-                mark.note,
-                mark.seen_updated_at.map(|t| t.timestamp()),
-                mark.seen_comments.map(i64::from),
-                mark.marked_by.as_str(),
-                mark.marked_at.timestamp(),
-                mark.expires_at.map(|t| t.timestamp()),
-            ],
-        )?;
-        history_row(
-            &tx,
-            &mark.issue,
-            IssueMarkAction::Mark,
-            Some(mark),
-            &mark.marked_by,
-            mark.marked_at,
-        )?;
+        for mark in marks {
+            upsert_mark(&tx, mark)?;
+        }
         tx.commit()?;
         Ok(())
     }

@@ -303,6 +303,19 @@ pub fn mark_issue(
     agent: &AgentId,
     now: DateTime<Utc>,
 ) -> Result<IssueMark> {
+    let mark = prepare_mark(store, new, agent, now)?;
+    store.put_issue_mark(&mark)?;
+    Ok(mark)
+}
+
+/// The mark [`mark_issue`] would store, snapshotted from the local index and
+/// validated, without writing anything. Never touches the network.
+pub fn prepare_mark(
+    store: &Store,
+    new: NewIssueMark,
+    agent: &AgentId,
+    now: DateTime<Utc>,
+) -> Result<IssueMark> {
     let row = store.issue(&new.issue)?.map(|cached| cached.data);
     let mark = IssueMark {
         issue: new.issue,
@@ -316,7 +329,6 @@ pub fn mark_issue(
         expires_at: new.expires_at,
     };
     mark.validate()?;
-    store.put_issue_mark(&mark)?;
     Ok(mark)
 }
 

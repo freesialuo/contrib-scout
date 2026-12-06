@@ -43,10 +43,13 @@ Issue references (`<ref>`) accept `OWNER/REPO#N` or a GitHub issue URL (`https:/
 |---|---|
 | `issue show <ref>` | Issue body, recent comments, linked PRs, plus the issue mark and repository mark reminders, the local claim and the issue-mark history (`--fresh` ignores the TTL) |
 | `issue mark <ref> --verdict skip\|shortlist [--reason R] --note T [--until D]` | Write or overwrite an issue mark; every write appends history |
+| `issue mark --from <FILE\|->` | Write many issue marks from NDJSON (a file, or stdin with `-`), one object per line: `{"ref", "verdict", "reason"?, "note", "until"?}`; see below |
 | `issue unmark <ref>` | Remove an issue mark |
 | `issue marks [--verdict V] [--repo R] [--active] [--changed]` | List issue marks; `--active` drops expired ones, `--changed` keeps those with `changed_since_mark: true` (a re-triage queue); all filters combine |
 
 Skip reasons: `too_large`, `unclear`, `needs_special_env`, `out_of_scope`, `duplicate`, `maintainer_unresponsive`, `already_addressed`, `other`. Issue marks do not expire unless `--until` is given. When the index sees that a marked issue's `updated_at` or comment count changed since it was marked, the reminder gains `changed_since_mark: true` (no extra request). Closed, assigned, and already-PR'd issues are detected by the index and need no mark.
+
+`issue mark --from` records a whole triage pass in one call. Each non-empty line is checked exactly like one `issue mark` (ref, verdict, reason, non-empty note, `until`; unknown keys are rejected, and so is a ref repeated in the same input) and gets the same `seen_updated_at` / `seen_comments` snapshot and one `mark` history row. It is all or nothing: every line is validated first, then all marks are written in one transaction. If any line is invalid nothing is written and the command fails with `code: "usage"` (exit 2) and `error.details.lines`, a list of `{line, error}` (1-based line numbers). It cannot be combined with `<ref>`, `--verdict`, `--reason`, `--note` or `--until`, and like a single mark it makes no request. `data` is `{written, marks}` (`marks` holds the written marks, the same object as a single mark's `data.mark`); `--ndjson` writes one envelope per mark, then a summary `{written, marks: []}`. Human output: `Marked N issues (S skip, L shortlist)`. One policy reminder per repository.
 
 `issue show` also reports what the local database knows, without extra requests:
 

@@ -54,6 +54,20 @@ pub enum ScoutError {
     },
     /// A requested local record does not exist.
     NotFound { what: String },
+    /// Some input records are invalid (`issue mark --from`). A usage error
+    /// (code `usage`, exit 2) whose `details.lines` lists each `{line, error}`.
+    InvalidLines {
+        message: String,
+        lines: Vec<LineError>,
+    },
+}
+
+/// One invalid input record of [`ScoutError::InvalidLines`]: its 1-based line
+/// number and why it was rejected.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct LineError {
+    pub line: usize,
+    pub error: String,
 }
 
 impl ScoutError {
@@ -61,7 +75,7 @@ impl ScoutError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::NotImplemented { .. } => "not_implemented",
-            Self::Usage(_) => "usage",
+            Self::Usage(_) | Self::InvalidLines { .. } => "usage",
             Self::BudgetExhausted { .. } => "budget_exhausted",
             Self::QuotaReserved { .. } => "quota_reserved",
             Self::WindowLimit { .. } => "window_limit",
@@ -75,7 +89,7 @@ impl ScoutError {
     /// Process exit code (§10): `2` for usage errors, `1` for everything else.
     pub fn exit_code(&self) -> u8 {
         match self {
-            Self::Usage(_) => 2,
+            Self::Usage(_) | Self::InvalidLines { .. } => 2,
             _ => 1,
         }
     }
@@ -105,6 +119,7 @@ impl ScoutError {
                 limit,
             } => json!({ "resource": resource, "window": window, "limit": limit }),
             Self::LiveRequired { what } | Self::NotFound { what } => json!({ "what": what }),
+            Self::InvalidLines { lines, .. } => json!({ "lines": lines }),
             Self::HttpStatus {
                 status,
                 url,
@@ -150,7 +165,9 @@ impl ScoutError {
             Self::NotImplemented { .. } => {
                 "this command is not available in this version; do not retry"
             }
-            Self::Usage(_) => "fix the arguments (see --help); retrying unchanged fails the same way",
+            Self::Usage(_) | Self::InvalidLines { .. } => {
+                "fix the arguments (see --help); retrying unchanged fails the same way"
+            }
             Self::BudgetExhausted { .. } => {
                 "continue from cache with --offline (gates still need live data), or rerun once with a higher --max-requests; do not raise it repeatedly"
             }
@@ -230,7 +247,7 @@ impl fmt::Display for ScoutError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotImplemented { feature } => write!(f, "{feature} is not implemented yet"),
-            Self::Usage(message) => f.write_str(message),
+            Self::Usage(message) | Self::InvalidLines { message, .. } => f.write_str(message),
             Self::BudgetExhausted { limit } => {
                 write!(f, "request budget exhausted ({limit} requests)")
             }

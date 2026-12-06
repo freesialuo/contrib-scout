@@ -6,18 +6,21 @@ use anyhow::Result;
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use clap::Subcommand;
 use contrib_scout_core::config::parse_duration;
+use contrib_scout_core::error::LineError;
 use contrib_scout_core::index::GitHubIndexer;
 use contrib_scout_core::issue_marks::{
-    issue_reminders, mark_issue, IssueMarkAction, IssueMarkEvent, IssueMarkFilter, IssueMarkStatus,
-    IssueVerdict, NewIssueMark, SkipReason,
+    issue_reminders, mark_issue, prepare_mark, IssueMark, IssueMarkAction, IssueMarkEvent,
+    IssueMarkFilter, IssueMarkStatus, IssueVerdict, NewIssueMark, SkipReason,
 };
 use contrib_scout_core::models::{AgentId, Claim, IssueDetail};
 use contrib_scout_core::policy::reminder_for;
 use contrib_scout_core::store::Store;
 use contrib_scout_core::{IssueRef, RepoName, ScoutError};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
 
 #[derive(Subcommand, Debug)]
@@ -30,24 +33,34 @@ pub enum IssueCommand {
         reference: IssueRef,
     },
     /// Record your verdict on an issue so later agents need not re-read it (local only).
+    /// With --from, record a whole triage pass at once.
     Mark {
         /// owner/repo#N or an issue URL
-        #[arg(value_name = "REF")]
-        reference: IssueRef,
+        #[arg(value_name = "REF", required_unless_present = "from")]
+        reference: Option<IssueRef>,
         /// skip (do not consider) or shortlist (worth doing)
-        #[arg(long)]
-        verdict: IssueVerdict,
+        #[arg(long, required_unless_present = "from")]
+        verdict: Option<IssueVerdict>,
         /// Required for skip: too_large, unclear, needs_special_env, out_of_scope,
         /// duplicate, maintainer_unresponsive, already_addressed, other
         #[arg(long)]
         reason: Option<SkipReason>,
         /// One sentence shown verbatim in reminders.
-        #[arg(long)]
-        note: String,
+        #[arg(long, required_unless_present = "from")]
+        note: Option<String>,
         /// Expiry: a date (YYYY-MM-DD), an RFC 3339 time, or a duration such as 30d.
         /// Default: never expires.
         #[arg(long, value_name = "D")]
         until: Option<String>,
+        /// Read many marks as NDJSON from FILE (or stdin with -), one object per
+        /// line: {"ref", "verdict", "reason"?, "note", "until"?}. All or nothing:
+        /// any invalid line writes no mark.
+        #[arg(
+            long,
+            value_name = "FILE|-",
+            conflicts_with_all = ["reference", "verdict", "reason", "note", "until"]
+        )]
+        from: Option<PathBuf>,
     },
     /// Remove an issue mark.
     Unmark {
@@ -77,11 +90,15 @@ pub fn run(ctx: &mut Context<'_>, command: &IssueCommand) -> Result<Report> {
     match command {
         IssueCommand::Show { reference } => show(ctx, reference),
         IssueCommand::Mark {
-            reference,
-            verdict,
+            from: Some(from), ..
+        } => mark_batch(ctx, from),
+        IssueCommand::Mark {
+            reference: Some(reference),
+            verdict: Some(verdict),
             reason,
-            note,
+            note: Some(note),
             until,
+            from: None,
         } => {
             let expires_at = until
                 .as_deref()
@@ -96,6 +113,10 @@ pub fn run(ctx: &mut Context<'_>, command: &IssueCommand) -> Result<Report> {
             };
             mark(ctx, new)
         }
+        IssueCommand::Mark { .. } => Err(ScoutError::Usage(
+            "issue mark needs REF, --verdict and --note, or --from".into(),
+        )
+        .into()),
         IssueCommand::Unmark { reference } => unmark(ctx, reference),
         IssueCommand::Marks {
             verdict,
@@ -415,6 +436,162 @@ fn mark(ctx: &mut Context<'_>, new: NewIssueMark) -> Result<Report> {
     add_reminders(&mut report, &store, &issue, ctx.now)?;
     report.human = lines;
     Ok(report)
+}
+
+/// One `issue mark --from` NDJSON line; every field is checked as the
+/// matching `issue mark` argument is.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MarkLine {
+    #[serde(rename = "ref")]
+    reference: String,
+    verdict: String,
+    #[serde(default)]
+    reason: Option<String>,
+    note: String,
+    #[serde(default)]
+    until: Option<String>,
+}
+
+/// `issue mark --from`: validates and snapshots every line exactly as a
+/// single `issue mark` would, then writes all marks (one history row each)
+/// in one transaction. Any invalid line fails the whole batch with
+/// `details.lines` and writes nothing. Zero requests.
+fn mark_batch(ctx: &mut Context<'_>, from: &Path) -> Result<Report> {
+    let agent = ctx.agent()?;
+    let input = read_from(from)?;
+    let mut store = ctx.open_store()?;
+    let mut marks: Vec<(usize, IssueMark)> = Vec::new();
+    let mut errors = Vec::new();
+    let mut seen = std::collections::HashMap::new();
+    for (index, text) in input.lines().enumerate() {
+        let line = index + 1;
+        if text.trim().is_empty() {
+            continue;
+        }
+        let mark = parse_mark_line(text, ctx.now).and_then(|new| {
+            if i64::try_from(new.issue.number).is_err() {
+                return Err(ScoutError::Usage(format!(
+                    "issue number {} is out of range",
+                    new.issue.number
+                ))
+                .into());
+            }
+            // The store keys marks on `issue_ref COLLATE NOCASE` (ASCII), so
+            // `O/R#2` and `o/r#2` are the same mark.
+            match seen.insert(new.issue.to_string().to_ascii_lowercase(), line) {
+                Some(first) => Err(ScoutError::Usage(format!(
+                    "{} is already marked on line {first}",
+                    new.issue
+                ))
+                .into()),
+                None => prepare_mark(&store, new, &agent, ctx.now),
+            }
+        });
+        match mark {
+            Ok(mark) => marks.push((line, mark)),
+            Err(error) if is_usage(&error) => errors.push(LineError {
+                line,
+                error: format!("{error:#}"),
+            }),
+            Err(error) => return Err(error),
+        }
+    }
+    if !errors.is_empty() {
+        let listed: Vec<String> = errors
+            .iter()
+            .map(|e| format!("line {}: {}", e.line, e.error))
+            .collect();
+        return Err(ScoutError::InvalidLines {
+            message: format!(
+                "{} invalid --from line(s); no mark was written ({})",
+                errors.len(),
+                listed.join("; ")
+            ),
+            lines: errors,
+        }
+        .into());
+    }
+    if marks.is_empty() {
+        return Err(ScoutError::Usage("--from has no marks (no non-empty lines)".into()).into());
+    }
+    let marks: Vec<IssueMark> = marks.into_iter().map(|(_, mark)| mark).collect();
+    store.put_issue_marks(&marks)?;
+
+    let skip = marks
+        .iter()
+        .filter(|mark| mark.verdict == IssueVerdict::Skip)
+        .count();
+    let mut lines = vec![format!(
+        "Marked {} issues ({skip} skip, {} shortlist)",
+        marks.len(),
+        marks.len() - skip
+    )];
+    let unindexed = marks
+        .iter()
+        .filter(|mark| mark.seen_updated_at.is_none())
+        .count();
+    if unindexed > 0 {
+        lines.push(format!(
+            "{unindexed} of them are not in the local index; no snapshot was taken (run `contrib-scout sync` to index them)."
+        ));
+    }
+    let mut report =
+        Report::new(json!({ "written": marks.len(), "marks": marks })).records("marks");
+    // One reminder per repository, compared case-insensitively as the store does.
+    let repos: std::collections::BTreeMap<String, &RepoName> = marks
+        .iter()
+        .map(|mark| {
+            (
+                mark.issue.repo.to_string().to_ascii_lowercase(),
+                &mark.issue.repo,
+            )
+        })
+        .collect();
+    for repo in repos.into_values() {
+        let policy = store.effective_mark(repo)?;
+        report
+            .meta
+            .remind(reminder_for(repo, policy.as_ref(), ctx.now));
+    }
+    report.human = lines;
+    Ok(report)
+}
+
+/// The whole `--from` input: a file, or stdin for `-`.
+fn read_from(from: &Path) -> Result<String> {
+    let mut input = String::new();
+    let read = if from == Path::new("-") {
+        std::io::stdin().read_to_string(&mut input).map(|_| ())
+    } else {
+        std::fs::read_to_string(from).map(|text| input = text)
+    };
+    read.map_err(|error| {
+        ScoutError::Usage(format!("cannot read --from {}: {error}", from.display()))
+    })?;
+    Ok(input)
+}
+
+/// One NDJSON line as the [`NewIssueMark`] the single-mark flags would build.
+fn parse_mark_line(text: &str, now: DateTime<Utc>) -> Result<NewIssueMark> {
+    let line: MarkLine = serde_json::from_str(text)
+        .map_err(|error| ScoutError::Usage(format!("not a mark object: {error}")))?;
+    Ok(NewIssueMark {
+        issue: line.reference.parse()?,
+        verdict: line.verdict.parse()?,
+        reason: line.reason.as_deref().map(str::parse).transpose()?,
+        note: line.note,
+        expires_at: line
+            .until
+            .as_deref()
+            .map(|until| parse_until(until, now))
+            .transpose()?,
+    })
+}
+
+/// A caller mistake (exit 2: a usage or parse error) rather than a failure.
+fn is_usage(error: &anyhow::Error) -> bool {
+    contrib_scout_core::envelope::ErrorInfo::from_error(error).exit_code == 2
 }
 
 fn unmark(ctx: &mut Context<'_>, issue: &IssueRef) -> Result<Report> {
