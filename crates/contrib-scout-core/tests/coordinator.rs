@@ -417,3 +417,72 @@ fn claims_acquire_renew_conflict_expire_release() {
         .release_claim(&issue, &agent("agent-a"), later + TimeDelta::hours(100))
         .unwrap());
 }
+
+/// The per-minute and per-hour windows count every resource, so a refusal
+/// says so (`resource: "all"`, `scope: "all_resources"`) and reports how
+/// many requests filled it; the search window counts search only.
+#[test]
+fn window_limit_details_say_what_the_window_counts() {
+    let now = Utc::now();
+    let mut store = Store::memory().unwrap();
+    for resource in [Resource::Graphql, Resource::Search, Resource::Core] {
+        store.log_request(resource, None, Some(200), now).unwrap();
+    }
+    let full_minute = WindowLimits {
+        per_minute: 3,
+        per_hour: 100,
+        search_per_minute: 100,
+    };
+    let error = store
+        .reserve_requests(Resource::Core, 1, None, 0, full_minute, now)
+        .unwrap_err();
+    let scout = ScoutError::find(&error).unwrap();
+    assert_eq!(
+        scout.details().unwrap(),
+        serde_json::json!({
+            "resource": "all",
+            "scope": "all_resources",
+            "window": "minute",
+            "limit": 3,
+            "used": 3,
+        })
+    );
+    assert!(scout.to_string().contains("all resources"), "{scout}");
+    assert!(!scout.to_string().contains("core"), "{scout}");
+    assert_eq!(scout.retry_after(now), Some(60));
+
+    let full_hour = WindowLimits {
+        per_minute: 100,
+        per_hour: 3,
+        search_per_minute: 100,
+    };
+    let error = store
+        .reserve_requests(Resource::Graphql, 1, None, 0, full_hour, now)
+        .unwrap_err();
+    let details = ScoutError::find(&error).unwrap().details().unwrap();
+    assert_eq!(details["resource"], "all");
+    assert_eq!(details["scope"], "all_resources");
+    assert_eq!(details["window"], "hour");
+    assert_eq!(details["used"], 3);
+
+    let full_search = WindowLimits {
+        per_minute: 100,
+        per_hour: 100,
+        search_per_minute: 1,
+    };
+    let error = store
+        .reserve_requests(Resource::Search, 1, None, 0, full_search, now)
+        .unwrap_err();
+    let scout = ScoutError::find(&error).unwrap();
+    assert_eq!(
+        scout.details().unwrap(),
+        serde_json::json!({
+            "resource": "search",
+            "scope": "search",
+            "window": "minute",
+            "limit": 1,
+            "used": 1,
+        })
+    );
+    assert!(scout.to_string().contains("search"), "{scout}");
+}

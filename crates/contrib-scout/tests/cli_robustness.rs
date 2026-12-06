@@ -177,3 +177,174 @@ fn candidates_min_score_must_be_finite_and_in_range() {
         assert!(output.status.success(), "{value}: {output:?}");
     }
 }
+
+/// Issue numbers above `i64::MAX` (the store's integer range) are rejected
+/// where the reference is parsed, as a usage error, by every command that
+/// takes one; `i64::MAX` itself is still accepted.
+#[test]
+fn issue_numbers_beyond_the_store_range_are_usage_errors() {
+    let fixture = Fixture::new("number-range");
+    for number in ["9223372036854775808", "18446744073709551615"] {
+        let reference = format!("o/r#{number}");
+        let url = format!("https://github.com/o/r/issues/{number}");
+        let mark = [
+            "issue",
+            "mark",
+            &reference,
+            "--verdict",
+            "shortlist",
+            "--note",
+            "n",
+        ];
+        let commands: [&[&str]; 9] = [
+            &mark,
+            &[
+                "issue",
+                "mark",
+                &url,
+                "--verdict",
+                "shortlist",
+                "--note",
+                "n",
+            ],
+            &["issue", "unmark", &reference],
+            &["--offline", "issue", "show", &reference],
+            &["gate", "start", &reference],
+            &["gate", "pr", &reference],
+            &["gate", "log", &reference],
+            &["claim", "renew", &reference],
+            &[
+                "claim",
+                "submit",
+                &reference,
+                "--pr",
+                "https://github.com/o/r/pull/1",
+            ],
+        ];
+        for args in commands {
+            let mut full = vec!["--json", "--agent", "a"];
+            full.extend_from_slice(args);
+            let envelope = usage_envelope(&fixture.run(&full));
+            assert!(
+                envelope["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("9223372036854775807"),
+                "{args:?}: {envelope}"
+            );
+        }
+    }
+    let output = fixture.run(&[
+        "--json",
+        "--agent",
+        "a",
+        "issue",
+        "mark",
+        "o/r#9223372036854775807",
+        "--verdict",
+        "shortlist",
+        "--note",
+        "n",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+}
+
+/// Notes are capped at 2000 characters (not bytes) when written: a single
+/// issue mark, each `--from` line, `policy set` and `policy confirm --note`.
+/// A longer note already in the database still reads back.
+#[test]
+fn notes_over_2000_characters_are_refused_on_write_only() {
+    use contrib_scout_core::issue_marks::{IssueMark, IssueVerdict};
+    let fixture = Fixture::new("note-cap");
+    let at_limit = "é".repeat(2000);
+    let over = "é".repeat(2001);
+    let mark = |note: &str| {
+        fixture.run(&[
+            "--json",
+            "--agent",
+            "a",
+            "issue",
+            "mark",
+            "o/r#1",
+            "--verdict",
+            "shortlist",
+            "--note",
+            note,
+        ])
+    };
+    let envelope = usage_envelope(&mark(&over));
+    let message = envelope["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("2001") && message.contains("2000"),
+        "{message}"
+    );
+    let output = mark(&format!("  {at_limit}  "));
+    assert!(output.status.success(), "{output:?}");
+
+    let path = fixture.root.join("marks.ndjson");
+    let line = |n: u32, note: &str| {
+        serde_json::json!({"ref": format!("o/r#{n}"), "verdict": "shortlist", "note": note})
+            .to_string()
+    };
+    fs::write(
+        &path,
+        format!("{}\n{}\n", line(2, "Short."), line(3, &over)),
+    )
+    .unwrap();
+    let path = path.to_string_lossy().into_owned();
+    let envelope =
+        usage_envelope(&fixture.run(&["--json", "--agent", "a", "issue", "mark", "--from", &path]));
+    let lines = envelope["error"]["details"]["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 1, "{envelope}");
+    assert_eq!(lines[0]["line"], 2, "{envelope}");
+    assert!(
+        lines[0]["error"].as_str().unwrap().contains("2000"),
+        "{envelope}"
+    );
+
+    let policy_set = fixture.run(&[
+        "--json",
+        "--agent",
+        "a",
+        "policy",
+        "set",
+        "o/r",
+        "--stance",
+        "bans",
+        "--evidence",
+        "AI_POLICY.md",
+        "--note",
+        &over,
+    ]);
+    let confirm = fixture.run(&[
+        "--json", "--agent", "a", "policy", "confirm", "o/r", "--note", &over,
+    ]);
+    for output in [policy_set, confirm] {
+        let envelope = usage_envelope(&output);
+        let message = envelope["error"]["message"].as_str().unwrap();
+        assert!(message.contains("2000"), "{envelope}");
+    }
+
+    // A note stored before the cap existed keeps working everywhere it is read.
+    let long = "x".repeat(5000);
+    let mut store = contrib_scout_core::store::Store::open(fixture.root.join("scout.db")).unwrap();
+    store
+        .put_issue_mark(&IssueMark {
+            issue: "o/r#4".parse().unwrap(),
+            verdict: IssueVerdict::Shortlist,
+            reason: None,
+            note: long.clone(),
+            seen_updated_at: None,
+            seen_comments: None,
+            marked_by: "old-agent".parse().unwrap(),
+            marked_at: chrono::Utc::now(),
+            expires_at: None,
+        })
+        .unwrap();
+    drop(store);
+    for args in [&["--json", "issue", "marks"][..], &["--json", "status"]] {
+        let output = fixture.run(args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert!(stdout(&output).contains(&long), "{args:?}");
+    }
+}

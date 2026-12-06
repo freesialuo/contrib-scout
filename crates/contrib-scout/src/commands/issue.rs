@@ -483,13 +483,6 @@ fn mark_batch(ctx: &mut Context<'_>, from: &Path) -> Result<Report> {
             continue;
         }
         let mark = parse_mark_line(text, ctx.now).and_then(|new| {
-            if i64::try_from(new.issue.number).is_err() {
-                return Err(ScoutError::Usage(format!(
-                    "issue number {} is out of range",
-                    new.issue.number
-                ))
-                .into());
-            }
             // The store keys marks on `issue_ref COLLATE NOCASE` (ASCII), so
             // `O/R#2` and `o/r#2` are the same mark.
             match seen.insert(new.issue.to_string().to_ascii_lowercase(), line) {

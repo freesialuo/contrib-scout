@@ -7,6 +7,7 @@
 use crate::coordinator::Resource;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::json;
+use std::borrow::Cow;
 use std::fmt;
 
 pub type Result<T, E = anyhow::Error> = std::result::Result<T, E>;
@@ -28,9 +29,13 @@ pub enum ScoutError {
     },
     /// The global, all-agent request window (per minute / per hour) is full (§9).
     WindowLimit {
-        resource: Resource,
+        /// The one resource the window counts, or `None` for the per-minute
+        /// and per-hour windows, which count requests of every resource.
+        scope: Option<Resource>,
         window: &'static str,
         limit: u32,
+        /// Requests already in the window when the reservation was refused.
+        used: u32,
     },
     /// A live read was required but the mode forbids the network (e.g. `--offline` on a gate, §4).
     LiveRequired { what: String },
@@ -60,6 +65,15 @@ pub enum ScoutError {
         message: String,
         lines: Vec<LineError>,
     },
+    /// The configuration file cannot be used: it is not valid TOML, has an
+    /// unknown key, or has an invalid value. Every command that reads the
+    /// configuration fails with it until the file is fixed.
+    ConfigInvalid {
+        path: String,
+        /// The offending key; `None` when the file is not valid TOML.
+        key: Option<String>,
+        reason: String,
+    },
 }
 
 /// One invalid input record of [`ScoutError::InvalidLines`]: its 1-based line
@@ -83,6 +97,7 @@ impl ScoutError {
             Self::NetworkUnavailable { .. } => "network_unavailable",
             Self::HttpStatus { .. } => "http_status",
             Self::NotFound { .. } => "not_found",
+            Self::ConfigInvalid { .. } => "config_invalid",
         }
     }
 
@@ -113,11 +128,20 @@ impl ScoutError {
                 "reserve": reserve,
                 "reset_at": reset_at,
             }),
+            // `resource` predates `scope` and is kept for older readers: it
+            // is `all` for the windows that count every resource.
             Self::WindowLimit {
-                resource,
+                scope,
                 window,
                 limit,
-            } => json!({ "resource": resource, "window": window, "limit": limit }),
+                used,
+            } => json!({
+                "resource": scope.map_or("all", Resource::as_str),
+                "scope": scope.map_or("all_resources", Resource::as_str),
+                "window": window,
+                "limit": limit,
+                "used": used,
+            }),
             Self::LiveRequired { what } | Self::NotFound { what } => json!({ "what": what }),
             Self::InvalidLines { lines, .. } => json!({ "lines": lines }),
             Self::HttpStatus {
@@ -125,6 +149,7 @@ impl ScoutError {
                 url,
                 retry_at,
             } => json!({ "status": status, "url": url, "retry_at": retry_at }),
+            Self::ConfigInvalid { path, key, .. } => json!({ "path": path, "key": key }),
         };
         Some(details)
     }
@@ -159,9 +184,19 @@ impl ScoutError {
         }
     }
 
-    /// A fixed, code-specific next step for agents and humans.
-    pub fn hint(&self) -> &'static str {
-        match self {
+    /// A code-specific next step for agents and humans: fixed per code, except
+    /// that `config_invalid` names the file and the key to fix.
+    pub fn hint(&self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
+            Self::ConfigInvalid { path, key, .. } => {
+                let what = match key {
+                    Some(key) => format!("fix or remove the key `{key}`"),
+                    None => "make it valid TOML".to_owned(),
+                };
+                return Cow::Owned(format!(
+                    "edit {path}: {what} (or point --config / CONTRIB_SCOUT_CONFIG at another file); every command that reads the configuration fails the same way until then"
+                ));
+            }
             Self::NotImplemented { .. } => {
                 "this command is not available in this version; do not retry"
             }
@@ -208,15 +243,15 @@ impl ScoutError {
             Self::NotFound { .. } => {
                 "check the reference; for data missing from the cache, run the live command (without --offline) first; for a missing claim or mark, create it first (gate start, policy set)"
             }
-        }
+        })
     }
 
     /// [`ScoutError::hint`] for a failed live gate (`gate start` / `gate pr`).
     /// Gates refuse `--offline` and never use the cache, so the hints that
     /// offer it (budget, quota, window, a rate limit with a known pause) say
     /// to wait and retry the gate instead; every other hint is unchanged.
-    pub fn gate_hint(&self) -> &'static str {
-        match self {
+    pub fn gate_hint(&self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
             Self::BudgetExhausted { .. } => {
                 "rerun the gate once with a higher --max-requests; do not raise it repeatedly (gates need live data and never use the cache)"
             }
@@ -233,8 +268,8 @@ impl ScoutError {
             } => {
                 "rate limited by GitHub (a pause shared by all agents); wait retry_after_secs, then retry the gate once (gates need live data and never use the cache)"
             }
-            _ => self.hint(),
-        }
+            _ => return self.hint(),
+        })
     }
 
     /// The first `ScoutError` in an error chain, if any.
@@ -267,13 +302,20 @@ impl fmt::Display for ScoutError {
                 Ok(())
             }
             Self::WindowLimit {
-                resource,
+                scope,
                 window,
                 limit,
-            } => write!(
-                f,
-                "shared {resource} window limit reached ({limit} requests per {window})"
-            ),
+                used,
+            } => match scope {
+                None => write!(
+                    f,
+                    "shared request window limit reached: {used} of {limit} requests per {window}, counted across all resources and agents"
+                ),
+                Some(resource) => write!(
+                    f,
+                    "shared {resource} window limit reached: {used} of {limit} {resource} requests per {window}, counted across all agents"
+                ),
+            },
             Self::LiveRequired { what } => {
                 write!(f, "{what} requires live GitHub data; remove --offline")
             }
@@ -290,6 +332,9 @@ impl fmt::Display for ScoutError {
                 Ok(())
             }
             Self::NotFound { what } => write!(f, "{what} not found"),
+            Self::ConfigInvalid { path, reason, .. } => {
+                write!(f, "invalid config file {path}: {reason}")
+            }
         }
     }
 }

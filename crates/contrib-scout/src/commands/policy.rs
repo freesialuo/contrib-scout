@@ -7,7 +7,8 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand};
 use contrib_scout_core::models::{
-    Evidence, EvidenceSpec, PolicyFile, PolicyMark, PolicyScope, Requirement, ScopeSetting, Stance,
+    note_too_long, Evidence, EvidenceSpec, PolicyFile, PolicyMark, PolicyScope, Requirement,
+    ScopeSetting, Stance,
 };
 use contrib_scout_core::policy::files::{parse_pinned_url, policy_sources, Listing};
 use contrib_scout_core::policy::{
@@ -319,6 +320,10 @@ fn mark_lines(mark: &PolicyMark, now: DateTime<Utc>) -> Vec<String> {
 
 fn set(ctx: &mut Context<'_>, args: &PolicySetArgs) -> Result<Report> {
     let agent = ctx.agent()?;
+    // Checked before the evidence is resolved, which may make requests.
+    if let Some(message) = note_too_long(&args.note) {
+        return Err(usage(message));
+    }
     let services = ctx.services()?;
     let mut resolver = EvidenceResolver {
         services: &services,
@@ -746,6 +751,10 @@ fn confirm(ctx: &mut Context<'_>, args: &PolicyConfirmArgs) -> Result<Report> {
             what: "policy confirm".into(),
         }
         .into());
+    }
+    // Only a replacement note is checked; a stored note is kept as it is.
+    if let Some(message) = args.note.as_deref().and_then(note_too_long) {
+        return Err(usage(message));
     }
     let services = ctx.services()?;
     let confirmed = confirm_mark(

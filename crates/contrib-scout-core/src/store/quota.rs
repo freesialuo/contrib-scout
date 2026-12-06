@@ -349,23 +349,26 @@ impl Store {
         };
         let minute_ago = now - TimeDelta::minutes(1);
         let hour_ago = now - TimeDelta::hours(1);
+        // (window, the one resource it counts or `None` for all, limit, used)
         let mut checks = vec![
-            ("minute", windows.per_minute, count(minute_ago, None)?),
-            ("hour", windows.per_hour, count(hour_ago, None)?),
+            ("minute", None, windows.per_minute, count(minute_ago, None)?),
+            ("hour", None, windows.per_hour, count(hour_ago, None)?),
         ];
         if resource == Resource::Search {
             checks.push((
                 "minute",
+                Some(Resource::Search),
                 windows.search_per_minute,
                 count(minute_ago, Some(Resource::Search))?,
             ));
         }
-        for (window, limit, used) in checks {
+        for (window, scope, limit, used) in checks {
             if used.saturating_add(n) > limit {
                 return Err(ScoutError::WindowLimit {
-                    resource,
+                    scope,
                     window,
                     limit,
+                    used,
                 }
                 .into());
             }

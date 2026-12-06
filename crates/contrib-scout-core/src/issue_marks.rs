@@ -178,10 +178,15 @@ pub struct IssueMark {
 }
 
 impl IssueMark {
-    /// Format checks only; the CLI never judges the verdict itself.
+    /// Format checks only; the CLI never judges the verdict itself. Run on
+    /// a mark being written (the note length limit is not applied to stored
+    /// marks).
     pub fn validate(&self) -> Result<(), ScoutError> {
         if self.note.trim().is_empty() {
             return Err(ScoutError::Usage("an issue mark needs a --note".into()));
+        }
+        if let Some(message) = crate::models::note_too_long(&self.note) {
+            return Err(ScoutError::Usage(message));
         }
         match (self.verdict, &self.reason) {
             (IssueVerdict::Skip, None) => Err(ScoutError::Usage(format!(

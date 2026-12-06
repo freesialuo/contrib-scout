@@ -36,6 +36,21 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
+/// The longest note (issue mark or policy mark) accepted when one is written,
+/// in characters after trimming. Notes already stored are never re-checked.
+pub const MAX_NOTE_CHARS: usize = 2000;
+
+/// The usage message for a note being written that is longer than
+/// [`MAX_NOTE_CHARS`]; `None` when it fits.
+pub fn note_too_long(note: &str) -> Option<String> {
+    let chars = note.trim().chars().count();
+    (chars > MAX_NOTE_CHARS).then(|| {
+        format!(
+            "the note has {chars} characters, more than the limit of {MAX_NOTE_CHARS}; write one precise sentence"
+        )
+    })
+}
+
 /// Defines a string-valued enum with a forward-compatible `Unknown(String)`
 /// variant: strict `FromStr` (accepts `-` for `_`, any case), lenient serde.
 macro_rules! open_enum {
@@ -298,14 +313,19 @@ impl IssueRef {
     }
 }
 
+/// A positive decimal issue number, at most `i64::MAX`: the store keeps
+/// numbers as SQLite integers, so a larger one could never be stored.
 fn parse_issue_number(input: &str, value: &str) -> Result<u64, ParseError> {
+    let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+    let invalid = |reason: String| Err(ParseError::new("issue reference", input, reason));
+    if !digits {
+        return invalid("the issue number must be a positive integer".into());
+    }
     match value.parse::<u64>() {
-        Ok(number) if number > 0 && value.bytes().all(|b| b.is_ascii_digit()) => Ok(number),
-        _ => Err(ParseError::new(
-            "issue reference",
-            input,
-            "the issue number must be a positive integer",
-        )),
+        Ok(0) => invalid("the issue number must be a positive integer".into()),
+        Ok(number) if i64::try_from(number).is_ok() => Ok(number),
+        // All digits, so the only other failure is overflow.
+        _ => invalid(format!("the issue number must be at most {}", i64::MAX)),
     }
 }
 

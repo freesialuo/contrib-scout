@@ -123,11 +123,33 @@ fn error_details_per_variant() {
         ),
         (
             ScoutError::WindowLimit {
-                resource: Resource::Search,
+                scope: Some(Resource::Search),
                 window: "minute",
                 limit: 30,
+                used: 30,
             },
-            Some(json!({"resource": "search", "window": "minute", "limit": 30})),
+            Some(json!({
+                "resource": "search",
+                "scope": "search",
+                "window": "minute",
+                "limit": 30,
+                "used": 30,
+            })),
+        ),
+        (
+            ScoutError::WindowLimit {
+                scope: None,
+                window: "hour",
+                limit: 1500,
+                used: 1499,
+            },
+            Some(json!({
+                "resource": "all",
+                "scope": "all_resources",
+                "window": "hour",
+                "limit": 1500,
+                "used": 1499,
+            })),
         ),
         (
             ScoutError::LiveRequired {
@@ -235,9 +257,10 @@ fn gate_hints_never_suggest_offline() {
             reset_at: later,
         },
         ScoutError::WindowLimit {
-            resource: Resource::Core,
+            scope: None,
             window: "minute",
             limit: 1,
+            used: 1,
         },
         ScoutError::HttpStatus {
             status: 429,
@@ -283,7 +306,10 @@ fn gate_hints_never_suggest_offline() {
     let now = at("2026-11-25T12:00:00Z");
     let general = ErrorInfo::from_error_at(&error, now);
     let gate = general.clone().for_gate(&error);
-    assert_eq!(gate.hint.as_deref(), Some(cache_offers[1].gate_hint()));
+    assert_eq!(
+        gate.hint.as_deref(),
+        Some(cache_offers[1].gate_hint().as_ref())
+    );
     assert_eq!(
         (
             gate.code,
@@ -368,9 +394,10 @@ fn error_retry_after() {
     );
     assert_eq!(quota(None).retry_after(now), None);
     let window = |window| ScoutError::WindowLimit {
-        resource: Resource::Core,
+        scope: None,
         window,
         limit: 1,
+        used: 1,
     };
     assert_eq!(window("minute").retry_after(now), Some(60));
     assert_eq!(window("hour").retry_after(now), Some(3600));

@@ -283,3 +283,96 @@ fn config_list_fails_on_an_invalid_config_like_config_get() {
         );
     }
 }
+
+/// Every command that loads the config fails the same way on an invalid
+/// file: `config_invalid` (exit 1), with the file and the offending key in
+/// `details` and in the hint. Unknown keys stay an error.
+#[test]
+fn an_invalid_config_fails_with_config_invalid_naming_the_file_and_key() {
+    let fixture = Fixture::new("config-invalid");
+    let path = fixture.root.join("config.toml");
+    let path = path.to_string_lossy();
+    let commands: [&[&str]; 10] = [
+        &["issue", "inbox"],
+        &["candidates"],
+        &["claim", "list"],
+        &["quota"],
+        &["config", "list"],
+        &["config", "get", "claim_lease"],
+        &["config", "set", "gate_comments", "5"],
+        &["--offline", "issue", "show", "o/r#1"],
+        &["--offline", "sync", "o/r"],
+        &["--offline", "discover", "--lang", "rust"],
+    ];
+    let cases = [
+        ("future_key = 1\n", Some("future_key")),
+        ("claim_lease = \"banana\"\n", Some("claim_lease")),
+        ("max_requests = \"many\"\n", Some("max_requests")),
+        ("window_per_hour = 0\n", Some("window_per_hour")),
+        ("not = [valid", None),
+    ];
+    for (contents, key) in cases {
+        fixture.write_config(contents);
+        for args in commands {
+            let mut full = vec!["--json", "--agent", "a"];
+            full.extend_from_slice(args);
+            let output = fixture.run(&full);
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{contents} {args:?}: {output:?}"
+            );
+            let error = &envelope(&output)["error"];
+            assert_eq!(
+                error["code"], "config_invalid",
+                "{contents} {args:?}: {error}"
+            );
+            assert_eq!(error["details"]["path"], path.as_ref(), "{error}");
+            assert_eq!(error["details"]["key"], json!(key), "{error}");
+            let hint = error["hint"].as_str().unwrap();
+            assert!(hint.contains(path.as_ref()), "{hint}");
+            if let Some(key) = key {
+                assert!(hint.contains(key), "{hint}");
+                assert!(error["message"].as_str().unwrap().contains(key), "{error}");
+            }
+        }
+        // The file is left as it was.
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("config.toml")).unwrap(),
+            contents
+        );
+        // Local reads that fall back to defaults keep working.
+        let status = fixture.run(&["--json", "status"]);
+        assert!(status.status.success(), "{contents}: {status:?}");
+    }
+
+    // `config set` can still repair the key that is invalid.
+    fixture.write_config("claim_lease = \"banana\"\n");
+    let output = fixture.run(&["--json", "config", "set", "claim_lease", "2d"]);
+    assert!(output.status.success(), "{output:?}");
+    let output = fixture.run(&["--json", "config", "get", "claim_lease"]);
+    assert_eq!(envelope(&output)["data"]["value"], "2d", "{output:?}");
+
+    // With two invalid values, fixing one names the other one, and a fix
+    // for each in turn repairs the file.
+    let contents = "max_requests = 0\napi_burst = 0\n";
+    fixture.write_config(contents);
+    let output = fixture.run(&["--json", "config", "set", "max_requests", "5"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let error = &envelope(&output)["error"];
+    assert_eq!(error["code"], "config_invalid", "{error}");
+    assert_eq!(error["details"]["key"], "api_burst", "{error}");
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("config.toml")).unwrap(),
+        contents
+    );
+    // A malformed value for the key being set is the caller's mistake.
+    let output = fixture.run(&["--json", "config", "set", "max_requests", "abc"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(envelope(&output)["error"]["code"], "usage", "{output:?}");
+    let output = fixture.run(&["--json", "config", "set", "api_burst", "3"]);
+    assert_eq!(envelope(&output)["error"]["details"]["key"], "max_requests");
+    fixture.write_config("max_requests = 0\napi_burst = 3\n");
+    let output = fixture.run(&["--json", "config", "set", "max_requests", "5"]);
+    assert!(output.status.success(), "{output:?}");
+}

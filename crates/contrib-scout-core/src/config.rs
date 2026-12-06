@@ -7,7 +7,7 @@
 use crate::coordinator::Resource;
 use crate::error::ScoutError;
 use crate::models::Stance;
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -180,37 +180,83 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        for (key, value) in self.durations() {
-            parse_duration(value).with_context(|| format!("invalid {key}"))?;
+        match self.invalid_value() {
+            Some((_, message)) => Err(anyhow!(message)),
+            None => Ok(()),
         }
-        // A zero lease expires every claim the moment it is taken. (Zero
-        // mark and cache TTLs are allowed: they force a re-check.)
-        ensure!(
-            !parse_duration(&self.claim_lease)?.is_zero(),
-            "claim_lease must be longer than zero"
+    }
+
+    /// The first invalid value, as `(key, message)`.
+    fn invalid_value(&self) -> Option<(&'static str, String)> {
+        self.invalid_values().into_iter().next()
+    }
+
+    /// Every invalid value, as `(key, message)`, in key-check order.
+    fn invalid_values(&self) -> Vec<(&'static str, String)> {
+        let mut invalid = Vec::new();
+        for (key, value) in self.durations() {
+            if let Err(error) = parse_duration(value) {
+                invalid.push((key, format!("invalid {key}: {error:#}")));
+            }
+        }
+        let checks = [
+            // A zero lease expires every claim the moment it is taken. (Zero
+            // mark and cache TTLs are allowed: they force a re-check.)
+            (
+                !Self::duration(&self.claim_lease).is_zero(),
+                "claim_lease",
+                "claim_lease must be longer than zero",
+            ),
+            (
+                self.max_requests > 0,
+                "max_requests",
+                "max_requests must be at least 1",
+            ),
+            (
+                self.api_rate.is_finite()
+                    && self.api_rate > 0.0
+                    && Duration::try_from_secs_f64(self.api_rate.recip()).is_ok(),
+                "api_rate",
+                "api_rate must be positive and finite",
+            ),
+            (
+                self.api_burst > 0,
+                "api_burst",
+                "api_burst must be at least 1",
+            ),
+            (
+                !self.gh_path.trim().is_empty(),
+                "gh_path",
+                "gh_path must not be empty",
+            ),
+            (
+                self.window_per_minute > 0,
+                "window_per_minute",
+                "window_per_minute must be at least 1",
+            ),
+            (
+                self.window_per_hour > 0,
+                "window_per_hour",
+                "window_per_hour must be at least 1",
+            ),
+            (
+                self.window_search_per_minute > 0,
+                "window_search_per_minute",
+                "window_search_per_minute must be at least 1",
+            ),
+            (
+                self.policy_text_max_bytes > 0,
+                "policy_text_max_bytes",
+                "policy_text_max_bytes must be at least 1",
+            ),
+        ];
+        invalid.extend(
+            checks
+                .into_iter()
+                .filter(|(valid, _, _)| !valid)
+                .map(|(_, key, message)| (key, message.to_owned())),
         );
-        ensure!(self.max_requests > 0, "max_requests must be at least 1");
-        ensure!(
-            self.api_rate.is_finite()
-                && self.api_rate > 0.0
-                && Duration::try_from_secs_f64(self.api_rate.recip()).is_ok(),
-            "api_rate must be positive and finite"
-        );
-        ensure!(self.api_burst > 0, "api_burst must be at least 1");
-        ensure!(!self.gh_path.trim().is_empty(), "gh_path must not be empty");
-        ensure!(
-            self.window_per_minute > 0 && self.window_per_hour > 0,
-            "window limits must be at least 1"
-        );
-        ensure!(
-            self.window_search_per_minute > 0,
-            "window_search_per_minute must be at least 1"
-        );
-        ensure!(
-            self.policy_text_max_bytes > 0,
-            "policy_text_max_bytes must be at least 1"
-        );
-        Ok(())
+        invalid
     }
 
     fn duration(value: &str) -> Duration {
@@ -280,6 +326,8 @@ impl Config {
 
     /// Sets one key from its textual form. Strings take the text verbatim;
     /// other types parse it as a TOML value. Invalid input is a usage error.
+    /// Only the value of `key` is checked: other invalid values already in
+    /// the config are left for the caller to report ([`Config::validate`]).
     pub fn set(&mut self, key: &str, value: &str) -> Result<()> {
         let mut table = toml::Table::try_from(&*self)?;
         let current = table.get(key).ok_or_else(|| unknown_key(key))?;
@@ -296,7 +344,13 @@ impl Config {
         let next: Self = toml::Value::Table(table)
             .try_into()
             .map_err(|e| usage(format!("invalid value for {key}: {e}")))?;
-        next.validate().map_err(|e| usage(format!("{e:#}")))?;
+        if let Some((_, message)) = next
+            .invalid_values()
+            .into_iter()
+            .find(|(invalid, _)| *invalid == key)
+        {
+            return Err(usage(message));
+        }
         *self = next;
         Ok(())
     }
@@ -364,24 +418,70 @@ impl ConfigFile {
         &self.path
     }
 
-    /// Loads and validates; a missing file yields defaults.
+    /// Loads and validates; a missing file yields defaults. A file that is
+    /// not valid TOML, has an unknown key, or has an invalid value fails with
+    /// [`ScoutError::ConfigInvalid`] naming the file and the key.
     pub fn load(&self) -> Result<Config> {
         let config = self.read_config()?;
-        config
-            .validate()
-            .with_context(|| format!("validate {}", self.path.display()))?;
-        Ok(config)
+        match config.invalid_value() {
+            Some((key, message)) => Err(self.invalid(Some(key), message)),
+            None => Ok(config),
+        }
     }
 
+    fn invalid(&self, key: Option<&str>, reason: String) -> anyhow::Error {
+        ScoutError::ConfigInvalid {
+            path: self.path.display().to_string(),
+            key: key.map(str::to_owned),
+            reason,
+        }
+        .into()
+    }
+
+    /// Parses the file without validating values. Unknown keys stay an
+    /// error (`deny_unknown_fields`); this only finds the key to name.
     fn read_config(&self) -> Result<Config> {
         let contents = match fs::read_to_string(&self.path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Config::default()),
+            Err(error) if error.kind() == ErrorKind::InvalidData => {
+                return Err(self.invalid(None, "the file is not UTF-8 text".into()))
+            }
             Err(error) => {
                 return Err(error).with_context(|| format!("read {}", self.path.display()))
             }
         };
-        toml::from_str(&contents).with_context(|| format!("parse {}", self.path.display()))
+        let table: toml::Table = toml::from_str(&contents).map_err(|error| {
+            let line = error
+                .span()
+                .and_then(|span| contents.get(..span.start))
+                .map(|before| format!(" at line {}", before.matches('\n').count() + 1))
+                .unwrap_or_default();
+            self.invalid(
+                None,
+                format!("not valid TOML{line}: {}", error.message().trim()),
+            )
+        })?;
+        let keys = Config::keys();
+        if let Some(key) = table.keys().find(|key| !keys.contains(key)) {
+            return Err(self.invalid(
+                Some(key),
+                format!("unknown key `{key}`; expected one of {}", keys.join(", ")),
+            ));
+        }
+        let parse = |table: toml::Table| toml::Value::Table(table).try_into::<Config>();
+        parse(table.clone()).map_err(|error| {
+            // Every key is known, so a value has the wrong type: find it.
+            let key = table.iter().find_map(|(key, value)| {
+                let single = toml::Table::from_iter([(key.clone(), value.clone())]);
+                parse(single).is_err().then_some(key)
+            });
+            let reason = match key {
+                Some(key) => format!("invalid value for `{key}`: {}", error.message().trim()),
+                None => error.message().trim().to_owned(),
+            };
+            self.invalid(key.map(String::as_str), reason)
+        })
     }
 
     /// Reloads under an exclusive lock, applies `edit`, validates, and writes
@@ -405,7 +505,12 @@ impl ConfigFile {
 
         let mut config = self.read_config()?;
         let output = edit(&mut config)?;
-        config.validate()?;
+        // `Config::set` checks only the key it sets, so a value still
+        // invalid here was already in the file: name the first one left
+        // (the edit may have repaired another).
+        if let Some((key, message)) = config.invalid_value() {
+            return Err(self.invalid(Some(key), message));
+        }
         let encoded = toml::to_string_pretty(&config)?;
         let staging = sibling_with_suffix(&self.path, ".next")?;
         {

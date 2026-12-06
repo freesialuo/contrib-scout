@@ -68,6 +68,31 @@ fn issue_ref_parsing() {
     }
 }
 
+/// The store keeps issue numbers as SQLite integers (`i64`), so the parser
+/// accepts at most `i64::MAX`; anything larger is a parse (usage) error, in
+/// both the `#N` and the URL form.
+#[test]
+fn issue_numbers_beyond_i64_are_rejected_by_the_parser() {
+    let max = "o/r#9223372036854775807".parse::<IssueRef>().unwrap();
+    assert_eq!(max.number, 9_223_372_036_854_775_807);
+    for number in [
+        "9223372036854775808",
+        "18446744073709551615",
+        "18446744073709551616",
+    ] {
+        for input in [
+            format!("o/r#{number}"),
+            format!("https://github.com/o/r/issues/{number}"),
+        ] {
+            let error = input.parse::<IssueRef>().unwrap_err();
+            assert!(
+                error.reason.contains("9223372036854775807"),
+                "{input}: {error}"
+            );
+        }
+    }
+}
+
 #[test]
 fn mark_targets_and_agents() {
     assert_eq!(
