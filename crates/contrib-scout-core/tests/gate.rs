@@ -11,7 +11,7 @@ use contrib_scout_core::gateway::{Budget, Gateway, HostPolicy};
 use contrib_scout_core::issue_marks::{mark_issue, IssueVerdict, NewIssueMark, SkipReason};
 use contrib_scout_core::models::{
     BlockReason, ClaimStatus, Evidence, GateKind, GateReport, GateVerdict, ObservationKind,
-    PolicyMark, PolicyScope, Requirement, Restriction, Stance,
+    ObservationSeverity, PolicyMark, PolicyScope, Requirement, Restriction, Stance,
 };
 use contrib_scout_core::policy::CANDIDATE_PATHS;
 use contrib_scout_core::store::{SharedStore, Store};
@@ -690,25 +690,22 @@ fn pr_blocks_on_every_human_only_mark() {
     type Edit = fn(&mut PolicyMark);
     let cases: [(Edit, &str); 6] = [
         (
+            |m| m.scope.pr_text = Restriction::HumanWritten,
+            "pr_text: human_written",
+        ),
+        (
             |m| m.scope.pr_text = Restriction::Forbidden,
             "pr_text: forbidden",
-        ),
-        (
-            |m| m.scope.comments = Restriction::HumanWritten,
-            "comments: human_written",
-        ),
-        (
-            |m| m.scope.comments = Restriction::Forbidden,
-            "comments: forbidden",
         ),
         (
             |m| m.requirements.push(Requirement::HumanWrittenDescription),
             "requirement: human_written_description",
         ),
         (
-            |m| m.requirements.push(Requirement::HumanWrittenReplies),
-            "requirement: human_written_replies",
+            |m| m.scope.autonomous_agents = Restriction::Forbidden,
+            "autonomous_agents: forbidden",
         ),
+        (|m| m.scope.code = Restriction::Forbidden, "code: forbidden"),
         (
             |m| m.scope.code = Restriction::HumanWritten,
             "code: human_written",
@@ -720,6 +717,7 @@ fn pr_blocks_on_every_human_only_mark() {
         assert_eq!(start(&h, &Spec::default(), "a1").verdict, GateVerdict::Pass);
         put_mark(&h, edit);
         let report = pr(&h, &Spec::default(), "a1", &PrOptions::default());
+        assert!(report.after_pr.is_empty(), "{why}: {:?}", report.after_pr);
         if i == 5 {
             // code: human_written alone is not an AI-only restriction of the PR.
             assert_eq!(report.verdict, GateVerdict::Pass, "{why}");
@@ -728,6 +726,92 @@ fn pr_blocks_on_every_human_only_mark() {
         assert_eq!(reasons(&report), [BlockReason::HumanRequired], "{why}");
         assert!(report.blocked_by[0].detail.contains(why), "{why}");
     }
+}
+
+/// Review replies and comments come after the PR, which the human opens:
+/// those rules travel with the work as obligations instead of blocking (LI-014).
+#[test]
+fn pr_reports_reply_and_comment_rules_as_after_pr_obligations() {
+    type Edit = fn(&mut PolicyMark);
+    let cases: [(Edit, &str, &str); 3] = [
+        (
+            |m| m.requirements.push(Requirement::HumanWrittenReplies),
+            "Replies to reviewers must be written by a human",
+            "Replies to reviewers and maintainers must be written by the human; do not draft them",
+        ),
+        (
+            |m| m.scope.comments = Restriction::HumanWritten,
+            "Scope comments: human_written",
+            "Comments on the issue and the PR must be written by the human; do not draft them",
+        ),
+        (
+            |m| m.scope.comments = Restriction::Forbidden,
+            "Scope comments: forbidden",
+            "AI must not write comments: do not comment on the issue or the PR, and do not draft comments",
+        ),
+    ];
+    for (edit, checklist, obligation) in cases {
+        let h = harness();
+        put_mark(&h, edit);
+        // `gate start` is unchanged: it passes and lists no obligations.
+        let report = start(&h, &Spec::default(), "a1");
+        assert_eq!(report.verdict, GateVerdict::Pass, "{obligation}");
+        assert!(report.after_pr.is_empty(), "{obligation}");
+        assert!(!kinds(&report).contains(&ObservationKind::AfterPrObligation));
+
+        let report = pr(&h, &Spec::default(), "a1", &PrOptions::default());
+        assert_eq!(
+            report.verdict,
+            GateVerdict::Pass,
+            "{obligation}: {:?}",
+            report.blocked_by
+        );
+        assert_eq!(report.after_pr, [obligation]);
+        assert!(
+            report.checklist.iter().any(|l| l == checklist),
+            "{checklist}: {:?}",
+            report.checklist
+        );
+        let observed: Vec<_> = report
+            .observations
+            .iter()
+            .filter(|o| o.kind == ObservationKind::AfterPrObligation)
+            .collect();
+        assert_eq!(observed.len(), 1, "{obligation}");
+        assert_eq!(observed[0].severity, ObservationSeverity::Info);
+        assert!(observed[0].detail.contains(obligation), "{obligation}");
+        // `gate pr --json` puts this report in `data`: pin the wire names.
+        let data = serde_json::to_value(&report).unwrap();
+        assert_eq!(data["after_pr"], json!([obligation]), "{data}");
+        assert!(data["observations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["kind"] == "after_pr_obligation" && o["severity"] == "info"));
+    }
+
+    // Both rules together list both; a PR-text rule still blocks, and the
+    // obligations are still reported alongside the block.
+    let h = harness();
+    put_mark(&h, |m| {
+        m.requirements.push(Requirement::HumanWrittenReplies);
+        m.scope.comments = Restriction::HumanWritten;
+    });
+    assert_eq!(start(&h, &Spec::default(), "a1").verdict, GateVerdict::Pass);
+    let report = pr(&h, &Spec::default(), "a1", &PrOptions::default());
+    assert_eq!(report.verdict, GateVerdict::Pass, "{:?}", report.blocked_by);
+    assert_eq!(report.after_pr.len(), 2, "{:?}", report.after_pr);
+
+    put_mark(&h, |m| {
+        m.requirements.push(Requirement::HumanWrittenReplies);
+        m.scope.pr_text = Restriction::HumanWritten;
+    });
+    let report = pr(&h, &Spec::default(), "a1", &PrOptions::default());
+    assert_eq!(reasons(&report), [BlockReason::HumanRequired]);
+    let detail = &report.blocked_by[0].detail;
+    assert!(detail.contains("pr_text: human_written"), "{detail}");
+    assert!(!detail.contains("human_written_replies"), "{detail}");
+    assert_eq!(report.after_pr.len(), 1, "{:?}", report.after_pr);
 }
 
 #[test]
@@ -750,7 +834,7 @@ fn code_forbidden_blocks_start_and_pr_with_human_required() {
 #[test]
 fn marks_with_values_from_a_newer_version_block() {
     type Edit = fn(&mut PolicyMark);
-    let cases: [(Edit, &str); 4] = [
+    let cases: [(Edit, &str); 5] = [
         (
             |m| m.stance = Stance::Unknown("forbids_bots".into()),
             "stance: forbids_bots",
@@ -762,6 +846,10 @@ fn marks_with_values_from_a_newer_version_block() {
         (
             |m| m.scope.autonomous_agents = Restriction::Unknown("supervised".into()),
             "autonomous_agents: supervised",
+        ),
+        (
+            |m| m.scope.comments = Restriction::Unknown("ai_reviewed".into()),
+            "comments: ai_reviewed",
         ),
         (
             |m| {

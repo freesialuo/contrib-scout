@@ -241,6 +241,7 @@ fn gate_log_is_one_envelope_per_decision() {
                     observations: Vec::new(),
                     requirements: Vec::new(),
                     checklist: Vec::new(),
+                    after_pr: Vec::new(),
                     claim: None,
                     viewer: Some("me".into()),
                     approval_url: None,

@@ -122,6 +122,12 @@ fn cli_value_parsers() {
         .apply(&"needs_prior_approval=true".parse().unwrap())
         .unwrap();
     assert!(scope.requires_human());
+    // Comments come after the PR; they are obligations, not a `gate pr` block.
+    let comments_only = PolicyScope {
+        comments: Restriction::HumanWritten,
+        ..PolicyScope::default()
+    };
+    assert!(!comments_only.requires_human());
     assert_eq!(scope.forbidden_labels, ["good first issue"]);
     assert!(scope.needs_prior_approval);
     assert!("bogus=1".parse::<ScopeSetting>().is_err());

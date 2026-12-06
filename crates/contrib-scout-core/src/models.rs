@@ -493,9 +493,10 @@ impl PolicyScope {
     }
 
     /// `gate pr` blocks with `human_required` when this holds (§8): the PR
-    /// text or the review replies must be written by a human (or must not
-    /// come from AI at all), autonomous agents are forbidden, or the code
-    /// itself must not be AI-written.
+    /// text must be written by a human (or must not come from AI at all),
+    /// autonomous agents are forbidden, or the code itself must not be
+    /// AI-written. `comments` is not among them: comments come after the PR,
+    /// which the human opens, so `gate pr` reports them in `after_pr`.
     pub fn requires_human(&self) -> bool {
         !self.human_required_reasons().is_empty()
     }
@@ -509,11 +510,6 @@ impl PolicyScope {
         match self.pr_text {
             Restriction::HumanWritten => why.push("pr_text: human_written"),
             Restriction::Forbidden => why.push("pr_text: forbidden"),
-            _ => {}
-        }
-        match self.comments {
-            Restriction::HumanWritten => why.push("comments: human_written"),
-            Restriction::Forbidden => why.push("comments: forbidden"),
             _ => {}
         }
         if self.autonomous_agents == Restriction::Forbidden {
@@ -800,18 +796,16 @@ pub struct PolicyMark {
 impl PolicyMark {
     /// Why `gate pr` must block with `human_required` (§8): the scope's
     /// entries (see [`PolicyScope::human_required_reasons`]) plus the
-    /// `human_written_description` / `human_written_replies` requirements.
-    /// Empty when an agent may open the PR.
+    /// `human_written_description` requirement. Empty when an agent may open
+    /// the PR. `human_written_replies` is not among them: replies come after
+    /// the PR, which the human opens, so `gate pr` reports it in `after_pr`.
     pub fn human_required_reasons(&self) -> Vec<&'static str> {
         let mut why = self.scope.human_required_reasons();
-        for requirement in &self.requirements {
-            match requirement {
-                Requirement::HumanWrittenDescription => {
-                    why.push("requirement: human_written_description")
-                }
-                Requirement::HumanWrittenReplies => why.push("requirement: human_written_replies"),
-                _ => {}
-            }
+        if self
+            .requirements
+            .contains(&Requirement::HumanWrittenDescription)
+        {
+            why.push("requirement: human_written_description");
         }
         why
     }
@@ -1192,6 +1186,9 @@ open_enum! {
         /// `gate start` re-acquired the agent's lapsed claim on its own
         /// submitted PR and restored it to `submitted` with the same `pr_url`.
         ClaimRecovered => "claim_recovered",
+        /// `gate pr`: a rule for after the PR is opened (review replies,
+        /// comments), also listed in `after_pr`; it does not block.
+        AfterPrObligation => "after_pr_obligation",
     }
 }
 
@@ -1240,6 +1237,11 @@ pub struct GateReport {
     /// file to read, as one checklist line each.
     #[serde(default)]
     pub checklist: Vec<String>,
+    /// `gate pr` only: rules for after the PR is opened (review replies,
+    /// comments), which the human must follow and an agent must not draft
+    /// for. They do not block.
+    #[serde(default)]
+    pub after_pr: Vec<String>,
     #[serde(default)]
     pub claim: Option<Claim>,
     /// The authenticated GitHub login (one live `GET /user`, never cached).

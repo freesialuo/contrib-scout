@@ -275,6 +275,12 @@ fn human_lines(gate: &GateReport) -> Vec<String> {
             lines.push(format!("  [ ] {item}"));
         }
     }
+    if !gate.after_pr.is_empty() {
+        lines.push("After the PR is opened (the human does these):".into());
+        for item in &gate.after_pr {
+            lines.push(format!("  ! {item}"));
+        }
+    }
     let raw = &gate.raw;
     lines.push("Raw data (read it in full with --json):".into());
     if let Some(issue) = &raw.issue {

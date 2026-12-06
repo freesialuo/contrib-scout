@@ -183,6 +183,34 @@ pub fn requirement_text(requirement: &Requirement) -> String {
     }
 }
 
+/// `gate pr`'s `after_pr`: the mark's rules for after the PR is opened. The
+/// human opens the PR and writes what follows, so these do not block; an
+/// agent passes them on and never drafts replies or comments for the repository.
+pub fn after_pr_obligations(mark: &PolicyMark) -> Vec<String> {
+    let mut lines = Vec::new();
+    if mark
+        .requirements
+        .contains(&Requirement::HumanWrittenReplies)
+    {
+        lines.push(
+            "Replies to reviewers and maintainers must be written by the human; do not draft them"
+                .into(),
+        );
+    }
+    match mark.scope.comments {
+        Restriction::HumanWritten => lines.push(
+            "Comments on the issue and the PR must be written by the human; do not draft them"
+                .into(),
+        ),
+        Restriction::Forbidden => lines.push(
+            "AI must not write comments: do not comment on the issue or the PR, and do not draft comments"
+                .into(),
+        ),
+        _ => {}
+    }
+    lines
+}
+
 /// Mark values written by a newer version (`Unknown` stance, scope
 /// restriction, or requirement), as `key: value`. The gates cannot tell
 /// whether they restrict the work, so any of them blocks (fail closed).
@@ -652,10 +680,19 @@ pub fn evaluate(
         .as_ref()
         .map(|m| m.requirements.clone())
         .unwrap_or_default();
-    let checklist = if kind == GateKind::Pr {
-        checklist(mark.as_ref(), options, &files)
+    let (checklist, after_pr) = if kind == GateKind::Pr {
+        let after_pr = mark.as_ref().map(after_pr_obligations).unwrap_or_default();
+        for obligation in &after_pr {
+            observations.push(observe(
+                ObservationKind::AfterPrObligation,
+                ObservationSeverity::Info,
+                format!("after the PR is opened: {obligation}"),
+                None,
+            ));
+        }
+        (checklist(mark.as_ref(), options, &files), after_pr)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     let verdict = verdict_for(&findings);
     GateReport {
@@ -667,6 +704,7 @@ pub fn evaluate(
         observations,
         requirements,
         checklist,
+        after_pr,
         claim: inputs.claim.filter(|c| &c.agent == agent),
         viewer: Some(viewer),
         approval_url: options.approval_url.clone(),
@@ -1141,6 +1179,7 @@ impl LiveGatekeeper {
                     observations: Vec::new(),
                     requirements: Vec::new(),
                     checklist: Vec::new(),
+                    after_pr: Vec::new(),
                     claim: None,
                     viewer: None,
                     approval_url: options.approval_url.clone(),

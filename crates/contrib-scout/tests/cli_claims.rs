@@ -306,6 +306,7 @@ fn report(kind: GateKind, issue: &str, agent: &str, verdict: GateVerdict, at: i6
         observations: Vec::new(),
         requirements: Vec::new(),
         checklist: Vec::new(),
+        after_pr: Vec::new(),
         claim: None,
         viewer: Some("me".into()),
         approval_url: None,
@@ -496,4 +497,39 @@ fn gate_log_full_renders_the_stored_report_in_human_mode() {
         "{text}"
     );
     assert!(rest.iter().any(|l| l.starts_with("    Raw data")), "{text}");
+}
+
+const OBLIGATION: &str =
+    "Replies to reviewers and maintainers must be written by the human; do not draft them";
+
+#[test]
+fn gate_log_full_prints_after_pr_obligations() {
+    let fixture = Fixture::new("gate-log-after-pr");
+    {
+        let mut store = fixture.store();
+        let mut passed = report(GateKind::Pr, "a/b#1", "a1", GateVerdict::Pass, 1);
+        passed.after_pr = vec![OBLIGATION.into()];
+        store.log_gate(&passed).unwrap();
+    }
+    // The JSON key is `after_pr`, as `gate pr --json` writes it in `data`.
+    let envelope = json(&fixture.run(&["--json", "gate", "log", "--full"]));
+    assert_eq!(
+        envelope["data"][0]["report"]["after_pr"],
+        serde_json::json!([OBLIGATION]),
+        "{envelope}"
+    );
+
+    let full = fixture.run(&["gate", "log", "--full"]);
+    assert!(full.status.success(), "{full:?}");
+    let text = stdout(&full);
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.trim_start() == "After the PR is opened (the human does these):")
+        .unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(
+        lines[at + 1].trim_start(),
+        format!("! {OBLIGATION}"),
+        "{text}"
+    );
 }
