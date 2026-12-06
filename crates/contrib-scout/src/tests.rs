@@ -287,3 +287,21 @@ fn skip_needs_a_note() {
         "info needs a note too"
     );
 }
+
+#[test]
+fn marking_needs_an_agent_name() {
+    let mut store = store("anon");
+    let api = FakeApi::default();
+    let app = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    };
+    let command = Command::Mark {
+        targets: vec!["o/r".parse().unwrap()],
+        status: Status::Wip,
+        note: String::new(),
+        tags: vec![],
+    };
+    assert!(app.dispatch(command, "anonymous").is_err());
+}

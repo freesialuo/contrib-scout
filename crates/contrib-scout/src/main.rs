@@ -231,6 +231,9 @@ impl App<'_> {
                 note,
                 tags,
             } => {
+                if agent == "anonymous" {
+                    bail!("set CONTRIB_SCOUT_AGENT (or --agent) before marking: claims and marks are told apart by agent name");
+                }
                 let note = note.trim();
                 if note.contains(['\n', '\r']) {
                     bail!("--note must be one line");
@@ -373,7 +376,12 @@ impl App<'_> {
             .collect();
         paths.sort();
         paths.dedup();
-        let key = format!("policy:{}:{}", repo.key(), paths.join(","));
+        let key = format!(
+            "policy:{}:{}",
+            repo.key(),
+            // A newline cannot appear in a git path, unlike a comma.
+            paths.join("\n")
+        );
         let fetched = self.store.fetch(&key, POLICY_TTL, self.refresh, || {
             github::policy_files(self.api, repo, &paths)
         })?;
