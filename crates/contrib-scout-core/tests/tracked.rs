@@ -67,6 +67,7 @@ fn synced_repos_report_last_sync_partial_open_issues_and_staleness() {
         last_sync_at: Some(at),
         partial: false,
         pass_started_at: None,
+        full_cursor: None,
     };
     let recent = now - TimeDelta::minutes(5);
     store

@@ -181,6 +181,7 @@ fn seed() -> Fixture {
                 last_sync_at: Some(at),
                 partial: true,
                 pass_started_at: Some(at),
+                full_cursor: None,
             },
         )
         .unwrap();

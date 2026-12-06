@@ -132,6 +132,7 @@ fn seed_tracked(fixture: &Fixture) {
                 last_sync_at: Some(at),
                 partial: false,
                 pass_started_at: None,
+                full_cursor: None,
             },
         )
         .unwrap();

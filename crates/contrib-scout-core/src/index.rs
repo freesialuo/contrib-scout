@@ -53,6 +53,22 @@
 //! - List pages are sent uncached (`Gateway::send`): their `since` changes on
 //!   every pass, so conditional caching would only grow `http_cache`.
 //!
+//! # Full re-listing (`sync --full`)
+//! [`GitHubIndexer::sync_full`] lists `state=open` without `since`, keyset
+//! paged as above, and rewrites every listed row, which fills `body_excerpt`
+//! in rows indexed before excerpts existed (`store::issues::body_indexed`).
+//! It ignores the TTL. On a repository whose first pass never completed it
+//! is that first pass. Otherwise it is a separate pass beside the
+//! incremental one and never moves `since`: a `state=open` listing cannot
+//! see closures, so a watermark moved by it would make the next incremental
+//! pass skip them. It leaves `since`, `partial`, `pass_started_at` and
+//! `last_sync_at` (the TTL) as they were and sets `last_full_at` when it
+//! completes. A full pass stopped early stores its keyset cursor in
+//! `full_cursor`, reports `partial`, and the next `sync --full` resumes from
+//! it (an incremental `sync` keeps the cursor and does not resume it). It
+//! takes the same per-repository lock as an incremental pass, and is
+//! skipped when another process completed a full listing while it waited.
+//!
 //! # Details
 //! [`GitHubIndexer::fetch_issue`] reads the issue, its last `gate_comments`
 //! comments, and its timeline (for linked PRs) through conditional, cached
@@ -140,6 +156,16 @@ pub struct SyncReport {
     /// The first pass (`state=open`, no `since`) rather than an incremental one.
     #[serde(default)]
     pub first_pass: bool,
+    /// `sync --full`. On a repository whose first pass completed this is a
+    /// re-listing of open issues: `since` above is its resume cursor (`None`
+    /// from the start), and `watermark` is the incremental one, which it
+    /// leaves unchanged. Otherwise it is the first pass (`first_pass`).
+    #[serde(default)]
+    pub full: bool,
+    /// Rows indexed before their body was ([`crate::store::issues::body_indexed`]
+    /// false) that this pass rewrote with it.
+    #[serde(default)]
+    pub bodies_indexed: u32,
     #[serde(default)]
     pub pages: u32,
     /// Network requests sent for this repository.
@@ -186,6 +212,8 @@ impl SyncReport {
             since: None,
             partial: false,
             first_pass: false,
+            full: false,
+            bodies_indexed: 0,
             pages: 0,
             requests: 0,
             skipped: None,
@@ -490,11 +518,20 @@ impl GitHubIndexer {
                 .is_some_and(|at| (now - at).to_std().is_ok_and(|age| age < ttl))
     }
 
-    fn sync_repo(&self, repo: &RepoName, mode: Freshness) -> Result<SyncReport> {
+    /// `sync --full`: re-lists every open issue of `repo` and rewrites its
+    /// rows, ignoring the TTL, without moving the incremental watermark
+    /// (module docs, "Full re-listing").
+    pub fn sync_full(&self, repo: &RepoName) -> Result<SyncReport> {
+        self.sync_repo(repo, Freshness::Fresh, true)
+    }
+
+    fn sync_repo(&self, repo: &RepoName, mode: Freshness, full: bool) -> Result<SyncReport> {
         let ttls = self.config.ttls();
         let mut report = SyncReport::new(repo);
+        report.full = full;
         let started = Utc::now();
         let state = self.store().sync_state(repo)?;
+        let full_before = state.last_full_at;
         report.watermark = state.since;
         if !mode.allows_fetch() {
             report.skipped = Some(SyncSkip::Offline);
@@ -523,8 +560,21 @@ impl GitHubIndexer {
             report.watermark = state.since;
             return Ok(report);
         }
+        // ... or a complete listing of open issues, which is what a full pass
+        // would do again.
+        if full && state.last_full_at != full_before && state.full_cursor.is_none() {
+            report.skipped = Some(SyncSkip::Fresh);
+            report.watermark = state.since;
+            report.warnings.push(format!(
+                "another agent completed a full listing of {repo} while this one waited; skipped"
+            ));
+            return Ok(report);
+        }
 
         let first_pass = state.last_full_at.is_none();
+        // A full re-listing beside the incremental pass; on a repository
+        // whose first pass never completed, `--full` is that first pass.
+        let full_pass = full && !first_pass;
         // An overlap reaching before 1970 (or out of chrono's range) lists
         // from the epoch: nothing on GitHub is older, and it formats as a
         // valid `since`.
@@ -536,6 +586,8 @@ impl GitHubIndexer {
                     since.max(DateTime::UNIX_EPOCH)
                 })
         });
+        // A full pass starts from its own resume cursor, not the watermark.
+        let since = if full_pass { state.full_cursor } else { since };
         report.first_pass = first_pass;
         report.since = since;
         let pass_started = state
@@ -546,7 +598,11 @@ impl GitHubIndexer {
             "/repos/{}/{}/issues?state={}&sort=updated&direction=asc&per_page=100",
             repo.owner(),
             repo.name(),
-            if first_pass { "open" } else { "all" }
+            if first_pass || full_pass {
+                "open"
+            } else {
+                "all"
+            }
         );
         let keyed = |since: Option<DateTime<Utc>>| match since {
             Some(since) => format!("{base}&since={}", github_time(since)),
@@ -554,7 +610,14 @@ impl GitHubIndexer {
         };
 
         let requests_before = self.gateway.metrics().requests;
-        let mut watermark = state.since;
+        // Where this pass resumes: the incremental watermark, or a full
+        // pass's own cursor. `watermark` is the newest `updated_at` stored.
+        let resume_from = if full_pass {
+            state.full_cursor
+        } else {
+            state.since
+        };
+        let mut watermark = resume_from;
         // Set once a page made no progress and its `Link` page was followed:
         // page numbers can skip items, so the watermark stays at the pass's
         // starting one (or the `since` of that request when there was none)
@@ -637,21 +700,46 @@ impl GitHubIndexer {
                     // Progress: restart at page 1 from the newest time seen.
                     Some(max) if cursor.is_none_or(|c| max > c) => {
                         cursor = Some(max);
+                        // A full pass past a cluster checkpoints from here
+                        // on: a run cut short inside the cluster resumes at
+                        // it (the pin below), but one cut short later must
+                        // not restart there, or a remainder longer than one
+                        // budget never completes. Resuming here skips at
+                        // most what this run's own page-numbered pages
+                        // skipped, which a completed run skips too.
+                        if full_pass {
+                            capped = None;
+                        }
                         Some(keyed(cursor))
                     }
                     // A full page at one timestamp: only page numbers move on.
+                    // A full pass pins to the `since` of this request: every
+                    // item before it is stored. It needs no older pin, since
+                    // its cursor is not a watermark.
                     _ => {
-                        capped.get_or_insert(state.since.or(cursor));
+                        capped.get_or_insert(if full_pass {
+                            cursor
+                        } else {
+                            resume_from.or(cursor)
+                        });
                         Some(link.to_owned())
                     }
                 },
             };
-            let checkpoint = SyncState {
-                since: capped.unwrap_or(watermark),
-                last_full_at: state.last_full_at,
-                last_sync_at: state.last_sync_at,
-                partial: true,
-                pass_started_at: Some(pass_started),
+            let checkpoint = if full_pass {
+                SyncState {
+                    full_cursor: capped.unwrap_or(watermark),
+                    ..state.clone()
+                }
+            } else {
+                SyncState {
+                    since: capped.unwrap_or(watermark),
+                    last_full_at: state.last_full_at,
+                    last_sync_at: state.last_sync_at,
+                    partial: true,
+                    pass_started_at: Some(pass_started),
+                    full_cursor: state.full_cursor,
+                }
             };
             let stats = {
                 let mut store = self.store();
@@ -671,12 +759,40 @@ impl GitHubIndexer {
             }
             report.updated += stats.new + stats.changed;
             report.unchanged += stats.unchanged;
+            report.bodies_indexed += stats.bodies_indexed;
             if next.is_none() {
                 complete = true;
             }
         }
 
-        let final_state = if complete {
+        let final_state = if full_pass {
+            // The incremental state is left as it was (module docs).
+            if complete {
+                SyncState {
+                    last_full_at: Some(started),
+                    full_cursor: None,
+                    ..state
+                }
+            } else {
+                report.partial = true;
+                // Every early stop above warned why; add how to resume to
+                // that one warning rather than a second line per repository.
+                let resume = format!("run `contrib-scout sync --full {repo}` again to resume it");
+                match report.warnings.last_mut() {
+                    Some(why) => {
+                        why.push_str("; ");
+                        why.push_str(&resume);
+                    }
+                    None => report
+                        .warnings
+                        .push(format!("full listing of {repo} stopped early; {resume}")),
+                }
+                SyncState {
+                    full_cursor: capped.unwrap_or(watermark),
+                    ..state
+                }
+            }
+        } else if complete {
             SyncState {
                 // Complete, so every shift by an update was seen (module docs).
                 since: match capped {
@@ -691,6 +807,8 @@ impl GitHubIndexer {
                 last_sync_at: Some(started),
                 partial: false,
                 pass_started_at: None,
+                // A completed first pass is a complete listing of open issues.
+                full_cursor: if first_pass { None } else { state.full_cursor },
             }
         } else {
             report.partial = true;
@@ -700,6 +818,7 @@ impl GitHubIndexer {
                 last_sync_at: Some(started),
                 partial: true,
                 pass_started_at: Some(pass_started),
+                full_cursor: state.full_cursor,
             }
         };
         self.store().save_sync_state(repo, &final_state)?;
@@ -1009,7 +1128,7 @@ fn parse_comment(value: &Value) -> Option<IssueComment> {
 
 impl IssueIndexer for GitHubIndexer {
     fn sync(&self, repo: &RepoName, mode: Freshness) -> Result<SyncReport> {
-        self.sync_repo(repo, mode)
+        self.sync_repo(repo, mode, false)
     }
 
     fn issue(&self, issue: &IssueRef, mode: Freshness) -> Result<IssueDetail> {

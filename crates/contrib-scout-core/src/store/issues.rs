@@ -20,7 +20,8 @@ use std::collections::BTreeSet;
 pub struct SyncState {
     /// `since` for the next `sort=updated` pass (before subtracting the overlap).
     pub since: Option<DateTime<Utc>>,
-    /// When the first full listing (open issues) completed; `None` until then.
+    /// When the last complete listing of open issues started: the first pass,
+    /// or a later `sync --full`. `None` until the first pass completes.
     pub last_full_at: Option<DateTime<Utc>>,
     /// When the last pass (complete or not) started.
     pub last_sync_at: Option<DateTime<Utc>>,
@@ -30,6 +31,12 @@ pub struct SyncState {
     /// Start of the earliest run of an unfinished pass; becomes the watermark
     /// when the pass completes.
     pub pass_started_at: Option<DateTime<Utc>>,
+    /// Resume point of an unfinished `sync --full` re-listing: the newest
+    /// `updated_at` it stored (inclusive `since` of its next run). Separate
+    /// from `since`, which a full pass never moves. `None` when no full pass
+    /// is unfinished. Older binaries drop it when they rewrite the row; the
+    /// next full pass then starts over.
+    pub full_cursor: Option<DateTime<Utc>>,
 }
 
 /// Extra state kept in `sync_state.state_json`.
@@ -39,6 +46,8 @@ struct StateJson {
     partial: bool,
     #[serde(default)]
     pass_started_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    full_cursor: Option<i64>,
 }
 
 /// Local filter for `candidates` (zero requests).
@@ -66,6 +75,10 @@ pub struct SaveStats {
     pub changed: u32,
     /// Rows already up to date, or older than the stored copy (not written).
     pub unchanged: u32,
+    /// Existing rows whose body was not indexed before ([`body_indexed`]
+    /// false) and now is.
+    #[serde(default)]
+    pub bodies_indexed: u32,
 }
 
 /// `issues.state` of a tombstone: an issue GitHub definitively said is no
@@ -232,8 +245,16 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
-            let select =
-                format!("SELECT {ISSUE_COLUMNS} FROM issues WHERE repo = ?1 AND number = ?2");
+            // The row, and whether its `raw_json` reflects the body
+            // ([`body_indexed`]: a `body_excerpt` or `body` key, even null).
+            let select = format!(
+                "SELECT {ISSUE_COLUMNS},
+                     CASE WHEN json_valid(raw_json)
+                          THEN json_type(raw_json, '$.{BODY_EXCERPT_KEY}') IS NOT NULL
+                               OR json_type(raw_json, '$.body') IS NOT NULL
+                          ELSE 0 END
+                 FROM issues WHERE repo = ?1 AND number = ?2"
+            );
             let mut select = tx.prepare(&select)?;
             let mut upsert = tx.prepare(
                 "INSERT INTO issues (repo, number, title, state, labels_json, assignees_json,
@@ -249,11 +270,13 @@ impl Store {
             for (row, raw) in rows {
                 let repo = row.issue.repo.to_string();
                 let number = i64::try_from(row.issue.number)?;
-                let existing = select
-                    .query_row(params![repo, number], raw_issue)
-                    .optional()?
-                    .map(RawIssue::into_row)
-                    .transpose()?;
+                let found = select
+                    .query_row(params![repo, number], |found| {
+                        Ok((raw_issue(found)?, found.get::<_, bool>(10)?))
+                    })
+                    .optional()?;
+                let had_body = found.as_ref().is_none_or(|(_, indexed)| *indexed);
+                let existing = found.map(|(raw, _)| raw.into_row()).transpose()?;
                 match &existing {
                     Some(old) if old.state.as_str() == GONE_STATE => {
                         if row.fetched_at.timestamp() <= old.fetched_at.timestamp() {
@@ -272,6 +295,9 @@ impl Store {
                         stats.new += 1;
                         stats.new_refs.push(row.issue.clone());
                     }
+                }
+                if !had_body && body_indexed(raw) {
+                    stats.bodies_indexed += 1;
                 }
                 upsert.execute(params![
                     repo,
@@ -428,6 +454,7 @@ impl Store {
             last_sync_at: last_sync_at.map(from_unix).transpose()?,
             partial: extra.partial,
             pass_started_at: extra.pass_started_at.map(from_unix).transpose()?,
+            full_cursor: extra.full_cursor.map(from_unix).transpose()?,
         })
     }
 
@@ -435,6 +462,7 @@ impl Store {
         let extra = StateJson {
             partial: state.partial,
             pass_started_at: state.pass_started_at.map(|t| t.timestamp()),
+            full_cursor: state.full_cursor.map(|t| t.timestamp()),
         };
         self.conn.execute(
             "INSERT INTO sync_state (repo, since, last_full_at, last_sync_at, state_json)

@@ -13,6 +13,7 @@ use contrib_scout_core::transport::fixture::Recorded;
 use contrib_scout_core::transport::{ApiResponse, FixtureTransport};
 use contrib_scout_core::{Freshness, IssueRef, RepoName, ScoutError};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 const FIRST: &str = "/repos/o/r/issues?state=open&sort=updated&direction=asc&per_page=100";
@@ -810,6 +811,430 @@ fn body_indexed_tells_a_blank_body_from_a_row_indexed_before_excerpts() {
     for number in [2, 3] {
         assert!(get(number).body_indexed, "#{number}");
         assert_eq!(get(number).body_excerpt, None, "#{number}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Full re-listing (`sync --full`)
+// ---------------------------------------------------------------------------
+
+/// `updated_at` of issue `n` in the full-listing tests: 01:00 plus `n` seconds.
+fn tick(n: u64) -> DateTime<Utc> {
+    at(1, 0) + TimeDelta::seconds(i64::try_from(n).unwrap())
+}
+
+fn open_issue(n: u64) -> Value {
+    issue(n, tick(n), "open", 0)
+}
+
+const NEXT: &str = "https://api.github.com/repositories/1/issues?state=open&page=2";
+
+fn full_from(since: u64) -> String {
+    format!("{FIRST}&since={}", iso(tick(since)))
+}
+
+fn listing(numbers: std::ops::RangeInclusive<u64>, more: bool) -> ApiResponse {
+    page(numbers.map(open_issue).collect(), more.then_some(NEXT))
+}
+
+/// Stores `numbers` as rows indexed before excerpts existed (no `body`, no
+/// `body_excerpt`), with the incremental state of [`seed_incremental`].
+fn seed_without_bodies(h: &Harness, numbers: std::ops::RangeInclusive<u64>) {
+    let rows: Vec<_> = numbers
+        .map(|n| {
+            let mut raw = open_issue(n);
+            raw.as_object_mut().unwrap().remove("body");
+            (parse_issue_row(&repo(), &raw, at(9, 0)).unwrap(), raw)
+        })
+        .collect();
+    h.store.lock().unwrap().save_issues(&rows).unwrap();
+    seed_incremental(h);
+}
+
+fn indexed_bodies(h: &Harness) -> BTreeMap<u64, (bool, Option<String>)> {
+    h.store
+        .lock()
+        .unwrap()
+        .open_issues(&[])
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.row.issue.number, (r.body_indexed, r.body_excerpt)))
+        .collect()
+}
+
+/// The state [`seed_incremental`] stores, which a full pass must not move.
+fn assert_incremental_state_kept(state: &SyncState) {
+    assert_eq!(state.since, Some(at(10, 0)), "watermark moved");
+    assert_eq!(state.last_sync_at, Some(at(10, 0)), "TTL clock moved");
+    assert!(!state.partial && state.pass_started_at.is_none());
+}
+
+#[test]
+fn full_sync_of_250_items_takes_3_requests_fills_excerpts_and_keeps_since() {
+    let h = harness(10);
+    seed_without_bodies(&h, 1..=249);
+    assert!(indexed_bodies(&h).values().all(|(indexed, _)| !indexed));
+    // Keyset pages of 100; the inclusive `since` returns each boundary item.
+    h.fixture.expect_get(FIRST, listing(1..=100, true));
+    h.fixture
+        .expect_get(full_from(100), listing(100..=199, true));
+    h.fixture
+        .expect_get(full_from(199), listing(199..=250, false));
+
+    let before = Utc::now();
+    let report = h.indexer.sync_full(&repo()).unwrap();
+    h.fixture.assert_drained();
+    assert!(report.full && !report.first_pass && !report.partial);
+    assert_eq!((report.requests, report.pages), (3, 3));
+    assert_eq!(report.since, None, "a full pass starts without since");
+    // Only #250 is new; every other row was listed again, not first seen.
+    assert_eq!(report.new_refs, [issue_ref(250)]);
+    assert_eq!(
+        (report.new_issues, report.updated, report.unchanged),
+        (1, 1, 249)
+    );
+    assert_eq!(report.bodies_indexed, 249);
+    assert_eq!(report.watermark, Some(at(10, 0)), "watermark unchanged");
+
+    let bodies = indexed_bodies(&h);
+    assert_eq!(bodies.len(), 250);
+    for (n, (indexed, excerpt)) in &bodies {
+        assert!(indexed, "#{n}");
+        assert_eq!(excerpt.as_deref(), Some(format!("Body of {n}").as_str()));
+    }
+    let state = h.store.lock().unwrap().sync_state(&repo()).unwrap();
+    assert_incremental_state_kept(&state);
+    assert!(state.last_full_at.unwrap() >= before - TimeDelta::seconds(1));
+    assert_eq!(state.full_cursor, None);
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(
+        (&json["full"], &json["bodies_indexed"]),
+        (&json!(true), &json!(249))
+    );
+}
+
+#[test]
+fn an_issue_closed_during_a_full_pass_is_picked_up_by_the_next_incremental_sync() {
+    let h = harness(10);
+    seed_without_bodies(&h, 1..=2);
+    // #2 was closed at 10:20: a `state=open` listing never shows it.
+    h.fixture.expect_get(FIRST, listing(1..=1, false));
+    let report = h.indexer.sync_full(&repo()).unwrap();
+    h.fixture.assert_drained();
+    assert!(!report.partial);
+    assert_eq!(stored_state(&h, 2), "open");
+
+    // The next incremental pass still lists from the old watermark (10:00
+    // minus the 10-minute overlap) and sees the closure.
+    h.fixture.expect_get(
+        format!("{ALL_SINCE}2026-11-20T09:50:00Z"),
+        page(vec![issue(2, at(10, 20), "closed", 1)], None),
+    );
+    let report = h.indexer.sync(&repo(), Freshness::Default).unwrap();
+    h.fixture.assert_drained();
+    assert!(!report.full && !report.partial);
+    assert_eq!(report.since, Some(at(9, 50)));
+    assert_eq!(stored_state(&h, 2), "closed");
+}
+
+#[test]
+fn a_full_pass_cut_short_is_partial_and_resumes_from_its_cursor() {
+    let store = Store::memory().unwrap().shared();
+    let h = harness_on(store.clone(), 1, Config::default());
+    seed_without_bodies(&h, 1..=150);
+    h.fixture.expect_get(FIRST, listing(1..=100, true));
+    let report = h.indexer.sync_full(&repo()).unwrap();
+    h.fixture.assert_drained();
+    assert!(report.full && report.partial && report.limit_reached);
+    assert_eq!((report.requests, report.bodies_indexed), (1, 100));
+    assert!(
+        report.warnings.len() == 1
+            && report.warnings[0].contains("budget")
+            && report.warnings[0].contains("sync --full o/r"),
+        "{:?}",
+        report.warnings
+    );
+    let state = store.lock().unwrap().sync_state(&repo()).unwrap();
+    assert_eq!(state.full_cursor, Some(tick(100)));
+    assert_incremental_state_kept(&state);
+    assert_eq!(state.last_full_at, Some(at(0, 0)), "not complete");
+
+    // An incremental pass in between keeps the cursor and does not resume it.
+    let h = harness_on(store.clone(), 10, Config::default());
+    h.fixture.expect_get(
+        format!("{ALL_SINCE}2026-11-20T09:50:00Z"),
+        page(vec![], None),
+    );
+    let report = h.indexer.sync(&repo(), Freshness::Fresh).unwrap();
+    h.fixture.assert_drained();
+    assert!(!report.partial);
+    let state = store.lock().unwrap().sync_state(&repo()).unwrap();
+    assert_eq!(state.full_cursor, Some(tick(100)));
+    let watermark = state.since;
+
+    // The next full pass resumes from the cursor.
+    let h = harness_on(store.clone(), 10, Config::default());
+    h.fixture
+        .expect_get(full_from(100), listing(100..=150, false));
+    let report = h.indexer.sync_full(&repo()).unwrap();
+    h.fixture.assert_drained();
+    assert!(report.full && !report.partial);
+    assert_eq!(report.since, Some(tick(100)));
+    assert_eq!((report.requests, report.bodies_indexed), (1, 50));
+    assert!(report.new_refs.is_empty());
+    assert!(indexed_bodies(&h).values().all(|(indexed, _)| *indexed));
+    let state = store.lock().unwrap().sync_state(&repo()).unwrap();
+    assert_eq!(state.full_cursor, None);
+    assert_eq!(state.since, watermark, "watermark unchanged");
+    assert!(state.last_full_at > Some(at(0, 0)));
+}
+
+#[test]
+fn a_full_pass_cut_short_in_a_cluster_keeps_the_progress_before_it() {
+    let h = harness(3);
+    seed_without_bodies(&h, 1..=150);
+    {
+        let mut store = h.store.lock().unwrap();
+        let mut state = store.sync_state(&repo()).unwrap();
+        state.full_cursor = Some(tick(1));
+        store.save_sync_state(&repo(), &state).unwrap();
+    }
+    h.fixture.expect_get(full_from(1), listing(1..=100, true));
+    // Only items at 01:01:40 itself: no keyset progress, so `Link` is
+    // followed, and the budget runs out on its second page.
+    let cluster = vec![
+        issue(100, tick(100), "open", 0),
+        issue(101, tick(100), "open", 0),
+    ];
+    h.fixture
+        .expect_get(full_from(100), page(cluster, Some(NEXT)));
+    let next2 = "https://api.github.com/repositories/1/issues?state=open&page=3";
+    h.fixture.expect_get(
+        NEXT,
+        page(vec![issue(102, tick(100), "open", 0)], Some(next2)),
+    );
+    let report = h.indexer.sync_full(&repo()).unwrap();
+    h.fixture.assert_drained();
+    assert!(report.partial && report.limit_reached);
+    let state = h.store.lock().unwrap().sync_state(&repo()).unwrap();
+    // Everything before the cluster is stored: resume there, not at 01:00:01.
+    assert_eq!(state.full_cursor, Some(tick(100)));
+    assert_incremental_state_kept(&state);
+}
+
+#[test]
+fn a_full_pass_indexes_a_blank_body_without_an_excerpt() {
+    let h = harness(10);
+    seed_without_bodies(&h, 1..=2);
+    let mut blank = open_issue(1);
+    blank["body"] = json!(" \r\n ");
+    let mut null_body = open_issue(2);
+    null_body["body"] = Value::Null;
+    h.fixture
+        .expect_get(FIRST, page(vec![blank, null_body], None));
+    let report = h.indexer.sync_full(&repo()).unwrap();
+    assert_eq!(report.bodies_indexed, 2);
+    for (n, (indexed, excerpt)) in indexed_bodies(&h) {
+        assert!(indexed, "#{n}");
+        assert_eq!(excerpt, None, "#{n}");
+    }
+}
+
+#[test]
+fn full_on_a_never_synced_repository_is_its_first_pass() {
+    let h = harness(10);
+    h.fixture.expect_get(FIRST, listing(1..=2, false));
+    let before = Utc::now();
+    let report = h.indexer.sync_full(&repo()).unwrap();
+    h.fixture.assert_drained();
+    assert!(report.full && report.first_pass && !report.partial);
+    assert_eq!(report.new_refs, [issue_ref(1), issue_ref(2)]);
+    let state = h.store.lock().unwrap().sync_state(&repo()).unwrap();
+    // A first pass sets the watermark, as a plain first sync does.
+    let since = state.since.unwrap();
+    assert!(since >= before - TimeDelta::seconds(1));
+    assert!(state.last_full_at.is_some() && state.full_cursor.is_none());
+
+    // A second full pass re-lists the same issues: none is new, `since` stays.
+    h.fixture.expect_get(FIRST, listing(1..=3, false));
+    let report = h.indexer.sync_full(&repo()).unwrap();
+    h.fixture.assert_drained();
+    assert!(report.full && !report.first_pass);
+    assert_eq!(report.new_refs, [issue_ref(3)]);
+    assert_eq!(report.bodies_indexed, 0);
+    let state = h.store.lock().unwrap().sync_state(&repo()).unwrap();
+    assert_eq!(state.since, Some(since));
+}
+
+/// A full pass of `o/r` that waits for the sync lock while another process
+/// completes a full listing (new `last_full_at`) and leaves `full_cursor`
+/// as `cursor` (a later full pass of its own cut short), then lets go.
+fn full_pass_after_another(
+    cursor: Option<DateTime<Utc>>,
+    script: &[(String, ApiResponse)],
+) -> (Harness, contrib_scout_core::index::SyncReport) {
+    let db = temp_db("sync-full-lock");
+    let store = Store::open(&db).unwrap().shared();
+    let h = harness_on(
+        store.clone(),
+        10,
+        Config {
+            lock_wait: "5s".into(),
+            ..Config::default()
+        },
+    );
+    seed_incremental(&h);
+    for (path, response) in script {
+        h.fixture.expect_get(path.as_str(), response.clone());
+    }
+    let mut other = Store::open(&db).unwrap();
+    let held = other
+        .lock_scope("sync o/r", std::time::Duration::ZERO)
+        .unwrap();
+    assert!(held.is_some());
+
+    let report = std::thread::scope(|scope| {
+        let syncing = scope.spawn(|| h.indexer.sync_full(&repo()).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let mut state = other.sync_state(&repo()).unwrap();
+        state.last_full_at = Some(at(11, 0));
+        state.full_cursor = cursor;
+        other.save_sync_state(&repo(), &state).unwrap();
+        drop(held);
+        syncing.join().unwrap()
+    });
+    (h, report)
+}
+
+#[test]
+fn a_full_pass_is_skipped_when_another_completed_one_while_it_waited() {
+    let (h, report) = full_pass_after_another(None, &[]);
+    assert_eq!(report.skipped, Some(SyncSkip::Fresh));
+    assert!(report.full);
+    assert!(
+        report.warnings[0].contains("completed a full listing"),
+        "{:?}",
+        report.warnings
+    );
+    assert_eq!(h.fixture.request_count(), 0);
+}
+
+#[test]
+fn a_full_pass_still_runs_after_the_wait_when_a_cursor_is_pending() {
+    // Another full listing completed, but a later one was cut short: its
+    // cursor is pending, so this pass resumes it rather than skipping.
+    let script = [(full_from(100), listing(100..=101, false))];
+    let (h, report) = full_pass_after_another(Some(tick(100)), &script);
+    h.fixture.assert_drained();
+    assert_eq!(report.skipped, None, "{:?}", report.warnings);
+    assert!(report.full && !report.partial);
+    assert_eq!(report.since, Some(tick(100)));
+    let state = h.store.lock().unwrap().sync_state(&repo()).unwrap();
+    assert_eq!(state.full_cursor, None);
+}
+
+#[test]
+fn a_full_pass_past_a_cluster_advances_its_cursor_and_completes() {
+    let store = Store::memory().unwrap().shared();
+    let h = harness_on(store.clone(), 4, Config::default());
+    seed_without_bodies(&h, 1..=260);
+    // Run 1 (4 requests): page 1, the cluster at 01:01:40 by `Link` (#261 is
+    // new), past it by keyset, then one more keyset page; the 5th request is
+    // refused.
+    h.fixture.expect_get(FIRST, listing(1..=100, true));
+    let cluster = vec![
+        issue(100, tick(100), "open", 0),
+        issue(261, tick(100), "open", 0),
+    ];
+    h.fixture
+        .expect_get(full_from(100), page(cluster, Some(NEXT)));
+    h.fixture.expect_get(NEXT, listing(101..=150, true));
+    h.fixture
+        .expect_get(full_from(150), listing(150..=200, true));
+    let report = h.indexer.sync_full(&repo()).unwrap();
+    h.fixture.assert_drained();
+    assert!(report.partial && report.limit_reached);
+    assert_eq!(
+        report.warnings.len(),
+        1,
+        "one warning: {:?}",
+        report.warnings
+    );
+    let state = store.lock().unwrap().sync_state(&repo()).unwrap();
+    // Past the cluster: resume from how far the pass got, not the cluster.
+    assert_eq!(state.full_cursor, Some(tick(200)));
+
+    // Run 2 resumes there and completes.
+    let h = harness_on(store.clone(), 4, Config::default());
+    h.fixture
+        .expect_get(full_from(200), listing(200..=260, false));
+    let report = h.indexer.sync_full(&repo()).unwrap();
+    h.fixture.assert_drained();
+    assert!(!report.partial);
+    let state = store.lock().unwrap().sync_state(&repo()).unwrap();
+    assert_eq!(state.full_cursor, None);
+    assert!(state.last_full_at > Some(at(0, 0)));
+    assert_incremental_state_kept(&state);
+    assert!(indexed_bodies(&h).values().all(|(indexed, _)| *indexed));
+}
+
+#[test]
+fn a_full_pass_that_dies_mid_pass_resumes_from_its_last_page_checkpoint() {
+    let store = Store::memory().unwrap().shared();
+    let h = harness_on(store.clone(), 10, Config::default());
+    seed_without_bodies(&h, 1..=150);
+    h.fixture.expect_get(FIRST, listing(1..=100, true));
+    // A failure that is not resumable ends the run before its final state
+    // is written, as a crash or kill would: only the page checkpoint counts.
+    h.fixture
+        .expect_get(full_from(100), ApiResponse::new(200, "not json"));
+    assert!(h.indexer.sync_full(&repo()).is_err());
+    h.fixture.assert_drained();
+    let state = store.lock().unwrap().sync_state(&repo()).unwrap();
+    assert_eq!(state.full_cursor, Some(tick(100)));
+    assert_incremental_state_kept(&state);
+
+    let h = harness_on(store.clone(), 10, Config::default());
+    h.fixture
+        .expect_get(full_from(100), listing(100..=150, false));
+    let report = h.indexer.sync_full(&repo()).unwrap();
+    h.fixture.assert_drained();
+    assert!(!report.partial);
+    assert_eq!(report.since, Some(tick(100)));
+}
+
+#[test]
+fn a_partial_incremental_pass_keeps_a_pending_full_cursor() {
+    // Cut short by the budget (final state), or dying after its first page
+    // (only the page checkpoint is written).
+    for dies in [false, true] {
+        let h = harness(if dies { 10 } else { 1 });
+        seed_incremental(&h);
+        {
+            let mut store = h.store.lock().unwrap();
+            let mut state = store.sync_state(&repo()).unwrap();
+            state.full_cursor = Some(tick(100));
+            store.save_sync_state(&repo(), &state).unwrap();
+        }
+        let more = "https://api.github.com/repositories/1/issues?state=all&page=2";
+        h.fixture.expect_get(
+            format!("{ALL_SINCE}2026-11-20T09:50:00Z"),
+            page(vec![issue(1, at(10, 5), "open", 0)], Some(more)),
+        );
+        if dies {
+            h.fixture.expect_get(
+                format!("{ALL_SINCE}2026-11-20T10:05:00Z"),
+                ApiResponse::new(200, "not json"),
+            );
+            assert!(h.indexer.sync(&repo(), Freshness::Fresh).is_err());
+        } else {
+            let report = h.indexer.sync(&repo(), Freshness::Fresh).unwrap();
+            assert!(report.partial && !report.full);
+        }
+        h.fixture.assert_drained();
+        let state = h.store.lock().unwrap().sync_state(&repo()).unwrap();
+        assert!(state.partial, "dies: {dies}");
+        assert_eq!(state.full_cursor, Some(tick(100)), "dies: {dies}");
     }
 }
 

@@ -11,6 +11,12 @@
 //! repositories that passed the policy check (`discover`, `repo show`).
 //! Profiles run last so they never starve the issue index of budget; a
 //! profile failure is reported per repository and never fails the sync.
+//!
+//! `--full` re-lists every open issue instead (`GitHubIndexer::sync_full`),
+//! which fills the body excerpts of rows indexed before excerpts existed and
+//! never moves the incremental watermark. With `--all-tracked` it serves
+//! repositories never listed in full first, then unfinished full passes,
+//! then the oldest `last_full_at` (`data.order: "oldest_full_first"`).
 
 use super::Context;
 use crate::render::{Exit, Report};
@@ -24,7 +30,7 @@ use contrib_scout_core::models::Stance;
 use contrib_scout_core::policy::reminder_for;
 use contrib_scout_core::profile::{GitHubProfiler, RepoProfiler};
 use contrib_scout_core::store::tracked::TrackedStatus;
-use contrib_scout_core::store::{SharedStore, Store};
+use contrib_scout_core::store::{SharedStore, Store, SyncState};
 use contrib_scout_core::{Freshness, RepoName, ScoutError};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -42,6 +48,12 @@ pub struct SyncArgs {
     /// Repositories to sync (owner/repo); required unless --all-tracked.
     #[arg(value_name = "OWNER/REPO")]
     pub repos: Vec<RepoName>,
+    /// Re-list every open issue, ignoring the TTL, to index the bodies of
+    /// rows stored without one; about 1 request per 100 open issues and PRs.
+    /// Never moves the incremental watermark; a pass cut short resumes on
+    /// the next `sync --full`. Not with --offline.
+    #[arg(long)]
+    pub full: bool,
 }
 
 /// What happened to a repository's metadata profile during `sync`
@@ -119,6 +131,7 @@ pub(crate) fn sync_repos(
     config: &Config,
     repos: &[RepoName],
     freshness: Freshness,
+    full: bool,
 ) -> Result<SyncRun> {
     let indexer = GitHubIndexer::new(gateway.clone(), store.clone(), config.clone());
     let mut run = SyncRun {
@@ -129,7 +142,12 @@ pub(crate) fn sync_repos(
         profile_warnings: Vec::new(),
     };
     for repo in repos {
-        match indexer.sync(repo, freshness) {
+        let result = if full {
+            indexer.sync_full(repo)
+        } else {
+            indexer.sync(repo, freshness)
+        };
+        match result {
             Ok(report) => run.reports.push(report),
             Err(error) => {
                 run.failures.push(json!({
@@ -267,6 +285,39 @@ pub(crate) fn stalest_first(
         .collect()
 }
 
+/// The `--all-tracked --full` order (`data.order: "oldest_full_first"`): a
+/// full pass leaves `last_sync_at` alone, so [`stalest_first`] would hand a
+/// small budget the same names on every run. Instead: never listed in full
+/// (no `last_full_at`: the full pass is their first pass) first, then
+/// unfinished full passes (`full_cursor`), then by oldest `last_full_at`;
+/// ties by name. Each entry is a repository with its stored sync state.
+pub(crate) fn oldest_full_first(mut entries: Vec<(RepoName, SyncState)>) -> Vec<RepoName> {
+    // Stable: `tracked_status` lists by name, so ties keep name order.
+    entries.sort_by_key(|(_, state)| match (state.last_full_at, state.full_cursor) {
+        (None, _) => (0, None),
+        (Some(at), Some(_)) => (1, Some(at)),
+        (Some(at), None) => (2, Some(at)),
+    });
+    entries.into_iter().map(|(repo, _)| repo).collect()
+}
+
+/// Every tracked repository in [`oldest_full_first`] order. Local only.
+pub(crate) fn tracked_full_order(
+    store: &Store,
+    now: DateTime<Utc>,
+    ttl: Duration,
+) -> Result<Vec<RepoName>> {
+    let entries = store
+        .tracked_status(now, ttl)?
+        .into_iter()
+        .map(|status| {
+            let state = store.sync_state(&status.tracked.repo)?;
+            Ok((status.tracked.repo, state))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(oldest_full_first(entries))
+}
+
 /// Every tracked repository in [`stalest_first`] order. Local only.
 pub(crate) fn tracked_sync_order(
     store: &Store,
@@ -294,13 +345,24 @@ pub fn run(ctx: &mut Context<'_>, args: &SyncArgs) -> Result<Report> {
         )
         .into());
     }
+    if args.full && ctx.cli.offline {
+        return Err(ScoutError::Usage(
+            "--full re-lists open issues from GitHub; it cannot run with --offline".into(),
+        )
+        .into());
+    }
     let services = ctx.services()?;
     let repos: Vec<RepoName> = if args.all_tracked {
         let store = services
             .store
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        tracked_sync_order(&store, ctx.now, services.config.ttls().issue_index)?
+        let ttl = services.config.ttls().issue_index;
+        if args.full {
+            tracked_full_order(&store, ctx.now, ttl)?
+        } else {
+            tracked_sync_order(&store, ctx.now, ttl)?
+        }
     } else {
         let mut seen = std::collections::BTreeSet::new();
         args.repos
@@ -315,6 +377,7 @@ pub fn run(ctx: &mut Context<'_>, args: &SyncArgs) -> Result<Report> {
         &services.config,
         &repos,
         ctx.freshness(),
+        args.full,
     )?;
     // Every repository failed: report the failure itself (exit 1).
     if run.reports.is_empty() {
@@ -325,7 +388,11 @@ pub fn run(ctx: &mut Context<'_>, args: &SyncArgs) -> Result<Report> {
 
     let mut data = json!({ "repos": run.repos_json()?, "failed": run.failures });
     if args.all_tracked {
-        data["order"] = json!("stalest_first");
+        data["order"] = json!(if args.full {
+            "oldest_full_first"
+        } else {
+            "stalest_first"
+        });
     }
     let mut report = Report::new(data).records("repos");
     {
@@ -384,21 +451,36 @@ fn sync_line(sync: &SyncReport, profile: &ProfileRefresh) -> String {
     use contrib_scout_core::index::SyncSkip;
     let mut line = match sync.skipped {
         Some(SyncSkip::Offline) => format!("{}: skipped (offline)", sync.repo),
+        Some(SyncSkip::Fresh) if sync.full => format!(
+            "{}: skipped (another agent completed a full listing meanwhile)",
+            sync.repo
+        ),
         Some(SyncSkip::Fresh) => format!("{}: up to date (synced within the TTL)", sync.repo),
         Some(SyncSkip::Locked) => format!("{}: skipped (another agent is syncing)", sync.repo),
         None => {
             let mut line = format!(
-                "{}: {} new, {} updated, {} unchanged, {} PRs skipped ({} request{})",
+                "{}: {}{} new, {} updated, {} unchanged, {} PRs skipped",
                 sync.repo,
+                if sync.full { "full pass, " } else { "" },
                 sync.new_issues,
                 sync.updated - sync.new_issues,
                 sync.unchanged,
                 sync.skipped_prs,
+            );
+            if sync.full {
+                line.push_str(&format!(", {} gained an indexed body", sync.bodies_indexed));
+            }
+            line.push_str(&format!(
+                " ({} request{})",
                 sync.requests,
                 if sync.requests == 1 { "" } else { "s" }
-            );
+            ));
             if sync.partial {
-                line.push_str(" [partial: run sync again to resume]");
+                line.push_str(if sync.full {
+                    " [partial: run sync --full again to resume]"
+                } else {
+                    " [partial: run sync again to resume]"
+                });
             }
             line
         }
@@ -506,7 +588,15 @@ mod tests {
     }
 
     fn sync(h: &Harness, mode: Freshness) -> SyncRun {
-        sync_repos(&h.gateway, &h.store, &Config::default(), &[repo()], mode).unwrap()
+        sync_repos(
+            &h.gateway,
+            &h.store,
+            &Config::default(),
+            &[repo()],
+            mode,
+            false,
+        )
+        .unwrap()
     }
 
     fn stored_language(h: &Harness) -> Option<String> {
@@ -599,7 +689,15 @@ mod tests {
         let h = harness(10);
         h.fixture.expect_get(ISSUES, issues_page());
         h.fixture.expect_get(PROFILE, repo_body());
-        sync_repos(&h.gateway, &h.store, &config, &[repo()], Freshness::Default).unwrap();
+        sync_repos(
+            &h.gateway,
+            &h.store,
+            &config,
+            &[repo()],
+            Freshness::Default,
+            false,
+        )
+        .unwrap();
 
         let again = harness_on(h.store.clone(), 10);
         again.fixture.expect_network_down(PROFILE);
@@ -609,6 +707,7 @@ mod tests {
             &config,
             &[repo()],
             Freshness::Default,
+            false,
         )
         .unwrap();
         again.fixture.assert_drained();
@@ -679,6 +778,127 @@ mod tests {
         assert_eq!(h.fixture.request_count(), 1, "issues only");
         assert_eq!(run.profiles[0].reason.as_deref(), Some("policy_bans"));
         assert!(run.profile_warnings.is_empty());
+    }
+
+    #[test]
+    fn full_sync_reports_a_full_pass_and_the_bodies_it_indexed() {
+        let h = harness(10);
+        {
+            // Issue 1 indexed before excerpts existed (no `body` key), and a
+            // completed first pass.
+            let mut raw = serde_json::from_slice::<Value>(&issues_page().body).unwrap()[0].clone();
+            raw.as_object_mut().unwrap().remove("body");
+            let row =
+                contrib_scout_core::index::parse_issue_row(&repo(), &raw, Utc::now()).unwrap();
+            let mut store = h.store.lock().unwrap();
+            store.save_issues(&[(row, raw)]).unwrap();
+            let at = Utc::now() - chrono::TimeDelta::hours(2);
+            store
+                .save_sync_state(
+                    &repo(),
+                    &SyncState {
+                        since: Some(at),
+                        last_full_at: Some(at),
+                        last_sync_at: Some(at),
+                        ..SyncState::default()
+                    },
+                )
+                .unwrap();
+        }
+        h.fixture.expect_get(ISSUES, issues_page());
+        h.fixture.expect_get(PROFILE, repo_body());
+        let run = sync_repos(
+            &h.gateway,
+            &h.store,
+            &Config::default(),
+            &[repo()],
+            Freshness::Default,
+            true,
+        )
+        .unwrap();
+        h.fixture.assert_drained();
+        let report = &run.reports[0];
+        assert!(report.full && !report.first_pass && !report.partial);
+        assert!(!report.has_changes(), "only the body was indexed");
+        let repos = run.repos_json().unwrap();
+        assert_eq!(repos[0]["full"], true);
+        assert_eq!(repos[0]["bodies_indexed"], 1);
+        assert_eq!(repos[0]["new_refs"], json!([]));
+        let line = sync_line(report, &run.profiles[0]);
+        assert!(
+            line.starts_with("o/r: full pass, 0 new, 0 updated, 1 unchanged")
+                && line.contains("1 gained an indexed body (1 request)"),
+            "{line}"
+        );
+
+        let partial = SyncReport {
+            partial: true,
+            ..report.clone()
+        };
+        let line = sync_line(&partial, &run.profiles[0]);
+        assert!(
+            line.contains("[partial: run sync --full again to resume]"),
+            "{line}"
+        );
+        let incremental = SyncReport {
+            full: false,
+            ..report.clone()
+        };
+        let line = sync_line(&incremental, &run.profiles[0]);
+        assert!(
+            !line.contains("full pass") && !line.contains("indexed body"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn oldest_full_first_orders_first_passes_then_unfinished_then_oldest() {
+        let now = Utc::now();
+        let ago = |hours: i64| Some(now - chrono::TimeDelta::hours(hours));
+        let listed = vec![
+            (
+                "o/cut",
+                SyncState {
+                    last_full_at: ago(1),
+                    full_cursor: ago(30),
+                    ..SyncState::default()
+                },
+            ),
+            (
+                "o/fresh",
+                SyncState {
+                    last_full_at: ago(1),
+                    ..SyncState::default()
+                },
+            ),
+            ("o/never", SyncState::default()),
+            (
+                "o/old",
+                SyncState {
+                    last_full_at: ago(5),
+                    ..SyncState::default()
+                },
+            ),
+            // A first pass cut short: `--full` is its first pass.
+            (
+                "o/started",
+                SyncState {
+                    since: ago(3),
+                    partial: true,
+                    ..SyncState::default()
+                },
+            ),
+        ];
+        let order: Vec<String> = oldest_full_first(
+            listed
+                .into_iter()
+                .map(|(name, state)| (name.parse().unwrap(), state))
+                .collect(),
+        )
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        assert_eq!(order, ["o/never", "o/started", "o/cut", "o/old", "o/fresh"]);
     }
 
     type Entry = (TrackedStatus, Option<DateTime<Utc>>);
@@ -765,6 +985,7 @@ mod tests {
                 last_sync_at: back(state.last_sync_at),
                 partial: state.partial,
                 pass_started_at: back(state.pass_started_at),
+                full_cursor: state.full_cursor,
             };
             store.save_sync_state(repo, &aged).unwrap();
         }
@@ -788,7 +1009,15 @@ mod tests {
             tracked_sync_order(&store, chrono::Utc::now(), config.ttls().issue_index).unwrap()
         };
         assert_eq!(order.len(), names.len());
-        let run = sync_repos(&h.gateway, &h.store, config, &order, Freshness::Default).unwrap();
+        let run = sync_repos(
+            &h.gateway,
+            &h.store,
+            config,
+            &order,
+            Freshness::Default,
+            false,
+        )
+        .unwrap();
         let served = run
             .reports
             .iter()
