@@ -76,6 +76,7 @@ const COMMANDS: &[&[&str]] = &[
     &["config"],
     &["config", "get"],
     &["config", "set"],
+    &["config", "list"],
 ];
 
 #[test]

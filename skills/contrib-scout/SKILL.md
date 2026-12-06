@@ -123,8 +123,8 @@ All are local and send no requests unless noted.
 - `claim list [--all] [--status active|submitted|released|expired]` — your claims (`--all`: every agent's). Without `--status` it lists live claims (active and submitted).
 - `gate log ['owner/repo#123'] [--limit N] [--full]` — past gate decisions, newest first; `--full` adds the stored report.
 - `track add|rm|list`, `sync owner/repo...` or `sync --all-tracked` (one of the two is required) — the scheduled refresh set (`sync` sends requests).
-- `quota` — shared quota and window usage. `cache stats`, `cache prune [--older-than D] [--gate-log-older-than D]` — cache size and pruning; never removes marks or history, and the gate log only with its own flag.
-- `config get|set <key> [value]` — configuration.
+- `quota` — shared quota and window usage, `usable` headroom above each reserve, and per-agent usage (`data.agents`). `cache stats`, `cache prune [--older-than D] [--gate-log-older-than D]` — cache size and pruning; never removes marks or history, and the gate log only with its own flag.
+- `config get|set <key> [value]` — configuration. `config list` — every key with its value and default.
 - Global options: `--json`, `--ndjson`, `--offline`, `--fresh`, `--max-requests N`, `--agent ID`, `--db PATH`, `--config PATH`, `-v`, `--no-color`. With `--json` or `--ndjson` every failure, including a bad argument, is reported as an `error` envelope on stdout.
 
 ## Exit codes

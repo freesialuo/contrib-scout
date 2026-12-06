@@ -13,6 +13,7 @@ use crate::error::{Result, ScoutError};
 use crate::models::AgentId;
 use chrono::{DateTime, TimeDelta, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::Serialize;
 
 /// What [`Store::reserve_requests`] granted.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +24,44 @@ pub struct Reserved {
     /// it ends. If the caller gives up instead of waiting, it settles `ids`
     /// as never sent.
     pub pause: Option<RatePause>,
+}
+
+/// Requests one agent logged in the all-agent windows (see
+/// [`Store::requests_by_agent`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AgentUsage {
+    /// The `request_log.agent_id`; `None` for requests sent without an agent.
+    pub agent: Option<String>,
+    pub last_minute: u32,
+    pub last_hour: u32,
+}
+
+/// The last observed `remaining` for `resource` minus the requests reserved
+/// since that observation and still in flight, with the snapshot's
+/// `reset_at` (Unix seconds); `None` when no snapshot was observed.
+///
+/// In-flight requests (status `NULL`; failed sends are settled as 0 and
+/// unsent ones deleted) are not in `remaining` yet. One statement, so the
+/// snapshot and the count are read consistently.
+fn estimated_remaining(conn: &Connection, resource: Resource) -> Result<Option<(u32, i64)>> {
+    let row: Option<(u32, i64, u32)> = conn
+        .query_row(
+            "SELECT remaining, reset_at,
+                    (SELECT COUNT(*) FROM request_log
+                     WHERE request_log.resource = quota.resource
+                       AND status IS NULL AND at >= quota.observed_at)
+             FROM quota WHERE resource = ?1",
+            params![resource.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(remaining, reset_at, in_flight)| (remaining.saturating_sub(in_flight), reset_at)))
+}
+
+/// Whether a snapshot resetting at `reset_at` (Unix seconds) still limits
+/// requests at `now`; once its reset has passed it is stale and ignored.
+fn reserve_applies(reset_at: i64, now: DateTime<Utc>) -> bool {
+    reset_at > now.timestamp()
 }
 
 /// `instant` as Unix seconds, rounded up (a stored pause may end late, never early).
@@ -277,28 +316,11 @@ impl Store {
         )?;
         let pause = active_pause(&tx, resource, now)?;
         // Re-read inside the write lock so the check and the insert are atomic.
-        let fresh: Option<(u32, i64, i64)> = tx
-            .query_row(
-                "SELECT remaining, reset_at, observed_at FROM quota WHERE resource = ?1",
-                params![resource.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-        if let Some((remaining, reset_at, observed_at)) = fresh {
-            // Requests other agents reserved after the snapshot and are still
-            // waiting for (status `NULL`; failed sends are settled as 0 and
-            // unsent ones deleted) are not in `remaining` yet. Older
-            // in-flight requests and the per-second granularity of
-            // `observed_at` can still slip through; the all-agent windows
-            // below bound that.
-            let in_flight: u32 = tx.query_row(
-                "SELECT COUNT(*) FROM request_log
-                 WHERE resource = ?1 AND status IS NULL AND at >= ?2",
-                params![resource.as_str(), observed_at],
-                |row| row.get(0),
-            )?;
-            let remaining = remaining.saturating_sub(in_flight);
-            if remaining <= reserve && reset_at > now.timestamp() {
+        // In-flight requests are estimated as in `estimated_remaining`; older
+        // ones and the per-second granularity of `observed_at` can still slip
+        // through, and the all-agent windows below bound that.
+        if let Some((remaining, reset_at)) = estimated_remaining(&tx, resource)? {
+            if reserve_applies(reset_at, now) && remaining <= reserve {
                 return Err(ScoutError::QuotaReserved {
                     resource,
                     remaining,
@@ -381,5 +403,48 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Requests each agent logged in the last minute and the last hour before
+    /// `now`, pending reservations included, with the window boundary of
+    /// [`Store::requests_since`] (`at >= now - window`, whole seconds), so
+    /// the per-agent sums equal the all-agent window counts. Agents without
+    /// a request in the last hour are left out. Sorted by `last_hour`
+    /// descending, then by agent, requests without an agent last.
+    pub fn requests_by_agent(&self, now: DateTime<Utc>) -> Result<Vec<AgentUsage>> {
+        let minute_ago = (now - TimeDelta::minutes(1)).timestamp();
+        let hour_ago = (now - TimeDelta::hours(1)).timestamp();
+        let mut statement = self.conn.prepare(
+            "SELECT agent_id, SUM(at >= ?1), COUNT(*) FROM request_log
+             WHERE at >= ?2
+             GROUP BY agent_id
+             ORDER BY COUNT(*) DESC, agent_id IS NULL, agent_id",
+        )?;
+        let rows = statement.query_map(params![minute_ago, hour_ago], |row| {
+            Ok(AgentUsage {
+                agent: row.get(0)?,
+                last_minute: row.get(1)?,
+                last_hour: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Headroom above `reserve` for `resource` at `now`, as the quota-reserve
+    /// check of [`Store::reserve_requests`] sees it: the last observed
+    /// `remaining`, minus requests in flight since that observation, minus
+    /// `reserve`, floored at 0. `None` when that check does not apply: no
+    /// snapshot was observed, or its reset has passed. So a one-request
+    /// reservation passes the reserve check exactly when this is `None` or
+    /// above 0 (the all-agent windows can still refuse it). Reads only.
+    pub fn usable(
+        &self,
+        resource: Resource,
+        reserve: u32,
+        now: DateTime<Utc>,
+    ) -> Result<Option<u32>> {
+        Ok(estimated_remaining(&self.conn, resource)?
+            .filter(|&(_, reset_at)| reserve_applies(reset_at, now))
+            .map(|(remaining, _)| remaining.saturating_sub(reserve)))
     }
 }

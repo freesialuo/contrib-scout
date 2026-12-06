@@ -293,7 +293,7 @@ contrib-scout track add|rm <owner/repo> | track list            # 计划任务�
 contrib-scout sync (<owner/repo>... | --all-tracked) [--max-requests N]  # 二选一，必须给其一；同时刷新仓库元数据
 contrib-scout quota                                             # 共享配额与时间窗口用量
 contrib-scout cache stats | prune [--older-than D] [--gate-log-older-than D]
-contrib-scout config get|set <key> [value]
+contrib-scout config get|set <key> [value] | list               # list：每个键的当前值与默认值
 ```
 
 全局选项：`--json`、`--ndjson`、`--db`、`--config`、`--offline`、`--fresh`、`--max-requests`、`-v`、`--agent`、`--no-color`。`--ndjson` 每条记录输出一个信封：`data` 是顶层数组的命令逐元素输出；`data` 是带记录列表的对象的命令（`candidates`、`discover`、`sync`）先逐条输出记录，最后输出一个汇总信封（即 `--json` 的 data，但该列表为空，计数器如 `excluded_claimed` 保留）；空列表仍输出一个信封。带 `--json` 或 `--ndjson` 时，包括参数错误在内的所有失败都以 `error` 信封输出到 stdout。例外：`doctor` 发现问题时退出码为 1，但输出的仍是正常信封，问题列在 `data.problems` 里，没有 `error`。
