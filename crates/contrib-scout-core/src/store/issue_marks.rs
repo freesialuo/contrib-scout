@@ -76,6 +76,38 @@ impl RawMark {
     }
 }
 
+/// One `issue_mark_history` row as stored, before parsing.
+struct RawEvent {
+    id: i64,
+    issue_ref: String,
+    action: String,
+    mark_json: Option<String>,
+    agent: String,
+    at: i64,
+}
+
+impl RawEvent {
+    fn into_event(self) -> Result<IssueMarkEvent> {
+        let id = self.id;
+        let context = || format!("stored issue mark history {id}");
+        Ok(IssueMarkEvent {
+            id,
+            issue: self.issue_ref.parse().with_context(context)?,
+            action: match self.action.as_str() {
+                "unmark" => IssueMarkAction::Unmark,
+                _ => IssueMarkAction::Mark,
+            },
+            mark: self
+                .mark_json
+                .map(|json| serde_json::from_str(&json))
+                .transpose()
+                .with_context(context)?,
+            agent: self.agent.parse().with_context(context)?,
+            at: from_unix(self.at).with_context(context)?,
+        })
+    }
+}
+
 fn history_row(
     tx: &Transaction<'_>,
     issue: &IssueRef,
@@ -190,40 +222,49 @@ impl Store {
 
     /// History for one issue, oldest first.
     pub fn issue_mark_history(&self, issue: &IssueRef) -> Result<Vec<IssueMarkEvent>> {
+        self.raw_history(issue)?
+            .into_iter()
+            .map(RawEvent::into_event)
+            .collect()
+    }
+
+    /// [`Store::issue_mark_history`] that skips the rows it cannot read (for
+    /// example a verdict written by a newer version sharing the database)
+    /// instead of failing. Returns the readable events, oldest first, and one
+    /// message per skipped row. Database errors still fail.
+    pub fn issue_mark_history_tolerant(
+        &self,
+        issue: &IssueRef,
+    ) -> Result<(Vec<IssueMarkEvent>, Vec<String>)> {
+        let mut events = Vec::new();
+        let mut skipped = Vec::new();
+        for raw in self.raw_history(issue)? {
+            match raw.into_event() {
+                Ok(event) => events.push(event),
+                Err(error) => skipped.push(format!("{error:#}")),
+            }
+        }
+        Ok((events, skipped))
+    }
+
+    fn raw_history(&self, issue: &IssueRef) -> Result<Vec<RawEvent>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, issue_ref, action, mark_json, agent_id, at
              FROM issue_mark_history WHERE issue_ref = ?1 ORDER BY id",
         )?;
-        let rows = stmt.query_map(params![issue.to_string()], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, i64>(5)?,
-            ))
-        })?;
-        let mut events = Vec::new();
-        for row in rows {
-            let (id, reference, action, mark_json, agent, at) = row?;
-            let context = || format!("stored issue mark history {id}");
-            events.push(IssueMarkEvent {
-                id,
-                issue: reference.parse().with_context(context)?,
-                action: match action.as_str() {
-                    "unmark" => IssueMarkAction::Unmark,
-                    _ => IssueMarkAction::Mark,
-                },
-                mark: mark_json
-                    .map(|json| serde_json::from_str(&json))
-                    .transpose()
-                    .with_context(context)?,
-                agent: agent.parse().with_context(context)?,
-                at: from_unix(at)?,
-            });
-        }
-        Ok(events)
+        let rows = stmt
+            .query_map(params![issue.to_string()], |row| {
+                Ok(RawEvent {
+                    id: row.get(0)?,
+                    issue_ref: row.get(1)?,
+                    action: row.get(2)?,
+                    mark_json: row.get(3)?,
+                    agent: row.get(4)?,
+                    at: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// Marks matching `filter`, newest first.

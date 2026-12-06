@@ -8,21 +8,22 @@ use clap::Subcommand;
 use contrib_scout_core::config::parse_duration;
 use contrib_scout_core::index::GitHubIndexer;
 use contrib_scout_core::issue_marks::{
-    issue_reminders, mark_issue, IssueMarkFilter, IssueMarkStatus, IssueVerdict, NewIssueMark,
-    SkipReason,
+    issue_reminders, mark_issue, IssueMarkAction, IssueMarkEvent, IssueMarkFilter, IssueMarkStatus,
+    IssueVerdict, NewIssueMark, SkipReason,
 };
-use contrib_scout_core::models::IssueDetail;
+use contrib_scout_core::models::{AgentId, Claim, IssueDetail};
 use contrib_scout_core::policy::reminder_for;
 use contrib_scout_core::store::Store;
 use contrib_scout_core::{IssueRef, RepoName, ScoutError};
+use serde::Serialize;
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::sync::PoisonError;
 
 #[derive(Subcommand, Debug)]
 pub enum IssueCommand {
-    /// Issue body, recent comments, and linked PRs, with issue-mark and policy reminders
-    /// (use --fresh to ignore the TTL).
+    /// Issue body, recent comments, and linked PRs, with issue-mark and policy reminders,
+    /// plus the local claim and issue-mark history (use --fresh to ignore the TTL).
     Show {
         /// owner/repo#N or an issue URL
         #[arg(value_name = "REF")]
@@ -62,6 +63,13 @@ pub enum IssueCommand {
         /// Only this repository.
         #[arg(long, value_name = "OWNER/REPO")]
         repo: Option<RepoName>,
+        /// Only marks that have not expired.
+        #[arg(long)]
+        active: bool,
+        /// Only marks whose issue changed in the local index since it was marked
+        /// (`changed_since_mark: true`).
+        #[arg(long)]
+        changed: bool,
     },
 }
 
@@ -89,7 +97,12 @@ pub fn run(ctx: &mut Context<'_>, command: &IssueCommand) -> Result<Report> {
             mark(ctx, new)
         }
         IssueCommand::Unmark { reference } => unmark(ctx, reference),
-        IssueCommand::Marks { verdict, repo } => marks(ctx, *verdict, repo.as_ref()),
+        IssueCommand::Marks {
+            verdict,
+            repo,
+            active,
+            changed,
+        } => marks(ctx, *verdict, repo.as_ref(), *active, *changed),
     }
 }
 
@@ -143,9 +156,13 @@ fn show(ctx: &mut Context<'_>, reference: &IssueRef) -> Result<Report> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let status = store.issue_mark_status(reference, ctx.now)?;
+    let local = LocalContext::read(&store, reference, ctx.cli.agent.as_ref(), ctx.now)?;
     let mut report = Report::new(json!({
         "issue": fetched.detail,
         "issue_mark": status,
+        "claim": local.claim,
+        "previous_claim": local.previous_claim,
+        "issue_mark_history": local.history,
     }));
     add_reminders(&mut report, &store, reference, ctx.now)?;
     report.meta.as_of = Some(fetched.as_of);
@@ -155,11 +172,142 @@ fn show(ctx: &mut Context<'_>, reference: &IssueRef) -> Result<Report> {
         report.meta.warn(warning.clone());
     }
     report.meta.partial |= !fetched.warnings.is_empty();
-    report.human = show_lines(&fetched.detail, status.as_ref());
+    for warning in &local.warnings {
+        report.meta.warn(warning.clone());
+    }
+    report.human = show_lines(&fetched.detail, status.as_ref(), &local);
     Ok(report)
 }
 
-fn show_lines(detail: &IssueDetail, status: Option<&IssueMarkStatus>) -> Vec<String> {
+/// The most `issue_mark_history` events `issue show` returns (the newest ones).
+const SHOWN_HISTORY: usize = 20;
+
+/// A live claim as `issue show` reports it.
+#[derive(Serialize)]
+struct ShownClaim {
+    #[serde(flatten)]
+    claim: Claim,
+    /// The claim is held by `--agent` (false without an agent id).
+    held_by_you: bool,
+}
+
+/// What the local store knows about who works on the issue and what other
+/// agents concluded; read without any request.
+struct LocalContext {
+    claim: Option<ShownClaim>,
+    /// The latest non-live (normally released or expired) claim, when none is live.
+    previous_claim: Option<Claim>,
+    /// The last [`SHOWN_HISTORY`] issue-mark events, oldest first.
+    history: Vec<IssueMarkEvent>,
+    /// Every readable stored event, shown or not (human output only).
+    history_total: usize,
+    /// One `meta.warnings` entry per history row that could not be read.
+    warnings: Vec<String>,
+}
+
+impl LocalContext {
+    fn read(
+        store: &Store,
+        issue: &IssueRef,
+        agent: Option<&AgentId>,
+        now: DateTime<Utc>,
+    ) -> Result<Self> {
+        let claim = store.active_claim(issue, now)?.map(|claim| ShownClaim {
+            held_by_you: agent.is_some_and(|agent| *agent == claim.agent),
+            claim,
+        });
+        let previous_claim = if claim.is_none() {
+            store
+                .latest_claim(issue, now)?
+                .filter(|claim| !claim.status.is_live())
+        } else {
+            None
+        };
+        // Extra context: a row this version cannot read (say, a verdict
+        // written by a newer one) is left out with a warning, never an error.
+        let (mut history, skipped) = store.issue_mark_history_tolerant(issue)?;
+        let history_total = history.len();
+        history.drain(..history_total.saturating_sub(SHOWN_HISTORY));
+        let warnings = skipped
+            .into_iter()
+            .map(|error| {
+                format!(
+                    "left an unreadable issue mark history event out of issue_mark_history \
+                     (possibly written by a newer contrib-scout): {error}"
+                )
+            })
+            .collect();
+        Ok(Self {
+            claim,
+            previous_claim,
+            history,
+            history_total,
+            warnings,
+        })
+    }
+
+    fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        lines.push(match &self.claim {
+            None => "Claim: none".to_owned(),
+            Some(shown) => {
+                let mut line = format!("Claim: {}", claim_summary(&shown.claim));
+                if shown.held_by_you {
+                    line.push_str(" (you)");
+                }
+                line
+            }
+        });
+        if let Some(previous) = &self.previous_claim {
+            lines.push(format!("Previous claim: {}", claim_summary(previous)));
+        }
+        if let Some(last) = self.history.last() {
+            let mut line = format!(
+                "Mark history: {} event(s); last: {} by {} at {}",
+                self.history_total,
+                last.action.as_str(),
+                last.agent,
+                last.at.format("%Y-%m-%d %H:%M UTC")
+            );
+            if let Some(mark) = &last.mark {
+                let what = match last.action {
+                    IssueMarkAction::Mark => "",
+                    IssueMarkAction::Unmark => "removed ",
+                };
+                line.push_str(&format!(" ({what}{}", mark.verdict));
+                if let Some(reason) = &mark.reason {
+                    line.push_str(&format!(", {reason}"));
+                }
+                line.push_str(&format!(": \"{}\")", mark.note));
+            }
+            lines.push(line);
+        }
+        lines
+    }
+}
+
+/// `agent (status) until <lease>[, branch B][, PR URL]`.
+fn claim_summary(claim: &Claim) -> String {
+    let mut line = format!(
+        "{} ({}) until {}",
+        claim.agent,
+        claim.status,
+        claim.lease_until.format("%Y-%m-%d %H:%M UTC")
+    );
+    if let Some(branch) = &claim.branch {
+        line.push_str(&format!(", branch {branch}"));
+    }
+    if let Some(pr_url) = &claim.pr_url {
+        line.push_str(&format!(", PR {pr_url}"));
+    }
+    line
+}
+
+fn show_lines(
+    detail: &IssueDetail,
+    status: Option<&IssueMarkStatus>,
+    local: &LocalContext,
+) -> Vec<String> {
     let row = &detail.row;
     let mut lines = vec![
         format!("{} [{}] {}", row.issue, row.state, row.title),
@@ -215,6 +363,7 @@ fn show_lines(detail: &IssueDetail, status: Option<&IssueMarkStatus>) -> Vec<Str
             );
         }
     }
+    lines.extend(local.lines());
     lines.push(String::new());
     lines.push(
         detail
@@ -290,14 +439,19 @@ fn marks(
     ctx: &mut Context<'_>,
     verdict: Option<IssueVerdict>,
     repo: Option<&RepoName>,
+    active: bool,
+    changed: bool,
 ) -> Result<Report> {
     let store = ctx.open_store()?;
     let filter = IssueMarkFilter {
         verdict,
         repo: repo.cloned(),
-        active_at: None,
+        active_at: active.then_some(ctx.now),
     };
-    let statuses = store.issue_mark_statuses(&filter, ctx.now)?;
+    let mut statuses = store.issue_mark_statuses(&filter, ctx.now)?;
+    if changed {
+        statuses.retain(|status| status.changed_since_mark == Some(true));
+    }
     let mut report = Report::new(serde_json::to_value(&statuses)?);
     let repos: BTreeSet<&RepoName> = statuses
         .iter()

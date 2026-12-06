@@ -39,12 +39,20 @@ Issue references (`<ref>`) accept `OWNER/REPO#N` or a GitHub issue URL (`https:/
 
 | Command | Description |
 |---|---|
-| `issue show <ref>` | Issue body, recent comments, linked PRs, plus the issue mark and repository mark reminders (`--fresh` ignores the TTL) |
+| `issue show <ref>` | Issue body, recent comments, linked PRs, plus the issue mark and repository mark reminders, the local claim and the issue-mark history (`--fresh` ignores the TTL) |
 | `issue mark <ref> --verdict skip\|shortlist [--reason R] --note T [--until D]` | Write or overwrite an issue mark; every write appends history |
 | `issue unmark <ref>` | Remove an issue mark |
-| `issue marks [--verdict V] [--repo R]` | List issue marks |
+| `issue marks [--verdict V] [--repo R] [--active] [--changed]` | List issue marks; `--active` drops expired ones, `--changed` keeps those with `changed_since_mark: true` (a re-triage queue); all filters combine |
 
 Skip reasons: `too_large`, `unclear`, `needs_special_env`, `out_of_scope`, `duplicate`, `maintainer_unresponsive`, `already_addressed`, `other`. Issue marks do not expire unless `--until` is given. When the index sees that a marked issue's `updated_at` or comment count changed since it was marked, the reminder gains `changed_since_mark: true` (no extra request). Closed, assigned, and already-PR'd issues are detected by the index and need no mark.
+
+`issue show` also reports what the local database knows, without extra requests:
+
+- `data.claim`: `null`, or the live (`active` or `submitted`) claim — `issue`, `agent`, `claimed_at`, `lease_until`, `status`, `branch?`, `pr_url?` — plus `held_by_you` (`true` when it is held by `--agent`; always `false` without an agent id). A claim by someone else means `gate start` will block with `claimed_by_other`.
+- `data.previous_claim`: when no claim is live, `null` or the latest non-live claim (same fields; `status` is normally `released` or `expired`).
+- `data.issue_mark_history`: the last 20 `mark` / `unmark` events, oldest first (`{id, issue, action, mark, agent, at}`; `mark` is the written mark, or the removed one for `unmark`), so an earlier verdict stays visible after `issue unmark`. An event this version cannot read (for example one written by a newer version) is left out and named in `meta.warnings`; `issue show` still succeeds.
+
+Human output adds a `Claim:` line, a `Previous claim:` line, and a `Mark history:` summary of the latest event.
 
 When `issue show` or a gate finds that the issue has left its repository (HTTP 404, 410 or 301, or a transfer to another number), the error is `not_found` (exit 1) with the reason, and the issue is dropped from `candidates`; its issue mark and history stay. 5xx, rate-limit and network failures never remove anything.
 

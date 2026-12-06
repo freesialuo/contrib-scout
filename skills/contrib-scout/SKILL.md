@@ -67,7 +67,7 @@ Every command that touches a repository returns `meta.reminders`. Read them befo
    contrib-scout --json --agent ID issue mark 'owner/repo#123' --verdict skip --reason too_large \
      --note "Needs a storage redesign the maintainers have not agreed on"
    ```
-   Reasons: `too_large`, `unclear`, `needs_special_env`, `out_of_scope`, `duplicate`, `maintainer_unresponsive`, `already_addressed`, `other`. If it is good but you will not take it now, use `--verdict shortlist` with a note. A reminder with `changed_since_mark: true` means the issue changed after it was marked; re-read it before relying on the old verdict.
+   Reasons: `too_large`, `unclear`, `needs_special_env`, `out_of_scope`, `duplicate`, `maintainer_unresponsive`, `already_addressed`, `other`. If it is good but you will not take it now, use `--verdict shortlist` with a note. A reminder with `changed_since_mark: true` means the issue changed after it was marked; re-read it before relying on the old verdict. With `--agent`, `data.claim` with `held_by_you: false` means another agent is on it (pick another issue); `data.previous_claim` and `data.issue_mark_history` show earlier work and removed verdicts.
 
 4. **Gate before starting work.**
    ```sh
