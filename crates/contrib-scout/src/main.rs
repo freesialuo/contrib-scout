@@ -48,8 +48,11 @@ fn parse_failure(error: clap::Error) -> ExitCode {
             .unwrap_or(message)
             .to_owned()
     };
-    render::write_error_envelope(&ScoutError::Usage(message).into());
+    let usage = ScoutError::Usage(message);
+    let hint = usage.hint();
+    render::write_error_envelope(&usage.into());
     let _ = error.print();
+    eprintln!("hint: {hint}");
     ExitCode::from(2)
 }
 

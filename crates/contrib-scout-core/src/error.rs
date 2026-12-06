@@ -5,7 +5,8 @@
 //! `1` error, `2` usage). Use [`ScoutError::find`] to look it up.
 
 use crate::coordinator::Resource;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
+use serde_json::json;
 use std::fmt;
 
 pub type Result<T, E = anyhow::Error> = std::result::Result<T, E>;
@@ -62,6 +63,105 @@ impl ScoutError {
         match self {
             Self::Usage(_) => 2,
             _ => 1,
+        }
+    }
+
+    /// Structured fields for `error.details`, keyed as on the variant. `None`
+    /// when the variant carries nothing beyond its message (`usage`,
+    /// `network_unavailable`).
+    pub fn details(&self) -> Option<serde_json::Value> {
+        let details = match self {
+            Self::NotImplemented { feature } => json!({ "feature": feature }),
+            Self::Usage(_) | Self::NetworkUnavailable { .. } => return None,
+            Self::BudgetExhausted { limit } => json!({ "limit": limit }),
+            Self::QuotaReserved {
+                resource,
+                remaining,
+                reserve,
+                reset_at,
+            } => json!({
+                "resource": resource,
+                "remaining": remaining,
+                "reserve": reserve,
+                "reset_at": reset_at,
+            }),
+            Self::WindowLimit {
+                resource,
+                window,
+                limit,
+            } => json!({ "resource": resource, "window": window, "limit": limit }),
+            Self::LiveRequired { what } | Self::NotFound { what } => json!({ "what": what }),
+            Self::HttpStatus { status, url } => json!({ "status": status, "url": url }),
+        };
+        Some(details)
+    }
+
+    /// Seconds to wait before a retry can succeed, as of `now`: the time to a
+    /// quota reset (rounded up, `0` once it has passed), or the window length
+    /// as an upper bound for a full window. `None` when waiting will not help
+    /// or the wait is unknown.
+    pub fn retry_after(&self, now: DateTime<Utc>) -> Option<u64> {
+        match self {
+            Self::QuotaReserved {
+                reset_at: Some(reset),
+                ..
+            } => {
+                let wait = *reset - now;
+                if wait <= TimeDelta::zero() {
+                    return Some(0);
+                }
+                // Positive: whole seconds, plus one for any remainder, so a
+                // reset even a nanosecond away never reads as 0.
+                let secs = u64::try_from(wait.num_seconds()).unwrap_or(u64::MAX);
+                Some(secs.saturating_add(u64::from(wait.subsec_nanos() > 0)))
+            }
+            Self::WindowLimit { window, .. } => match *window {
+                "minute" => Some(60),
+                "hour" => Some(3600),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// A fixed, code-specific next step for agents and humans.
+    pub fn hint(&self) -> &'static str {
+        match self {
+            Self::NotImplemented { .. } => {
+                "this command is not available in this version; do not retry"
+            }
+            Self::Usage(_) => "fix the arguments (see --help); retrying unchanged fails the same way",
+            Self::BudgetExhausted { .. } => {
+                "continue from cache with --offline (gates still need live data), or rerun once with a higher --max-requests; do not raise it repeatedly"
+            }
+            Self::QuotaReserved { .. } => {
+                "shared quota is reserved for other agents; wait retry_after_secs or continue from cache with --offline (gates still need live data)"
+            }
+            Self::WindowLimit { .. } => {
+                "the shared request window is full; wait up to retry_after_secs or continue from cache with --offline (gates still need live data)"
+            }
+            Self::LiveRequired { .. } => {
+                "remove --offline; this needs live GitHub data and fails closed without it"
+            }
+            Self::NetworkUnavailable { .. } => {
+                "run `contrib-scout doctor` to check that gh is installed and authenticated, then retry later; gates fail closed until GitHub is reachable"
+            }
+            Self::HttpStatus {
+                status: 500..=599,
+                ..
+            } => "GitHub is failing (server error); retry later",
+            Self::HttpStatus {
+                status: 429 | 403,
+                ..
+            } => {
+                "for a 429, or a 403 from rate limiting (a pause shared by all agents), wait several minutes before one retry; otherwise check the reference and your access"
+            }
+            Self::HttpStatus { .. } => {
+                "GitHub refused the request; check the reference and your access, since retrying unchanged fails the same way"
+            }
+            Self::NotFound { .. } => {
+                "check the reference; for data missing from the cache, run the live command (without --offline) first; for a missing claim or mark, create it first (gate start, policy set)"
+            }
         }
     }
 

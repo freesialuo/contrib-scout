@@ -81,7 +81,7 @@ Every command that touches a repository returns `meta.reminders`. Read them befo
    - `forbidden_label` → the policy forbids AI on this kind of issue; drop it.
    - `claimed_by_other`, `assigned_to_other`, `pr_exists`, `issue_closed`, `repo_archived` → pick another issue.
    A blocked `gate start` does not take a claim.
-   Exit `1` (`data: null`, `error.code` such as `network_unavailable` or `quota_reserved`): the live check failed and the gate failed closed (logged as verdict `error`). Do not start; retry later, never with `--offline`.
+   Exit `1` (`data: null`, `error.code` such as `network_unavailable` or `quota_reserved`): the live check failed and the gate failed closed (logged as verdict `error`). Do not start; retry later, never with `--offline`. Read `error.details`, `error.hint`, and `error.retry_after_secs` instead of parsing the message: for `quota_reserved` it is the exact time to the quota reset, so wait that long before one retry; for `window_limit` it is an upper bound (the window length): by then every request that filled the window has aged out, though other agents may fill it again, so wait that long and retry once; without it (e.g. `network_unavailable`), do not retry in a loop.
 
 5. **Gate before opening a PR.**
    ```sh

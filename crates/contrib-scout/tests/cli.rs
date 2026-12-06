@@ -133,6 +133,12 @@ fn gates_require_an_agent_and_refuse_offline() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let envelope: Value = serde_json::from_str(stdout(&output).trim()).unwrap();
     assert_eq!(envelope["error"]["code"], "live_required");
+    assert_eq!(envelope["error"]["details"]["what"], "gate");
+    assert!(envelope["error"].get("retry_after_secs").is_none());
+    let hint = envelope["error"]["hint"].as_str().unwrap();
+    assert!(hint.contains("--offline"), "{hint}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(&format!("hint: {hint}")), "{stderr}");
 }
 
 #[test]
@@ -185,6 +191,18 @@ fn claim_list_renew_release_round_trip() {
     assert!(stdout(&output).contains("You held no active claim on a/b#1"));
     let output = fixture.run(&["claim", "list"]);
     assert!(stdout(&output).contains("No active claims"), "{output:?}");
+}
+
+#[test]
+fn json_argument_errors_print_the_hint_on_stderr() {
+    let fixture = Fixture::new("usage-hint");
+    let output = fixture.run(&["--json", "quota", "--no-such-flag"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let envelope = envelope_of(&output);
+    assert_eq!(envelope["error"]["code"], "usage");
+    let hint = envelope["error"]["hint"].as_str().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(&format!("hint: {hint}")), "{stderr}");
 }
 
 #[test]

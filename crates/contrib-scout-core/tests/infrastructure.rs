@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use contrib_scout_core::config::{parse_duration, Config};
 use contrib_scout_core::coordinator::Resource;
 use contrib_scout_core::envelope::{Envelope, ErrorInfo, Meta, SCHEMA};
@@ -71,6 +72,240 @@ fn error_envelope() {
     assert_eq!((plain.code.as_str(), plain.exit_code), ("error", 1));
     let back: Envelope<Value> = serde_json::from_value(value).unwrap();
     assert_eq!(back.error.unwrap().code, "not_implemented");
+}
+
+fn at(rfc3339: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(rfc3339).unwrap().to_utc()
+}
+
+#[test]
+fn error_details_per_variant() {
+    let reset = at("2026-11-25T13:00:00Z");
+    let cases: Vec<(ScoutError, Option<Value>)> = vec![
+        (
+            ScoutError::NotImplemented {
+                feature: "discover",
+            },
+            Some(json!({"feature": "discover"})),
+        ),
+        (ScoutError::Usage("bad".into()), None),
+        (
+            ScoutError::BudgetExhausted { limit: 7 },
+            Some(json!({"limit": 7})),
+        ),
+        (
+            ScoutError::QuotaReserved {
+                resource: Resource::Core,
+                remaining: 480,
+                reserve: 500,
+                reset_at: Some(reset),
+            },
+            Some(json!({
+                "resource": "core",
+                "remaining": 480,
+                "reserve": 500,
+                "reset_at": "2026-11-25T13:00:00Z",
+            })),
+        ),
+        (
+            ScoutError::QuotaReserved {
+                resource: Resource::Search,
+                remaining: 1,
+                reserve: 5,
+                reset_at: None,
+            },
+            Some(json!({
+                "resource": "search",
+                "remaining": 1,
+                "reserve": 5,
+                "reset_at": null,
+            })),
+        ),
+        (
+            ScoutError::WindowLimit {
+                resource: Resource::Search,
+                window: "minute",
+                limit: 30,
+            },
+            Some(json!({"resource": "search", "window": "minute", "limit": 30})),
+        ),
+        (
+            ScoutError::LiveRequired {
+                what: "gate".into(),
+            },
+            Some(json!({"what": "gate"})),
+        ),
+        (
+            ScoutError::NetworkUnavailable {
+                message: "dns".into(),
+            },
+            None,
+        ),
+        (
+            ScoutError::HttpStatus {
+                status: 404,
+                url: "https://api.github.com/repos/o/r".into(),
+            },
+            Some(json!({"status": 404, "url": "https://api.github.com/repos/o/r"})),
+        ),
+        (
+            ScoutError::NotFound {
+                what: "claim for o/r#1".into(),
+            },
+            Some(json!({"what": "claim for o/r#1"})),
+        ),
+    ];
+    for (error, details) in cases {
+        assert_eq!(error.details(), details, "{error:?}");
+        let hint = error.hint();
+        assert!(!hint.is_empty(), "{error:?}");
+    }
+    assert!(ScoutError::BudgetExhausted { limit: 1 }
+        .hint()
+        .contains("--max-requests"));
+    assert!(ScoutError::LiveRequired {
+        what: "gate".into()
+    }
+    .hint()
+    .contains("--offline"));
+}
+
+#[test]
+fn http_status_hint_depends_on_the_status() {
+    let hint = |status| {
+        ScoutError::HttpStatus {
+            status,
+            url: "https://api.github.com/repos/o/r".into(),
+        }
+        .hint()
+    };
+    for status in [500, 502, 503, 504] {
+        assert!(hint(status).contains("GitHub is failing"), "{status}");
+    }
+    for status in [429, 403] {
+        assert!(hint(status).contains("rate limit"), "{status}");
+    }
+    for status in [401, 404, 410, 422] {
+        let text = hint(status);
+        assert!(text.contains("reference and your access"), "{status}");
+        assert!(
+            !text.contains("rate limit") && !text.contains("failing"),
+            "{status}"
+        );
+    }
+}
+
+#[test]
+fn error_retry_after() {
+    let now = at("2026-11-25T12:00:00Z");
+    let quota = |reset_at| ScoutError::QuotaReserved {
+        resource: Resource::Core,
+        remaining: 0,
+        reserve: 500,
+        reset_at,
+    };
+    assert_eq!(
+        quota(Some(at("2026-11-25T12:15:00Z"))).retry_after(now),
+        Some(900)
+    );
+    // Sub-second remainders round up so an agent never retries too early.
+    assert_eq!(
+        quota(Some(at("2026-11-25T12:00:00.250Z"))).retry_after(now),
+        Some(1)
+    );
+    // A reset less than a millisecond away is still in the future: never 0.
+    let late = at("2026-11-25T12:00:47.999796Z");
+    assert_eq!(
+        quota(Some(at("2026-11-25T12:00:48Z"))).retry_after(late),
+        Some(1)
+    );
+    assert_eq!(
+        quota(Some(at("2026-11-25T12:00:00.000000001Z"))).retry_after(now),
+        Some(1)
+    );
+    // Only a reset at or before `now` is 0.
+    assert_eq!(quota(Some(now)).retry_after(now), Some(0));
+    assert_eq!(
+        quota(Some(at("2026-11-25T11:00:00Z"))).retry_after(now),
+        Some(0)
+    );
+    assert_eq!(quota(None).retry_after(now), None);
+    let window = |window| ScoutError::WindowLimit {
+        resource: Resource::Core,
+        window,
+        limit: 1,
+    };
+    assert_eq!(window("minute").retry_after(now), Some(60));
+    assert_eq!(window("hour").retry_after(now), Some(3600));
+    assert_eq!(window("fortnight").retry_after(now), None);
+    for error in [
+        ScoutError::BudgetExhausted { limit: 1 },
+        ScoutError::NetworkUnavailable {
+            message: "down".into(),
+        },
+        ScoutError::Usage("bad".into()),
+    ] {
+        assert_eq!(error.retry_after(now), None, "{error:?}");
+    }
+}
+
+#[test]
+fn error_envelope_carries_details() {
+    let now = at("2026-11-25T12:00:00Z");
+    let error: anyhow::Error = ScoutError::QuotaReserved {
+        resource: Resource::Core,
+        remaining: 3,
+        reserve: 500,
+        reset_at: Some(at("2026-11-25T12:01:30Z")),
+    }
+    .into();
+    let error = error.context("gate start o/r#1");
+    let meta = Meta {
+        as_of: Some(now),
+        ..Meta::default()
+    };
+    let value = serde_json::to_value(Envelope::failure(meta, &error)).unwrap();
+    let info = &value["error"];
+    assert_eq!(info["code"], "quota_reserved");
+    assert_eq!(info["exit_code"], 1);
+    assert_eq!(info["details"]["remaining"], 3);
+    assert_eq!(info["details"]["resource"], "core");
+    assert_eq!(info["retry_after_secs"], 90);
+    assert!(info["hint"].as_str().unwrap().contains("--offline"));
+
+    let direct = ErrorInfo::from_error_at(&error, now);
+    assert_eq!(direct.retry_after_secs, Some(90));
+    assert_eq!(direct.details, Some(value["error"]["details"].clone()));
+
+    // Errors without structure keep the old three-field shape.
+    let plain = serde_json::to_value(ErrorInfo::from_error(&anyhow::anyhow!("boom"))).unwrap();
+    assert_eq!(
+        plain,
+        json!({"code": "error", "message": "boom", "exit_code": 1})
+    );
+    let usage = serde_json::to_value(ErrorInfo::from_error(
+        &ScoutError::Usage("bad".into()).into(),
+    ))
+    .unwrap();
+    assert!(usage.get("details").is_none() && usage.get("retry_after_secs").is_none());
+    assert!(usage["hint"].is_string());
+}
+
+#[test]
+fn old_error_json_still_deserializes() {
+    let old = json!({
+        "schema": "contrib-scout/v1",
+        "meta": {},
+        "data": null,
+        "error": {"code": "network_unavailable", "message": "down", "exit_code": 1},
+    });
+    let envelope: Envelope<Value> = serde_json::from_value(old).unwrap();
+    let error = envelope.error.unwrap();
+    assert_eq!(error.code, "network_unavailable");
+    assert_eq!(
+        (error.details, error.retry_after_secs, error.hint),
+        (None, None, None)
+    );
 }
 
 #[test]

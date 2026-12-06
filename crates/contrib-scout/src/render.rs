@@ -178,13 +178,17 @@ fn machine(output: &mut impl Write, report: &Report, data: &Value) -> anyhow::Re
 }
 
 /// Renders a failure and returns its exit code. In JSON modes the error
-/// envelope goes to stdout; the message always goes to stderr.
+/// envelope goes to stdout; the message (and its hint, if any) always goes
+/// to stderr.
 pub fn write_error(error: &anyhow::Error, json: bool) -> u8 {
     let info = ErrorInfo::from_error(error);
     if json {
         write_error_envelope(error);
     }
     eprintln!("error: {}", clean(&info.message));
+    if let Some(hint) = &info.hint {
+        eprintln!("hint: {hint}");
+    }
     info.exit_code
 }
 
