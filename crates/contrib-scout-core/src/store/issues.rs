@@ -9,6 +9,7 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 /// Incremental sync watermark for one repository.
 ///
@@ -349,6 +350,41 @@ impl Store {
             }
         }
         Ok(rows)
+    }
+
+    /// How many issues are indexed for `repo` (for every repository of
+    /// `owner` when `None`) and their distinct labels, as stored. Zero
+    /// requests; an unreadable labels column counts its issue with no labels.
+    pub fn indexed_labels(
+        &self,
+        owner: &str,
+        repo: Option<&RepoName>,
+    ) -> Result<(u64, BTreeSet<String>)> {
+        let (sql, key) = match repo {
+            Some(repo) => (
+                "SELECT labels_json FROM issues WHERE repo = ?1",
+                repo.to_string(),
+            ),
+            None => (
+                "SELECT labels_json FROM issues WHERE repo LIKE ?1 ESCAPE '\\'",
+                format!(
+                    "{}/%",
+                    owner
+                        .replace('\\', "\\\\")
+                        .replace('%', "\\%")
+                        .replace('_', "\\_")
+                ),
+            ),
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt
+            .query_map(params![key], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut labels = BTreeSet::new();
+        for json in &rows {
+            labels.extend(serde_json::from_str::<Vec<String>>(json).unwrap_or_default());
+        }
+        Ok((rows.len() as u64, labels))
     }
 
     pub fn sync_state(&self, repo: &RepoName) -> Result<SyncState> {

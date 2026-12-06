@@ -750,13 +750,17 @@ fn policy_set_show_due_unset_round_trip() {
     // More than three lines quoted.
     let output = set(&["--evidence", "CONTRIBUTING.md:1-4"]);
     assert_eq!(output.status.code(), Some(2), "{output:?}");
-    // Not cached (and offline): ask for `policy files` first.
-    let output = set(&["--evidence", "docs/POLICY.md"]);
+    // A candidate path that is not cached (and offline): ask for `policy files` first.
+    let output = set(&["--evidence", "docs/ai_policy.txt"]);
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert!(json_out(&output)["error"]["message"]
         .as_str()
         .unwrap()
         .contains("policy files"));
+    // Any other repository file is read live: offline cannot cite it.
+    let output = set(&["--evidence", "docs/POLICY.md"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(json_out(&output)["error"]["code"], "live_required");
     // Lines on an absent path.
     let output = set(&["--evidence", "AI_POLICY.md:1"]);
     assert_eq!(output.status.code(), Some(2), "{output:?}");

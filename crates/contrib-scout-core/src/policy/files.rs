@@ -177,6 +177,14 @@ pub fn unique_candidates() -> impl Iterator<Item = &'static str> {
     })
 }
 
+/// Whether `path` stands for one of the candidate policy files that
+/// `policy files` discovers (any case; see [`CANDIDATE_STEMS`] and
+/// [`TEMPLATE_DIRS`]). Any other repository file can still be cited as
+/// evidence; it is read by path ([`GitHubPolicyFiles::files_at`]).
+pub fn is_candidate_path(path: &str) -> bool {
+    candidate_rank(path).is_some()
+}
+
 /// `(directory, file name)` of a repository path.
 fn split_path(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
@@ -292,6 +300,29 @@ pub struct ListedFile {
 /// ([`GitHubPolicyFiles::listing_at`]).
 pub type Listing = BTreeMap<String, ListedFile>;
 
+/// One file read by its path at one commit ([`GitHubPolicyFiles::files_at`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileAt {
+    /// The repository, the commit or the answer cannot be read (deleted,
+    /// private, rewritten history, or any error reported for it).
+    Unreadable,
+    /// The commit has no file at that path (or only a directory there).
+    Absent,
+    Found(FoundFile),
+}
+
+/// A file of [`FileAt::Found`]: its git blob id, mode and text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoundFile {
+    pub oid: String,
+    /// Git mode 120000: the text is the link target.
+    pub symlink: bool,
+    /// Cut at `policy_text_max_bytes` (`truncated` is then set).
+    pub text: String,
+    pub truncated: bool,
+    pub size: u64,
+}
+
 pub struct GitHubPolicyFiles {
     pub gateway: Arc<Gateway>,
     pub store: SharedStore,
@@ -376,33 +407,8 @@ impl GitHubPolicyFiles {
         let mut query = format!("query({}) {{\n{body}}}\n", decls.join(", "));
         query.push_str(TREE_FRAGMENT);
         let response = self.gateway.graphql(&query, &Value::Object(vars))?;
-        // A repository that is gone comes back as a null field plus an
-        // `errors` entry: unknown for that source, not a failed query.
-        let body: Value = response.json_body().context("parse GraphQL response")?;
-        let data = match body.get("data").filter(|data| !data.is_null()) {
-            Some(data) => data.clone(),
-            None => graphql_data(&response)?,
-        };
-        // A null field next to an error is not an answer: any error under
-        // `s{i}` makes source `i` unknown, and an error without a path makes
-        // every source unknown (a failed tree must never read as empty).
-        let errors: Vec<&Value> = body
-            .get("errors")
-            .and_then(Value::as_array)
-            .map(|errors| errors.iter().collect())
-            .unwrap_or_default();
-        let failed = |alias: &str| {
-            errors.iter().any(|error| {
-                match error
-                    .get("path")
-                    .and_then(Value::as_array)
-                    .and_then(|path| path.first())
-                {
-                    Some(first) => first.as_str() == Some(alias),
-                    None => true,
-                }
-            })
-        };
+        let (data, errors) = partial_answer(&response)?;
+        let failed = |alias: &str| alias_failed(&errors, alias);
         Ok((0..sources.len())
             .map(|i| {
                 let alias = format!("s{i}");
@@ -429,6 +435,55 @@ impl GitHubPolicyFiles {
                     );
                 }
                 Some(listing)
+            })
+            .collect())
+    }
+
+    /// Each `(source, commit, path)`, read by path in one GraphQL query (none
+    /// when `wanted` is empty): the git blob id and mode from the entry in
+    /// its directory, and the text (cut at `policy_text_max_bytes`). For
+    /// evidence outside the candidate files, which no listing covers. Paths
+    /// are exact (git is case-sensitive).
+    pub fn files_at(&self, wanted: &[(RepoName, String, String)]) -> Result<Vec<FileAt>> {
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut decls = Vec::new();
+        let mut body = String::new();
+        let mut vars = Map::new();
+        for (slot, (repo, commit, path)) in wanted.iter().enumerate() {
+            let (dir, _) = split_path(path);
+            decls.push(format!(
+                "$o{slot}: String!, $n{slot}: String!, $c{slot}: String!, $d{slot}: String!, $f{slot}: String!"
+            ));
+            vars.insert(format!("o{slot}"), json!(repo.owner()));
+            vars.insert(format!("n{slot}"), json!(repo.name()));
+            vars.insert(format!("c{slot}"), json!(commit));
+            vars.insert(format!("d{slot}"), json!(format!("{commit}:{dir}")));
+            vars.insert(format!("f{slot}"), json!(format!("{commit}:{path}")));
+            body.push_str(&format!(
+                "  s{slot}: repository(owner: $o{slot}, name: $n{slot}) {{\n    commit: object(expression: $c{slot}) {{ __typename }}\n    dir: object(expression: $d{slot}) {{ __typename ...tree }}\n    file: object(expression: $f{slot}) {{ ...blob }}\n  }}\n"
+            ));
+        }
+        let query = format!(
+            "query({}) {{\n{body}}}\n{TREE_FRAGMENT}{BLOB_FRAGMENT}",
+            decls.join(", ")
+        );
+        let response = self.gateway.graphql(&query, &Value::Object(vars))?;
+        let (data, errors) = partial_answer(&response)?;
+        let max = self.config.policy_text_max_bytes as usize;
+        Ok(wanted
+            .iter()
+            .enumerate()
+            .map(|(slot, (_, _, path))| {
+                let alias = format!("s{slot}");
+                if alias_failed(&errors, &alias) {
+                    return FileAt::Unreadable;
+                }
+                let Some(repo) = data.get(&alias).filter(|v| !v.is_null()) else {
+                    return FileAt::Unreadable;
+                };
+                file_at(repo, path, max)
             })
             .collect())
     }
@@ -984,6 +1039,60 @@ fn listing_matches(repo_data: &Value) -> Vec<Match> {
     matches
 }
 
+/// One slot of [`GitHubPolicyFiles::files_at`]: `commit`, `dir` (the
+/// parent tree) and `file` (the blob) of a readable repository.
+fn file_at(repo: &Value, path: &str, max: usize) -> FileAt {
+    if repo.get("commit").filter(|v| !v.is_null()).is_none() {
+        return FileAt::Unreadable;
+    }
+    let (dir, name) = split_path(path);
+    let Some(tree) = repo.get("dir").filter(|v| !v.is_null()) else {
+        // Every readable commit has a root tree: a null one is a partial
+        // answer. Below the root, the directory does not exist.
+        return if dir.is_empty() {
+            FileAt::Unreadable
+        } else {
+            FileAt::Absent
+        };
+    };
+    if tree.get("__typename").and_then(Value::as_str) != Some("Tree") {
+        // The parent is a file (or the answer is partial: unknown).
+        return if tree.get("__typename").is_some() {
+            FileAt::Absent
+        } else {
+            FileAt::Unreadable
+        };
+    }
+    let Some(entries) = tree.get("entries").and_then(Value::as_array) else {
+        return FileAt::Unreadable;
+    };
+    let Some(entry) = entries
+        .iter()
+        .find(|entry| entry.get("name").and_then(Value::as_str) == Some(name))
+    else {
+        return FileAt::Absent;
+    };
+    if entry.get("type").and_then(Value::as_str) != Some("blob") {
+        return FileAt::Absent;
+    }
+    let oid = entry.get("oid").and_then(Value::as_str).unwrap_or_default();
+    // The blob must be the entry's: anything else is not an answer.
+    let blob = repo
+        .get("file")
+        .filter(|blob| !oid.is_empty() && blob.get("oid").and_then(Value::as_str) == Some(oid));
+    let Some(blob) = blob else {
+        return FileAt::Unreadable;
+    };
+    let (text, truncated, size) = blob_text(blob, max);
+    FileAt::Found(FoundFile {
+        oid: oid.to_owned(),
+        symlink: entry.get("mode").and_then(Value::as_u64) == Some(SYMLINK_MODE),
+        text,
+        truncated,
+        size,
+    })
+}
+
 const TREE_FRAGMENT: &str =
     "fragment tree on Tree { entries { name type mode oid object { ... on Blob { byteSize } } } }\n";
 const BLOB_FRAGMENT: &str = "fragment blob on Blob { oid byteSize isTruncated text }\n";
@@ -1002,6 +1111,39 @@ fn blob_text(blob: &Value, max: usize) -> (String, bool, u64) {
     let (text, truncated) = truncate_text(raw.unwrap_or_default(), max);
     let truncated = truncated || server_truncated || (raw.is_none() && size > 0);
     (text, truncated, size)
+}
+
+/// `data` and `errors` of a GraphQL answer that may be partial: a repository
+/// that is gone comes back as a null field plus an `errors` entry, unknown
+/// for that slot, not a failed query.
+fn partial_answer(response: &ApiResponse) -> Result<(Value, Vec<Value>)> {
+    let body: Value = response.json_body().context("parse GraphQL response")?;
+    let data = match body.get("data").filter(|data| !data.is_null()) {
+        Some(data) => data.clone(),
+        None => graphql_data(response)?,
+    };
+    let errors = body
+        .get("errors")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Ok((data, errors))
+}
+
+/// A null field next to an error is not an answer: any error under `alias`
+/// makes that slot unknown, and an error without a path makes every slot
+/// unknown (a failed read must never look empty).
+fn alias_failed(errors: &[Value], alias: &str) -> bool {
+    errors.iter().any(|error| {
+        match error
+            .get("path")
+            .and_then(Value::as_array)
+            .and_then(|path| path.first())
+        {
+            Some(first) => first.as_str() == Some(alias),
+            None => true,
+        }
+    })
 }
 
 /// `data` of a GraphQL response; any `errors` fail the call.

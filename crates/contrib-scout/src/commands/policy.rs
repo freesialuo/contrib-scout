@@ -7,10 +7,12 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand};
 use contrib_scout_core::models::{
-    note_too_long, Evidence, EvidenceSpec, PolicyFile, PolicyMark, PolicyScope, Requirement,
-    ScopeSetting, Stance,
+    normalize_label, note_too_long, Evidence, EvidenceSpec, PolicyFile, PolicyMark, PolicyScope,
+    Requirement, Restriction, ScopeSetting, Stance,
 };
-use contrib_scout_core::policy::files::{parse_pinned_url, policy_sources, Listing};
+use contrib_scout_core::policy::files::{
+    is_candidate_path, parse_pinned_url, pinned_url, policy_sources, FileAt, FoundFile, Listing,
+};
 use contrib_scout_core::policy::{
     expires_at, reminder_for, repo_reminder, GitHubPolicyFiles, PolicyFetch, PolicyMarks,
     StoreMarks,
@@ -68,9 +70,10 @@ pub struct PolicySetArgs {
     #[arg(long, value_name = "S")]
     pub stance: Stance,
     /// Evidence (repeatable, at least one): a path listed by `policy files`
-    /// (`owner/.github/PATH` for the org's file), optionally with up to 3
-    /// lines to quote (`PATH:10-12`); an absent candidate path that was
-    /// checked (for none_found); or a URL.
+    /// or any other file of the repository (`owner/.github/PATH` for the
+    /// org's), optionally with up to 3 lines to quote (`PATH:10-12`); an
+    /// absent candidate path that was checked (for none_found); or a URL,
+    /// which `policy confirm` cannot re-read.
     #[arg(long = "evidence", value_name = "PATH[:LINES]", required = true)]
     pub evidence: Vec<EvidenceSpec>,
     /// One-line summary shown verbatim in reminders.
@@ -331,11 +334,9 @@ fn set(ctx: &mut Context<'_>, args: &PolicySetArgs) -> Result<Report> {
         freshness: ctx.freshness(),
         fetched: false,
         warnings: Vec::new(),
+        other_files: Vec::new(),
     };
-    let mut evidence = Vec::new();
-    for spec in &args.evidence {
-        evidence.push(resolver.resolve(spec)?);
-    }
+    let evidence = resolver.resolve_all(&args.evidence)?;
     let mut warnings = std::mem::take(&mut resolver.warnings);
     warnings.extend(unpinned_sources(
         &services,
@@ -371,6 +372,7 @@ fn set(ctx: &mut Context<'_>, args: &PolicySetArgs) -> Result<Report> {
         marked_at: ctx.now,
         expires_at: expires_at(&services.config, &args.stance, ctx.now),
     };
+    warnings.extend(mark_warnings(&lock(&services.store), &mark));
     let marks = StoreMarks::new(services.store.clone(), services.config.clone(), ctx.now);
     marks.set(&mark)?;
 
@@ -426,6 +428,214 @@ fn unpinned_sources(
     Ok(warnings)
 }
 
+/// `policy set` warnings about the mark itself, from local data only (no
+/// request): facts for the agent to check, never a block.
+/// - a repository mark overrides its org's mark, so the org's forbidden
+///   labels, requirements and restrictive scope it does not repeat no longer
+///   apply to the repository;
+/// - a forbidden label that matches no label of the indexed issues (of the
+///   repository, or of every repository of the org for an org mark), with
+///   the indexed labels that differ from it only in emoji, symbols or case;
+/// - a stance that contradicts the mark's own scope or rules.
+///
+/// A check that cannot read what it needs (a stored row this version cannot
+/// decode, say) becomes one warning saying so: warnings never fail a set.
+fn mark_warnings(store: &Store, mark: &PolicyMark) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Some(org) = match &mark.target {
+        MarkTarget::Repo(repo) => repo.owner().parse().ok().map(MarkTarget::Org),
+        MarkTarget::Org(_) => None,
+    } {
+        let repo = &mark.target;
+        match store.mark(&org) {
+            Ok(Some(org_mark)) => {
+                let dropped = dropped_org_rules(&org_mark, mark);
+                if !dropped.is_empty() {
+                    warnings.push(format!(
+                        "this repository mark overrides the org mark on {org} ({}), so these of its rules no longer apply to {repo}: {}; if the org policy still covers {repo}, add them with --forbid-label, --require or --scope",
+                        org_mark.stance,
+                        dropped.join("; ")
+                    ));
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                warnings.push(format!("could not check the org mark on {org}: {error:#}"))
+            }
+        }
+    }
+    match unmatched_labels(store, mark) {
+        Ok(unmatched) => warnings.extend(unmatched),
+        Err(error) => warnings.push(format!(
+            "could not check --forbid-label against the indexed issue labels: {error:#}"
+        )),
+    }
+    warnings.extend(contradiction(mark));
+    warnings
+}
+
+/// The scope restrictions of a mark, by `--scope` key.
+fn restrictions(scope: &PolicyScope) -> [(&'static str, &Restriction); 4] {
+    [
+        ("code", &scope.code),
+        ("pr_text", &scope.pr_text),
+        ("comments", &scope.comments),
+        ("autonomous_agents", &scope.autonomous_agents),
+    ]
+}
+
+/// How strongly a restriction binds; `None` for a value written by a newer version.
+fn strictness(restriction: &Restriction) -> Option<u8> {
+    match restriction {
+        Restriction::Unspecified | Restriction::Allowed => Some(0),
+        Restriction::Disclose => Some(1),
+        Restriction::HumanWritten => Some(2),
+        Restriction::Forbidden => Some(3),
+        Restriction::Unknown(_) => None,
+    }
+}
+
+/// A requirement as `--require` takes it.
+fn requirement_name(requirement: &Requirement) -> String {
+    match requirement {
+        Requirement::LabelPr(label) => format!("label_pr={label}"),
+        other => match serde_json::to_value(other) {
+            Ok(Value::String(name)) => name,
+            Ok(value) => value.to_string(),
+            Err(_) => format!("{other:?}"),
+        },
+    }
+}
+
+/// The rules of the org mark `org` that the repository mark `repo` does not
+/// keep: forbidden labels it does not forbid (as gates match labels),
+/// requirements it lacks, and scope restrictions it makes looser.
+fn dropped_org_rules(org: &PolicyMark, repo: &PolicyMark) -> Vec<String> {
+    let mut dropped = Vec::new();
+    for label in &org.scope.forbidden_labels {
+        if !repo.scope.forbids_label(label) {
+            dropped.push(format!("forbidden label `{label}`"));
+        }
+    }
+    for requirement in &org.requirements {
+        if !repo.requirements.contains(requirement) {
+            dropped.push(format!("requirement {}", requirement_name(requirement)));
+        }
+    }
+    let ours = restrictions(&repo.scope);
+    for (key, theirs) in restrictions(&org.scope) {
+        let mine = ours.iter().find(|(k, _)| *k == key).map(|(_, r)| *r);
+        let looser = match (strictness(theirs), mine.and_then(strictness)) {
+            (Some(theirs), Some(mine)) => theirs > 0 && mine < theirs,
+            (None, _) => mine != Some(theirs),
+            (Some(_), None) => false,
+        };
+        if looser {
+            dropped.push(format!("scope {key}={theirs}"));
+        }
+    }
+    if org.scope.needs_prior_approval && !repo.scope.needs_prior_approval {
+        dropped.push("scope needs_prior_approval=true".into());
+    }
+    dropped
+}
+
+/// A label reduced to its letters and digits, lowercase, one space between
+/// words: emoji, symbols and case set aside. For suggestions only; gates and
+/// candidates match labels with [`normalize_label`].
+fn loose_label(label: &str) -> String {
+    label
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Forbidden labels that match no label of the indexed issues the mark
+/// covers. Nothing indexed: nothing to compare with, no warning.
+fn unmatched_labels(store: &Store, mark: &PolicyMark) -> Result<Vec<String>> {
+    if mark.scope.forbidden_labels.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ((count, labels), covered) = match &mark.target {
+        MarkTarget::Repo(repo) => (
+            store.indexed_labels(repo.owner(), Some(repo))?,
+            repo.to_string(),
+        ),
+        MarkTarget::Org(org) => (
+            store.indexed_labels(org.as_str(), None)?,
+            format!("{org}'s repositories"),
+        ),
+    };
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let issues = if count == 1 { "issue" } else { "issues" };
+    let mut warnings = Vec::new();
+    for forbidden in &mark.scope.forbidden_labels {
+        let key = normalize_label(forbidden);
+        if labels.iter().any(|label| normalize_label(label) == key) {
+            continue;
+        }
+        let mut warning = format!(
+            "--forbid-label `{forbidden}` matches no label of the {count} indexed {issues} of {covered}, so it excludes none of them (labels are matched ignoring only case, `-`/`_` and spacing)"
+        );
+        let loose = loose_label(forbidden);
+        let similar: Vec<String> = labels
+            .iter()
+            .filter(|label| !loose.is_empty() && loose_label(label) == loose)
+            .map(|label| format!("`{label}`"))
+            .collect();
+        if !similar.is_empty() {
+            warning.push_str(&format!(
+                "; similar indexed labels, apart from emoji, symbols and case: {}",
+                similar.join(", ")
+            ));
+        }
+        warnings.push(warning);
+    }
+    Ok(warnings)
+}
+
+/// A stance the mark's own scope or rules contradict: `bans` with an
+/// `allowed` scope, `none_found` with forbidden labels or requirements.
+fn contradiction(mark: &PolicyMark) -> Option<String> {
+    let with: Vec<String> = match mark.stance {
+        Stance::Bans => {
+            let allowed: Vec<String> = restrictions(&mark.scope)
+                .into_iter()
+                .filter(|(_, restriction)| **restriction == Restriction::Allowed)
+                .map(|(key, _)| format!("{key}=allowed"))
+                .collect();
+            if allowed.is_empty() {
+                Vec::new()
+            } else {
+                vec![format!("scope {}", allowed.join(", "))]
+            }
+        }
+        Stance::NoneFound => mark
+            .scope
+            .forbidden_labels
+            .iter()
+            .map(|label| format!("forbidden label `{label}`"))
+            .chain(
+                mark.requirements
+                    .iter()
+                    .map(|r| format!("requirement {}", requirement_name(r))),
+            )
+            .collect(),
+        _ => Vec::new(),
+    };
+    (!with.is_empty()).then(|| {
+        format!(
+            "stance {} together with {}: the mark contradicts itself; check it against the policy text",
+            mark.stance,
+            with.join(", ")
+        )
+    })
+}
+
 struct EvidenceResolver<'a> {
     services: &'a Services,
     target: &'a MarkTarget,
@@ -433,11 +643,44 @@ struct EvidenceResolver<'a> {
     /// A policy-files fetch was already attempted for a cache miss.
     fetched: bool,
     warnings: Vec<String>,
+    /// Cited files outside the candidate set, read once per file.
+    other_files: Vec<CachedPolicyFile>,
 }
 
 fn is_url(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+/// A relative path inside a repository: no leading or trailing `/`, and no
+/// empty, `.` or `..` component.
+fn is_repo_path(path: &str) -> bool {
+    !path.is_empty() && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
+/// A file read by path as a policy-files row, pinned to `commit`.
+fn found_row(source: &RepoName, commit: &str, path: &str, file: FoundFile) -> CachedPolicyFile {
+    let url = pinned_url(source, commit, path);
+    let now = Utc::now();
+    CachedPolicyFile {
+        repo: source.clone(),
+        path: path.to_owned(),
+        status: 200,
+        file: Some(PolicyFile {
+            repo: source.clone(),
+            path: path.to_owned(),
+            url: url.clone(),
+            text: Some(file.text),
+            truncated: file.truncated,
+            size: file.size,
+            sha: Some(file.oid),
+            fetched_at: now,
+        }),
+        commit: Some(commit.to_owned()),
+        url: Some(url),
+        etag: None,
+        fetched_at: now,
+    }
 }
 
 impl EvidenceResolver<'_> {
@@ -480,6 +723,39 @@ impl EvidenceResolver<'_> {
         Ok(None)
     }
 
+    /// The one policy-files fetch (as `self.freshness` allows) a `policy
+    /// set` may take; later cache misses never refresh the snapshot again.
+    fn ensure_fetched(&mut self) -> Result<()> {
+        if self.fetched {
+            return Ok(());
+        }
+        self.fetched = true;
+        let repo = self.fetch_repo()?;
+        match policy_service(self.services).fetch_report(&repo, self.freshness) {
+            Ok(fetch) => self.warnings.extend(fetch.warnings),
+            Err(error) if matches!(ScoutError::find(&error), Some(ScoutError::NotFound { .. })) => {
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    /// Every `--evidence` of one `policy set`, pinned to one commit per
+    /// source. When any of them would miss the cache (a candidate not cached,
+    /// or any other repository file, which is never cached), the one refresh
+    /// is taken before the first is resolved, so no evidence can be quoted
+    /// from a snapshot that a later refresh replaces.
+    fn resolve_all(&mut self, specs: &[EvidenceSpec]) -> Result<Vec<Evidence>> {
+        for spec in specs.iter().filter(|spec| !is_url(&spec.path)) {
+            let (_, path) = self.cited_location(&spec.path)?;
+            if !is_candidate_path(&path) || self.lookup(&spec.path)?.is_none() {
+                self.ensure_fetched()?;
+                break;
+            }
+        }
+        specs.iter().map(|spec| self.resolve(spec)).collect()
+    }
+
     fn resolve(&mut self, spec: &EvidenceSpec) -> Result<Evidence> {
         if is_url(&spec.path) {
             let cached = lock(&self.services.store).cached_policy_file_by_url(&spec.path)?;
@@ -499,21 +775,28 @@ impl EvidenceResolver<'_> {
                 excerpt: String::new(),
             });
         }
+        let (source, path) = self.cited_location(&spec.path)?;
+        if !is_repo_path(&path) {
+            return Err(usage(format!(
+                "evidence {} is not a repository path; cite PATH[:LINES] from the repository root ({}/.github/PATH for the org's), or a URL",
+                spec.path,
+                self.target.owner()
+            )));
+        }
         let mut row = self.lookup(&spec.path)?;
+        // A file outside the candidates is never in the snapshot, so it
+        // always takes the one refresh first: it is then read at the commit
+        // every later citation of its source is pinned to.
         if row.is_none() && !self.fetched {
-            self.fetched = true;
-            let repo = self.fetch_repo()?;
-            let service = policy_service(self.services);
-            match service.fetch_report(&repo, self.freshness) {
-                Ok(fetch) => self.warnings.extend(fetch.warnings),
-                Err(error)
-                    if matches!(ScoutError::find(&error), Some(ScoutError::NotFound { .. })) => {}
-                Err(error) => return Err(error),
-            }
+            self.ensure_fetched()?;
             row = self.lookup(&spec.path)?;
         }
         match row {
             Some(row) => self.evidence_from_row(spec, &row),
+            None if !is_candidate_path(&path) => {
+                let row = self.other_file(&source, &path)?;
+                self.evidence_from_row(spec, &row)
+            }
             None => Err(usage(format!(
                 "evidence {} is not among the policy files cached for {}; run `contrib-scout policy files {}` and cite a listed or absent path (owner/.github/PATH for the org's), or a URL",
                 spec.path,
@@ -523,16 +806,83 @@ impl EvidenceResolver<'_> {
         }
     }
 
-    fn evidence_from_row(&self, spec: &EvidenceSpec, row: &CachedPolicyFile) -> Result<Evidence> {
+    /// How evidence names `path` of `source`: as is, or `owner/.github/PATH`
+    /// for the org's file in a repository mark.
+    fn cited_path(&self, source: &RepoName, path: &str) -> String {
         let org_source = match self.target {
-            MarkTarget::Repo(repo) => row.repo.key() != repo.key(),
+            MarkTarget::Repo(repo) => source.key() != repo.key(),
             MarkTarget::Org(_) => false,
         };
-        let path = if org_source {
-            format!("{}/{}", row.repo, row.path)
+        if org_source {
+            format!("{source}/{path}")
         } else {
-            row.path.clone()
+            path.to_owned()
+        }
+    }
+
+    /// A cited file outside the candidate set, read by path (one request
+    /// per file) at the commit `source`'s policy files were listed at, so
+    /// all evidence of a source is pinned to one commit. Never cached in
+    /// the policy-files snapshot, which holds the candidates only.
+    fn other_file(&mut self, source: &RepoName, path: &str) -> Result<CachedPolicyFile> {
+        let read = self
+            .other_files
+            .iter()
+            .find(|row| row.repo.key() == source.key() && row.path == path);
+        if let Some(row) = read {
+            return Ok(row.clone());
+        }
+        let cited = self.cited_path(source, path);
+        if self.freshness == Freshness::Offline {
+            return Err(ScoutError::LiveRequired {
+                what: format!("evidence {cited}, which is not a candidate policy file,"),
+            }
+            .into());
+        }
+        let marker = lock(&self.services.store).cached_policy_file(source, POLICY_SNAPSHOT_PATH)?;
+        let commit = match marker {
+            Some(marker) if marker.data.status == 200 => marker.data.commit,
+            Some(_) => {
+                return Err(usage(format!(
+                    "evidence {cited} cannot be read: {source} does not exist or is empty (as last listed; if it was created since, run `contrib-scout --fresh policy files {}`)",
+                    self.fetch_repo()?
+                )))
+            }
+            None => None,
         };
+        let Some(commit) = commit else {
+            return Err(usage(format!(
+                "evidence {cited} cannot be read: no commit of {source} is known; run `contrib-scout policy files {}`",
+                self.fetch_repo()?
+            )));
+        };
+        let wanted = [(source.clone(), commit.clone(), path.to_owned())];
+        let answer = policy_service(self.services).files_at(&wanted)?;
+        let file = match answer.into_iter().next() {
+            Some(FileAt::Found(file)) => file,
+            Some(FileAt::Absent) => {
+                return Err(usage(format!(
+                    "evidence {cited} does not exist in {source} at {}; cite a file of the repository by its exact path (git paths are case-sensitive), or a URL",
+                    short(&commit)
+                )))
+            }
+            Some(FileAt::Unreadable) | None => {
+                anyhow::bail!("{source}/{path} at {} cannot be read", short(&commit))
+            }
+        };
+        if file.symlink {
+            return Err(usage(format!(
+                "evidence {cited} is a symbolic link to `{}`; its text is the link target, not a policy: cite the file it points to",
+                file.text.trim()
+            )));
+        }
+        let row = found_row(source, &commit, path, file);
+        self.other_files.push(row.clone());
+        Ok(row)
+    }
+
+    fn evidence_from_row(&self, spec: &EvidenceSpec, row: &CachedPolicyFile) -> Result<Evidence> {
+        let path = self.cited_path(&row.repo, &row.path);
         let Some(file) = &row.file else {
             // An absent candidate path: records what was checked (none_found).
             if spec.lines.is_some() {
@@ -594,8 +944,14 @@ impl EvidenceResolver<'_> {
     /// cited from: the repository, or `owner/.github` for an org path (never
     /// the other, as `policy set`'s fallback would).
     fn cited_source(&self, stored: &Evidence) -> Result<(RepoName, String)> {
+        self.cited_location(&stored.path)
+    }
+
+    /// The first of [`EvidenceResolver::locations`]: where a path that is
+    /// not a cached candidate is read.
+    fn cited_location(&self, path: &str) -> Result<(RepoName, String)> {
         Ok(self
-            .locations(&stored.path)?
+            .locations(path)?
             .into_iter()
             .next()
             .expect("locations is never empty"))
@@ -665,11 +1021,25 @@ impl EvidenceResolver<'_> {
             etag: None,
             fetched_at: Utc::now(),
         };
+        // The same blob at both commits is the same bytes, cut or not.
+        let same_blob = matches!((listed_now, listed_then), (Some(now), Some(then)) if now == then);
+        self.compare_quote(stored, &row, same_blob)
+    }
+
+    /// The quoted lines of `stored`, read again from `row` (the file now),
+    /// against the stored excerpt. `same_blob`: the file is byte-identical
+    /// at the pinned commit and now.
+    fn compare_quote(
+        &self,
+        stored: &Evidence,
+        row: &CachedPolicyFile,
+        same_blob: bool,
+    ) -> Result<Recheck> {
         let spec = EvidenceSpec {
             path: stored.path.clone(),
             lines: stored.lines,
         };
-        let current = match self.evidence_from_row(&spec, &row) {
+        let current = match self.evidence_from_row(&spec, row) {
             Ok(current) => current,
             Err(error) if matches!(ScoutError::find(&error), Some(ScoutError::Usage(_))) => {
                 let reason = if row.file.is_none() {
@@ -681,14 +1051,13 @@ impl EvidenceResolver<'_> {
             }
             Err(error) => return Err(error),
         };
-        // Existence and content of unquoted entries are compared with the
-        // whole candidate set (`confirm_mark`); only quoted bytes are here.
+        // Existence and content of unquoted entries are compared by blob id
+        // (the whole candidate set in `confirm_mark`, any other cited file in
+        // `recheck_other`); only quoted bytes are here.
         let (Some(file), Some(range)) = (&row.file, stored.lines) else {
             return Ok(Recheck::Same(current.url));
         };
         let line_count = file.text.as_deref().map_or(0, |text| text.lines().count());
-        // The same blob at both commits is the same bytes, cut or not.
-        let same_blob = matches!((listed_now, listed_then), (Some(now), Some(then)) if now == then);
         if file.truncated && range.end as usize >= line_count && !same_blob {
             // The last cached line may be cut short: its tail is not compared.
             return Ok(Recheck::Changed(
@@ -701,6 +1070,47 @@ impl EvidenceResolver<'_> {
         } else {
             Recheck::Changed("the quoted lines changed".into())
         })
+    }
+
+    /// `policy confirm`'s guard for a cited file outside the candidate set,
+    /// read by path at the current HEAD (`now`) and at the pinned commit
+    /// (`then`): both readable regular files with the same blob id (pushed
+    /// to `changes` as `owner/repo/PATH: changed` otherwise), and quoted
+    /// lines equal to the stored excerpt.
+    fn recheck_other(
+        &self,
+        stored: &Evidence,
+        (source, path): (&RepoName, &str),
+        (head, pin): (&str, &str),
+        (now, then): (&FileAt, &FileAt),
+        changes: &mut Vec<String>,
+    ) -> Result<Recheck> {
+        let changed = |reason: &str| Ok(Recheck::Changed(reason.to_owned()));
+        let (now, then) = match (now, then) {
+            (FileAt::Unreadable, _) => {
+                return changed(&format!("cannot be read at {}", short(head)))
+            }
+            (_, FileAt::Unreadable) => {
+                return changed(&format!("cannot be read at {}", short(pin)))
+            }
+            (_, FileAt::Absent) => return changed("did not exist at the pinned commit"),
+            (FileAt::Absent, _) => return changed("the file no longer exists"),
+            (FileAt::Found(now), FileAt::Found(then)) => (now, then),
+        };
+        if now.symlink || then.symlink {
+            return changed(
+                "a symbolic link: its text is the link target, not the policy it points to",
+            );
+        }
+        let same_blob = now.oid == then.oid;
+        if !same_blob {
+            let line = format!("{source}/{path}: changed");
+            if !changes.contains(&line) {
+                changes.push(line);
+            }
+        }
+        let row = found_row(source, head, path, now.clone());
+        self.compare_quote(stored, &row, same_blob)
     }
 }
 
@@ -790,6 +1200,13 @@ fn confirm(ctx: &mut Context<'_>, args: &PolicyConfirmArgs) -> Result<Report> {
     }
     Ok(report)
 }
+
+/// The hint of a `policy confirm` refused because the policy changed or
+/// cannot be compared.
+const CHANGED_HINT: &str = "the policy changed or cannot be compared, so confirming again fails the same way: read it again with `policy files` (and any other file the mark cites), then record the mark again with `policy set`";
+
+/// The hint of a `policy confirm` refused because evidence is an external URL.
+const EXTERNAL_HINT: &str = "external evidence (a URL outside the repository) cannot be re-read, so confirming again fails the same way: re-read it and record the mark again with `policy set`; cite files of the repository as PATH[:LINES] so that `policy confirm` can compare them";
 
 /// A re-stamped mark and the stored mark it replaced.
 struct Confirmed {
@@ -926,28 +1343,35 @@ fn confirm_mark(
         // The live fetch below is the only one.
         fetched: true,
         warnings: Vec::new(),
+        other_files: Vec::new(),
     };
     let fetch_repo = resolver.fetch_repo()?;
-    let refuse = |changes: &[String]| {
-        usage(format!(
-            "cannot confirm the mark on {target}: the policy changed or cannot be compared ({}); read the policy again with `contrib-scout policy files {fetch_repo}` and record it with `policy set`",
-            changes.join("; ")
-        ))
+    let refuse = |changes: &[String]| -> anyhow::Error {
+        ScoutError::Refused {
+            message: format!(
+                "cannot confirm the mark on {target}: the policy changed or cannot be compared ({}); read the policy again with `contrib-scout policy files {fetch_repo}` and record it with `policy set`",
+                changes.join("; ")
+            ),
+            hint: CHANGED_HINT,
+        }
+        .into()
     };
 
     let external: Vec<String> = stored
         .evidence
         .iter()
         .filter(|evidence| is_url(&evidence.path))
-        .map(|evidence| {
-            format!(
-                "{}: an external URL cannot be re-read",
-                evidence_label(evidence)
-            )
-        })
+        .map(evidence_label)
         .collect();
     if !external.is_empty() {
-        return Err(refuse(&external));
+        return Err(ScoutError::Refused {
+            message: format!(
+                "cannot confirm the mark on {target}: its external evidence cannot be re-read ({}); re-read it and record the mark again with `policy set`",
+                external.join(", ")
+            ),
+            hint: EXTERNAL_HINT,
+        }
+        .into());
     }
 
     // The commit each source was read at, from the evidence permalinks.
@@ -1045,14 +1469,81 @@ fn confirm_mark(
     }
     changes.dedup();
 
-    let mut evidence = Vec::new();
+    // Cited files outside the candidate set: read by path at HEAD and at
+    // the commit they are pinned to, all in one query.
+    let mut asked_files: Vec<(RepoName, String, String)> = Vec::new();
+    let mut ask = |wanted: (RepoName, String, String)| match asked_files
+        .iter()
+        .position(|asked| asked == &wanted)
+    {
+        Some(slot) => slot,
+        None => {
+            asked_files.push(wanted);
+            asked_files.len() - 1
+        }
+    };
+    // Per evidence entry: `None` for a candidate; else the HEAD and pinned
+    // commits and their slots in `asked_files`, or why it cannot be read.
+    let mut other_slots = Vec::new();
     for entry in &stored.evidence {
-        let (source, _) = resolver.cited_source(entry)?;
+        let (source, path) = resolver.cited_source(entry)?;
+        if is_candidate_path(&path) {
+            other_slots.push(None);
+            continue;
+        }
+        let head = fetch
+            .sources
+            .iter()
+            .find(|s| s.repo.key() == source.key() && s.exists)
+            .and_then(|s| s.commit.clone());
+        // Its own permalink names the commit it was quoted at.
+        let pin = parse_pinned_url(&entry.url)
+            .filter(|(repo, _, pinned)| repo.key() == source.key() && *pinned == path)
+            .map(|(_, commit, _)| commit);
+        // A source pinned to several commits is refused above: not read.
+        let one_commit = sources
+            .iter()
+            .position(|s| s.key() == source.key())
+            .is_some_and(|i| pinned[i].len() == 1);
+        if pin.is_some() && !one_commit {
+            other_slots.push(Some(Err(format!(
+                "cannot be compared: the evidence of {source} is pinned to several commits"
+            ))));
+            continue;
+        }
+        other_slots.push(Some(match (head, pin) {
+            (Some(head), Some(pin)) => {
+                let head_slot = ask((source.clone(), head.clone(), path.clone()));
+                let pin_slot = ask((source.clone(), pin.clone(), path.clone()));
+                Ok(((head, pin), (head_slot, pin_slot)))
+            }
+            (None, _) => Err(format!("cannot be read: {source} has no readable HEAD")),
+            (_, None) => Err(format!(
+                "its permalink is not pinned to a commit of {source}"
+            )),
+        }));
+    }
+    let files = service.files_at(&asked_files)?;
+
+    let mut evidence = Vec::new();
+    for (entry, other) in stored.evidence.iter().zip(&other_slots) {
+        let (source, path) = resolver.cited_source(entry)?;
         let listings = sources
             .iter()
             .position(|s| s.key() == source.key())
             .and_then(|i| compared[i]);
-        match resolver.recheck(entry, &fetch, listings)? {
+        let recheck = match other {
+            None => resolver.recheck(entry, &fetch, listings)?,
+            Some(Err(reason)) => Recheck::Changed(reason.clone()),
+            Some(Ok(((head, pin), (head_slot, pin_slot)))) => resolver.recheck_other(
+                entry,
+                (&source, &path),
+                (head, pin),
+                (&files[*head_slot], &files[*pin_slot]),
+                &mut changes,
+            )?,
+        };
+        match recheck {
             Recheck::Same(url) => evidence.push(Evidence {
                 url,
                 ..entry.clone()
@@ -1384,11 +1875,10 @@ mod tests {
             freshness: Freshness::Default,
             fetched: false,
             warnings: Vec::new(),
+            other_files: Vec::new(),
         };
-        let evidence = specs
-            .iter()
-            .map(|spec| resolver.resolve(&spec.parse().unwrap()).unwrap())
-            .collect();
+        let specs: Vec<EvidenceSpec> = specs.iter().map(|spec| spec.parse().unwrap()).collect();
+        let evidence = resolver.resolve_all(&specs).unwrap();
         h.fixture.assert_drained();
         let mut scope = PolicyScope::default();
         scope
@@ -1438,10 +1928,504 @@ mod tests {
     fn refusal(result: Result<Confirmed>) -> String {
         let error = result.err().expect("confirm must refuse");
         assert!(
-            matches!(ScoutError::find(&error), Some(ScoutError::Usage(_))),
+            matches!(
+                ScoutError::find(&error),
+                Some(ScoutError::Usage(_) | ScoutError::Refused { .. })
+            ),
             "{error:#}"
         );
         format!("{error:#}")
+    }
+
+    /// The refusal message and hint of a confirm refused on what it read.
+    fn refused(result: Result<Confirmed>) -> (String, String) {
+        let error = result.err().expect("confirm must refuse");
+        let Some(scout @ ScoutError::Refused { .. }) = ScoutError::find(&error) else {
+            panic!("expected a refusal: {error:#}");
+        };
+        assert_eq!(scout.code(), "usage");
+        assert_eq!(scout.exit_code(), 2);
+        assert!(!scout.hint().contains("fix the arguments"), "{error:#}");
+        (format!("{error:#}"), scout.hint().into_owned())
+    }
+
+    const LLM: &str = "docs/devel/llm-usage.rst";
+    const LLM_TEXT: &str = "LLM usage\n=========\nLarge LLM-written contributions are not allowed.\nUse an AI-used-for: trailer.\n";
+
+    /// One answer of `GitHubPolicyFiles::files_at`.
+    enum At<'a> {
+        Found(&'a str),
+        Link(&'a str),
+        Absent,
+        Unreadable,
+    }
+
+    /// The answer of `GitHubPolicyFiles::files_at` for `path`, one entry per
+    /// commit asked, in order.
+    fn expect_files(fixture: &FixtureTransport, path: &str, answers: &[At<'_>]) {
+        let name = path.rsplit('/').next().unwrap();
+        let entry = |text: &str, mode: u32| json!({"name": name, "type": "blob", "mode": mode, "oid": oid(name, text)});
+        let blob = |text: &str| json!({"oid": oid(name, text), "byteSize": text.len(), "isTruncated": false, "text": text});
+        let commit = json!({"__typename": "Commit"});
+        let mut data = Map::new();
+        let mut errors = Vec::new();
+        for (slot, answer) in answers.iter().enumerate() {
+            let value = match answer {
+                At::Found(text) => {
+                    json!({"commit": commit, "dir": {"__typename": "Tree", "entries": [entry(text, 0o100644)]},
+                                          "file": blob(text)})
+                }
+                At::Link(target) => {
+                    json!({"commit": commit, "dir": {"__typename": "Tree", "entries": [entry(target, 0o120000)]},
+                                           "file": blob(target)})
+                }
+                At::Absent => {
+                    json!({"commit": commit, "dir": {"__typename": "Tree", "entries": []}, "file": null})
+                }
+                At::Unreadable => {
+                    errors.push(json!({"type": "NOT_FOUND", "path": [format!("s{slot}")],
+                                       "message": "Could not resolve to a Repository"}));
+                    Value::Null
+                }
+            };
+            data.insert(format!("s{slot}"), value);
+        }
+        fixture.expect_graphql(ApiResponse::json(
+            200,
+            &json!({ "data": data, "errors": errors }),
+        ));
+    }
+
+    /// The variables of the last GraphQL request.
+    fn last_graphql(h: &Harness) -> Value {
+        match h.fixture.requests().last() {
+            Some(Recorded::Graphql { variables, .. }) => variables.clone(),
+            other => panic!("expected a GraphQL request last: {other:?}"),
+        }
+    }
+
+    fn resolve(h: &Harness, spec: &str, freshness: Freshness) -> Result<Evidence> {
+        let target = target();
+        let mut resolver = EvidenceResolver {
+            services: &h.services,
+            target: &target,
+            freshness,
+            fetched: false,
+            warnings: Vec::new(),
+            other_files: Vec::new(),
+        };
+        resolver.resolve(&spec.parse().unwrap())
+    }
+
+    fn widget() -> RepoName {
+        "acme/widget".parse().unwrap()
+    }
+
+    #[test]
+    fn any_repository_file_is_quoted_and_pinned_to_the_snapshot_commit() {
+        let h = harness();
+        script(&h.fixture, OLD, &[("CONTRIBUTING.md", CONTRIB)]);
+        expect_files(&h.fixture, LLM, &[At::Found(LLM_TEXT)]);
+        let mark = seed_mark(
+            &h,
+            &[
+                "docs/devel/llm-usage.rst:3",
+                "./docs/devel/llm-usage.rst:4",
+                "CONTRIBUTING.md:2",
+            ],
+        );
+        // 3 for the snapshot, 1 for the cited file (read once for both quotes).
+        assert_eq!(h.services.gateway.metrics().requests, 4);
+        let requests = h.fixture.requests();
+        let Some(Recorded::Graphql { variables, .. }) = requests.get(3) else {
+            panic!("expected the file query fourth: {requests:?}")
+        };
+        assert_eq!(variables["o0"], json!("acme"));
+        assert_eq!(variables["n0"], json!("widget"));
+        assert_eq!(variables["f0"], json!(format!("{OLD}:{LLM}")));
+        assert_eq!(variables["d0"], json!(format!("{OLD}:docs/devel")));
+        assert_eq!(
+            mark.evidence[0],
+            Evidence {
+                path: LLM.into(),
+                lines: Some("3".parse().unwrap()),
+                url: pinned_url(&widget(), OLD, LLM),
+                excerpt: "Large LLM-written contributions are not allowed.".into(),
+            }
+        );
+        assert_eq!(mark.evidence[1].path, LLM);
+        assert_eq!(mark.evidence[1].excerpt, "Use an AI-used-for: trailer.");
+        assert!(mark.evidence[2].url.contains(OLD));
+        // Nothing to warn about: the repository is cited.
+        assert!(unpinned_sources(&h.services, &widget(), &mark.evidence)
+            .unwrap()
+            .is_empty());
+    }
+
+    /// A resolver as `policy set --fresh` builds it.
+    fn fresh_resolver<'a>(h: &'a Harness, target: &'a MarkTarget) -> EvidenceResolver<'a> {
+        EvidenceResolver {
+            services: &h.services,
+            target,
+            freshness: Freshness::Fresh,
+            fetched: false,
+            warnings: Vec::new(),
+            other_files: Vec::new(),
+        }
+    }
+
+    /// The commit of an evidence permalink.
+    fn pinned_commit(evidence: &Evidence) -> String {
+        parse_pinned_url(&evidence.url).unwrap().1
+    }
+
+    #[test]
+    fn a_repository_file_takes_the_refresh_before_it_is_read() {
+        // Cached at OLD; HEAD has since moved to NEW and gained AI_POLICY.rst.
+        // The other file is read after the one refresh, so a candidate first
+        // seen at NEW is pinned to the same commit as the file cited before it.
+        let h = harness();
+        seed(&h, &[("CONTRIBUTING.md", CONTRIB)], &["CONTRIBUTING.md:2"]);
+        let target = target();
+        let mut resolver = fresh_resolver(&h, &target);
+        script(
+            &h.fixture,
+            NEW,
+            &[("CONTRIBUTING.md", CONTRIB), ("AI_POLICY.rst", "No AI.\n")],
+        );
+        // AI_POLICY.rst is no exact candidate path: its text comes separately.
+        h.fixture.expect_graphql(ApiResponse::json(
+            200,
+            &json!({"data": {"s0": {"b0": {"oid": oid("AI_POLICY.rst", "No AI.\n"),
+                "byteSize": 7, "isTruncated": false, "text": "No AI.\n"}}}}),
+        ));
+        expect_files(&h.fixture, LLM, &[At::Found(LLM_TEXT)]);
+        let other = resolver
+            .resolve(&"docs/devel/llm-usage.rst:3".parse().unwrap())
+            .unwrap();
+        let candidate = resolver
+            .resolve(&"AI_POLICY.rst:1".parse().unwrap())
+            .unwrap();
+        h.fixture.assert_drained();
+        assert_eq!(pinned_commit(&other), pinned_commit(&candidate));
+        assert_eq!(pinned_commit(&other), NEW);
+        assert_eq!(candidate.excerpt, "No AI.");
+        // A second citation of the file is served from the same read.
+        let again = resolver
+            .resolve(&"docs/devel/llm-usage.rst:4".parse().unwrap())
+            .unwrap();
+        assert_eq!(pinned_commit(&again), NEW);
+        h.fixture.assert_drained();
+    }
+
+    #[test]
+    fn a_set_takes_its_one_refresh_before_any_evidence_is_quoted() {
+        // Cached at OLD; HEAD moved to NEW. A candidate cited first must not
+        // be quoted from the old snapshot when a later citation refreshes it.
+        let h = harness();
+        let files: Files<'_> = &[("CONTRIBUTING.md", CONTRIB)];
+        seed(&h, files, &["CONTRIBUTING.md:2"]);
+        let target = target();
+        let mut resolver = fresh_resolver(&h, &target);
+        script(&h.fixture, NEW, files);
+        expect_files(&h.fixture, LLM, &[At::Found(LLM_TEXT)]);
+        let specs: Vec<EvidenceSpec> = ["CONTRIBUTING.md:2", "docs/devel/llm-usage.rst:3"]
+            .iter()
+            .map(|spec| spec.parse().unwrap())
+            .collect();
+        let evidence = resolver.resolve_all(&specs).unwrap();
+        h.fixture.assert_drained();
+        assert_eq!(pinned_commit(&evidence[0]), NEW);
+        assert_eq!(pinned_commit(&evidence[1]), NEW);
+
+        // A candidate first, then a candidate the cache lacks: one refresh
+        // before both, never between them.
+        let h = harness();
+        seed(&h, files, &["CONTRIBUTING.md:2"]);
+        let mut resolver = fresh_resolver(&h, &target);
+        let added: Files<'_> = &[("CONTRIBUTING.md", CONTRIB), ("AI_POLICY.rst", "No AI.\n")];
+        script(&h.fixture, NEW, added);
+        h.fixture.expect_graphql(ApiResponse::json(
+            200,
+            &json!({"data": {"s0": {"b0": {"oid": oid("AI_POLICY.rst", "No AI.\n"),
+                "byteSize": 7, "isTruncated": false, "text": "No AI.\n"}}}}),
+        ));
+        let specs: Vec<EvidenceSpec> = ["CONTRIBUTING.md:2", "AI_POLICY.rst:1"]
+            .iter()
+            .map(|spec| spec.parse().unwrap())
+            .collect();
+        let evidence = resolver.resolve_all(&specs).unwrap();
+        h.fixture.assert_drained();
+        assert_eq!(pinned_commit(&evidence[0]), NEW);
+        assert_eq!(pinned_commit(&evidence[1]), NEW);
+
+        // Every citation cached and fresh enough by default: no request.
+        let h = harness();
+        seed(&h, files, &["CONTRIBUTING.md:2"]);
+        let requests = h.fixture.request_count();
+        let mut resolver = EvidenceResolver {
+            freshness: Freshness::Default,
+            ..fresh_resolver(&h, &target)
+        };
+        let specs: Vec<EvidenceSpec> = ["CONTRIBUTING.md:2", "AI_POLICY.md"]
+            .iter()
+            .map(|spec| spec.parse().unwrap())
+            .collect();
+        resolver.resolve_all(&specs).unwrap();
+        assert_eq!(h.fixture.request_count(), requests);
+    }
+
+    #[test]
+    fn an_org_repository_file_is_read_from_the_org_source() {
+        let h = harness();
+        let org: Files<'_> = &[("CONTRIBUTING.md", "Org rules.\n")];
+        let repo: Files<'_> = &[("CONTRIBUTING.md", CONTRIB)];
+        script_sources(&h.fixture, Some((ORG_SHA, org)), (OLD, repo), &[]);
+        expect_files(&h.fixture, "docs/ai.md", &[At::Found("No AI.\n")]);
+        let mark = seed_mark(&h, &["CONTRIBUTING.md:2", "acme/.github/docs/ai.md:1"]);
+        let variables = last_graphql(&h);
+        assert_eq!(variables["n0"], json!(".github"));
+        assert_eq!(variables["f0"], json!(format!("{ORG_SHA}:docs/ai.md")));
+        assert_eq!(mark.evidence[1].path, "acme/.github/docs/ai.md");
+        assert_eq!(
+            mark.evidence[1].url,
+            format!("https://github.com/acme/.github/blob/{ORG_SHA}/docs/ai.md")
+        );
+        assert_eq!(mark.evidence[1].excerpt, "No AI.");
+    }
+
+    #[test]
+    fn a_repository_file_that_cannot_be_quoted_is_refused_by_set() {
+        let usage_message = |result: Result<Evidence>| {
+            let error = result.expect_err("set must refuse");
+            assert!(
+                matches!(ScoutError::find(&error), Some(ScoutError::Usage(_))),
+                "{error:#}"
+            );
+            format!("{error:#}")
+        };
+        let files: Files<'_> = &[("CONTRIBUTING.md", CONTRIB)];
+
+        let h = harness();
+        script(&h.fixture, OLD, files);
+        expect_files(&h.fixture, LLM, &[At::Absent]);
+        let message = usage_message(resolve(
+            &h,
+            "docs/devel/llm-usage.rst:3",
+            Freshness::Default,
+        ));
+        assert!(
+            message.contains(&format!(
+                "{LLM} does not exist in acme/widget at {}",
+                short(OLD)
+            )),
+            "{message}"
+        );
+
+        let h = harness();
+        script(&h.fixture, OLD, files);
+        expect_files(&h.fixture, LLM, &[At::Link("../../POLICY.md")]);
+        let message = usage_message(resolve(&h, "docs/devel/llm-usage.rst", Freshness::Default));
+        assert!(
+            message.contains("symbolic link to `../../POLICY.md`"),
+            "{message}"
+        );
+
+        // Lines past the end are refused as for candidate files.
+        let h = harness();
+        script(&h.fixture, OLD, files);
+        expect_files(&h.fixture, LLM, &[At::Found(LLM_TEXT)]);
+        let message = usage_message(resolve(
+            &h,
+            "docs/devel/llm-usage.rst:9",
+            Freshness::Default,
+        ));
+        assert!(message.contains("past the end of the file"), "{message}");
+
+        // GitHub cannot read it: an error, not a usage error.
+        let h = harness();
+        script(&h.fixture, OLD, files);
+        expect_files(&h.fixture, LLM, &[At::Unreadable]);
+        let error = resolve(&h, "docs/devel/llm-usage.rst:3", Freshness::Default)
+            .err()
+            .unwrap();
+        assert!(ScoutError::find(&error).is_none(), "{error:#}");
+        assert!(format!("{error:#}").contains("cannot be read"), "{error:#}");
+        h.fixture.assert_drained();
+
+        // The org's .github does not exist: nothing to read, no request.
+        let h = harness();
+        script(&h.fixture, OLD, files);
+        let message = usage_message(resolve(&h, "acme/.github/docs/ai.md:1", Freshness::Default));
+        assert!(
+            message.contains(
+                "evidence acme/.github/docs/ai.md cannot be read: acme/.github does not exist or is empty"
+            ),
+            "{message}"
+        );
+        assert!(
+            message.contains("run `contrib-scout --fresh policy files acme/widget`"),
+            "{message}"
+        );
+        h.fixture.assert_drained();
+
+        // Paths that leave the repository: refused before any request.
+        let h = harness();
+        for path in [
+            "../secret.md:1",
+            "/etc/passwd",
+            "docs//x.md",
+            "docs/",
+            "docs/./x.md:1",
+            "docs/.",
+            "acme/.github/./x.md",
+        ] {
+            let message = usage_message(resolve(&h, path, Freshness::Default));
+            assert!(message.contains("not a repository path"), "{message}");
+        }
+        assert_eq!(h.fixture.request_count(), 0);
+
+        // A missing candidate path is not read as an arbitrary file.
+        let h = harness();
+        script(&h.fixture, OLD, files);
+        let message = usage_message(resolve(&h, "docs/ai_policy.rst:1", Freshness::Default));
+        assert!(
+            message.contains("not among the policy files cached"),
+            "{message}"
+        );
+        h.fixture.assert_drained();
+
+        // Offline: the file cannot be read without a request.
+        let h = harness();
+        seed(&h, files, &["CONTRIBUTING.md:2"]);
+        let requests = h.fixture.request_count();
+        let error = resolve(&h, "docs/devel/llm-usage.rst:3", Freshness::Offline)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                ScoutError::find(&error),
+                Some(ScoutError::LiveRequired { .. })
+            ),
+            "{error:#}"
+        );
+        assert_eq!(h.fixture.request_count(), requests);
+    }
+
+    #[test]
+    fn a_cited_repository_file_is_confirmed_by_its_blob() {
+        let h = harness();
+        let files: Files<'_> = &[("CONTRIBUTING.md", CONTRIB)];
+        script(&h.fixture, OLD, files);
+        expect_files(&h.fixture, LLM, &[At::Found(LLM_TEXT)]);
+        let seeded = seed_mark(&h, &["docs/devel/llm-usage.rst:3", "CONTRIBUTING.md:2"]);
+
+        // HEAD moved; the cited file did not.
+        script_confirm(&h.fixture, NEW, files, files);
+        expect_files(&h.fixture, LLM, &[At::Found(LLM_TEXT), At::Found(LLM_TEXT)]);
+        let confirmed = confirm(&h, None).unwrap();
+        h.fixture.assert_drained();
+        // 4 to seed; 3 for the live fetch, 1 listing, 1 for the cited file.
+        assert_eq!(h.services.gateway.metrics().requests, 9);
+        let variables = last_graphql(&h);
+        assert_eq!(variables["f0"], json!(format!("{NEW}:{LLM}")));
+        assert_eq!(variables["f1"], json!(format!("{OLD}:{LLM}")));
+        let entry = &confirmed.mark.evidence[0];
+        assert_eq!(entry.url, pinned_url(&widget(), NEW, LLM));
+        assert_eq!(
+            (&entry.path, entry.lines, &entry.excerpt),
+            (
+                &seeded.evidence[0].path,
+                seeded.evidence[0].lines,
+                &seeded.evidence[0].excerpt
+            )
+        );
+
+        // At the same commit the file is read once.
+        script_moved(&h.fixture, None, (NEW, None), &[]);
+        expect_listings(&h.fixture, &[Some((files, &[]))]);
+        expect_files(&h.fixture, LLM, &[At::Found(LLM_TEXT)]);
+        let confirmed = confirm(&h, None).unwrap();
+        h.fixture.assert_drained();
+
+        // Changed later, outside the quoted line too: refused, mark kept.
+        let edited = LLM_TEXT.replace("LLM usage\n", "LLM usage policy\n");
+        script_confirm(&h.fixture, NEWER, files, files);
+        expect_files(&h.fixture, LLM, &[At::Found(&edited), At::Found(LLM_TEXT)]);
+        let (message, hint) = refused(confirm(&h, None));
+        assert!(
+            message.contains(&format!("acme/widget/{LLM}: changed")),
+            "{message}"
+        );
+        assert!(hint.contains("policy set"), "{hint}");
+        h.fixture.assert_drained();
+        assert_eq!(stored(&h), Some(confirmed.mark));
+    }
+
+    #[test]
+    fn evidence_pinned_to_several_commits_is_refused() {
+        // One source, two commits: nothing says which one the mark was read
+        // at, so no listing is compared and the mark is kept as it was.
+        let h = harness();
+        let files: Files<'_> = &[("CONTRIBUTING.md", CONTRIB)];
+        script(&h.fixture, OLD, files);
+        expect_files(&h.fixture, LLM, &[At::Found(LLM_TEXT)]);
+        let mut mark = seed_mark(&h, &["CONTRIBUTING.md:2", "docs/devel/llm-usage.rst:3"]);
+        mark.evidence[1].url = pinned_url(&widget(), NEW, LLM);
+        lock(&h.services.store).put_mark(&mark).unwrap();
+        let mark = stored(&h).unwrap();
+        // The live fetch only: no listing, no file read.
+        script(&h.fixture, NEWER, files);
+        let (message, _) = refused(confirm(&h, None));
+        assert!(
+            message.contains("acme/widget: the evidence is pinned to several commits"),
+            "{message}"
+        );
+        h.fixture.assert_drained();
+        assert_eq!(stored(&h), Some(mark));
+    }
+
+    #[test]
+    fn a_cited_repository_file_that_is_gone_or_unreadable_is_refused() {
+        let files: Files<'_> = &[("CONTRIBUTING.md", CONTRIB)];
+        let seeded = |h: &Harness| {
+            script(&h.fixture, OLD, files);
+            expect_files(&h.fixture, LLM, &[At::Found(LLM_TEXT)]);
+            seed_mark(h, &["docs/devel/llm-usage.rst:3", "CONTRIBUTING.md:2"])
+        };
+        let cases: [(At<'_>, At<'_>, &str); 4] = [
+            (
+                At::Absent,
+                At::Found(LLM_TEXT),
+                "docs/devel/llm-usage.rst:3: the file no longer exists",
+            ),
+            (
+                At::Link("../README.md"),
+                At::Found(LLM_TEXT),
+                "docs/devel/llm-usage.rst:3: a symbolic link",
+            ),
+            (
+                At::Found(LLM_TEXT),
+                At::Unreadable,
+                "docs/devel/llm-usage.rst:3: cannot be read at 111111111111",
+            ),
+            (
+                At::Found(LLM_TEXT),
+                At::Absent,
+                "docs/devel/llm-usage.rst:3: did not exist at the pinned commit",
+            ),
+        ];
+        for (now, then, expected) in cases {
+            let h = harness();
+            let mark = seeded(&h);
+            script_confirm(&h.fixture, NEW, files, files);
+            expect_files(&h.fixture, LLM, &[now, then]);
+            let (message, _) = refused(confirm(&h, None));
+            assert!(message.contains(expected), "{expected}: {message}");
+            h.fixture.assert_drained();
+            assert_eq!(stored(&h), Some(mark));
+            assert_eq!(history(&h), [MarkAction::Set]);
+        }
     }
 
     #[test]
@@ -1842,6 +2826,7 @@ mod tests {
             freshness: Freshness::Live,
             fetched: true,
             warnings: Vec::new(),
+            other_files: Vec::new(),
         };
         let entry = &stored(&h).unwrap().evidence[0];
         assert!(matches!(
@@ -2006,12 +2991,234 @@ mod tests {
             expires_at: at(15),
         };
         lock(&h.services.store).put_mark(&mark).unwrap();
-        let message = refusal(confirm(&h, None));
+        let (message, hint) = refused(confirm(&h, None));
         assert!(
-            message.contains("https://widget.example/ai: an external URL cannot be re-read"),
+            message.contains(
+                "cannot confirm the mark on acme/widget: its external evidence cannot be re-read (https://widget.example/ai)"
+            ),
             "{message}"
+        );
+        assert!(
+            message.contains("re-read it and record the mark again with `policy set`"),
+            "{message}"
+        );
+        // Not the changed-policy remedy, which would record the same mark.
+        assert!(!message.contains("policy files"), "{message}");
+        assert!(
+            hint.contains("external evidence")
+                && hint.contains("cannot be re-read")
+                && hint.contains("re-read it and record the mark again with `policy set`"),
+            "{hint}"
         );
         assert_eq!(h.fixture.request_count(), 0);
         assert_eq!(stored(&h), Some(mark));
+    }
+
+    /// A mark on `target` as `policy set` would build it from these flags.
+    fn mark_with(
+        target: &str,
+        stance: Stance,
+        scope: &[&str],
+        labels: &[&str],
+        requirements: &[&str],
+    ) -> PolicyMark {
+        let mut policy_scope = PolicyScope::default();
+        for setting in scope {
+            policy_scope.apply(&setting.parse().unwrap()).unwrap();
+        }
+        policy_scope.forbidden_labels = labels.iter().map(|l| (*l).to_owned()).collect();
+        PolicyMark {
+            target: target.parse().unwrap(),
+            stance,
+            scope: policy_scope,
+            requirements: requirements.iter().map(|r| r.parse().unwrap()).collect(),
+            evidence: vec![Evidence {
+                path: "https://example.org/ai".into(),
+                lines: None,
+                url: "https://example.org/ai".into(),
+                excerpt: String::new(),
+            }],
+            note: "note".into(),
+            marked_by: agent("a1"),
+            marked_at: at(1),
+            expires_at: at(15),
+        }
+    }
+
+    fn issue_row(issue: &str, labels: &[&str]) -> (contrib_scout_core::models::IssueRow, Value) {
+        (
+            contrib_scout_core::models::IssueRow {
+                issue: issue.parse().unwrap(),
+                title: issue.into(),
+                state: contrib_scout_core::models::IssueState::Open,
+                labels: labels.iter().map(|l| (*l).to_owned()).collect(),
+                assignees: Vec::new(),
+                comments: 0,
+                created_at: None,
+                updated_at: at(1),
+                fetched_at: at(1),
+            },
+            json!({}),
+        )
+    }
+
+    #[test]
+    fn set_warns_when_a_repository_mark_drops_org_rules() {
+        let mut store = Store::memory().unwrap();
+        let org = mark_with(
+            "acme",
+            Stance::Restricts,
+            &[
+                "code=disclose",
+                "pr_text=human_written",
+                "comments=allowed",
+                "needs_prior_approval=true",
+            ],
+            &["good first issue", "help wanted"],
+            &["disclose_in_pr", "human_written_replies", "label_pr=ai"],
+        );
+        let repo = mark_with(
+            "acme/widget",
+            Stance::Disclose,
+            &["pr_text=forbidden"],
+            &["Good-First-Issue"],
+            &["disclose_in_pr"],
+        );
+        // No org mark yet: nothing is shadowed.
+        assert!(mark_warnings(&store, &repo).is_empty());
+
+        store.put_mark(&org).unwrap();
+        let warnings = mark_warnings(&store, &repo);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let warning = &warnings[0];
+        for expected in [
+            "this repository mark overrides the org mark on acme (restricts)",
+            "forbidden label `help wanted`",
+            "requirement human_written_replies",
+            "requirement label_pr=ai",
+            "scope code=disclose",
+            "scope needs_prior_approval=true",
+            "--forbid-label, --require or --scope",
+        ] {
+            assert!(warning.contains(expected), "{expected}: {warning}");
+        }
+        // Kept by the repository mark (the label as gates match it), stricter
+        // there (pr_text), or not restrictive (comments=allowed).
+        for unexpected in [
+            "good first issue",
+            "requirement disclose_in_pr",
+            "pr_text",
+            "comments",
+        ] {
+            assert!(!warning.contains(unexpected), "{unexpected}: {warning}");
+        }
+
+        // A repository mark that keeps every org rule: nothing to warn about.
+        let kept = mark_with(
+            "acme/widget",
+            Stance::Restricts,
+            &[
+                "code=forbidden",
+                "pr_text=human_written",
+                "needs_prior_approval=true",
+            ],
+            &["good first issue", "help wanted"],
+            &["disclose_in_pr", "human_written_replies", "label_pr=ai"],
+        );
+        assert!(mark_warnings(&store, &kept).is_empty());
+        // The org mark itself, and repositories of other owners: no warning.
+        assert!(mark_warnings(&store, &org).is_empty());
+        let other = mark_with("other/widget", Stance::Allows, &[], &[], &[]);
+        assert!(mark_warnings(&store, &other).is_empty());
+    }
+
+    #[test]
+    fn set_warns_when_a_forbidden_label_matches_no_indexed_label() {
+        let mut store = Store::memory().unwrap();
+        store
+            .save_issues(&[
+                issue_row("acme/widget#1", &["🌱 good first issue", "bug"]),
+                issue_row("acme/widget#2", &["Help Wanted"]),
+                issue_row("acme/other#3", &["Good First Issue"]),
+            ])
+            .unwrap();
+        let warn = |target: &str, labels: &[&str]| {
+            mark_warnings(
+                &store,
+                &mark_with(target, Stance::Restricts, &[], labels, &[]),
+            )
+        };
+        // Matched as gates and candidates match labels: no warning.
+        assert!(warn("acme/widget", &["help-wanted", "BUG"]).is_empty());
+        // Only emoji and case apart: suggested, from this repository only.
+        let warnings = warn("acme/widget", &["good first issue"]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let warning = &warnings[0];
+        assert!(
+            warning.contains(
+                "--forbid-label `good first issue` matches no label of the 2 indexed issues of acme/widget"
+            ),
+            "{warning}"
+        );
+        assert!(warning.contains("`🌱 good first issue`"), "{warning}");
+        assert!(!warning.contains("`Good First Issue`"), "{warning}");
+        // Nothing similar: no suggestion.
+        let warnings = warn("acme/widget", &["documentation"]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(!warnings[0].contains("similar"), "{warnings:?}");
+        // An org mark is compared with every indexed repository of the org.
+        assert!(warn("acme", &["good first issue"]).is_empty());
+        let warnings = warn("acme", &["first issue"]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("the 3 indexed issues of acme's repositories"),
+            "{warnings:?}"
+        );
+        // Nothing indexed: nothing to compare with.
+        assert!(warn("other/repo", &["good first issue"]).is_empty());
+    }
+
+    #[test]
+    fn set_warns_about_a_mark_that_contradicts_itself() {
+        let store = Store::memory().unwrap();
+        let warn = |stance: Stance, scope: &[&str], labels: &[&str], requirements: &[&str]| {
+            mark_warnings(
+                &store,
+                &mark_with("acme/widget", stance, scope, labels, requirements),
+            )
+        };
+        let warnings = warn(
+            Stance::Bans,
+            &["code=allowed", "pr_text=allowed", "comments=forbidden"],
+            &[],
+            &[],
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("stance bans together with scope code=allowed, pr_text=allowed"),
+            "{warnings:?}"
+        );
+        let warnings = warn(
+            Stance::NoneFound,
+            &[],
+            &["good first issue"],
+            &["disclose_in_pr"],
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains(
+                "stance none_found together with forbidden label `good first issue`, requirement disclose_in_pr"
+            ),
+            "{warnings:?}"
+        );
+        assert!(warn(Stance::Bans, &["code=forbidden"], &["gfi"], &[]).is_empty());
+        assert!(warn(
+            Stance::Restricts,
+            &["code=allowed"],
+            &[],
+            &["disclose_in_pr"]
+        )
+        .is_empty());
+        assert!(warn(Stance::NoneFound, &[], &[], &[]).is_empty());
     }
 }

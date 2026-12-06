@@ -1149,3 +1149,103 @@ fn listing_at_lists_candidates_once_and_fails_closed() {
     assert_eq!(listings[2].as_ref().map(|l| l.len()), Some(0));
     h.fixture.assert_drained();
 }
+
+#[test]
+fn files_at_reads_any_path_by_blob_and_fails_closed() {
+    use contrib_scout_core::policy::files::{is_candidate_path, FileAt, FoundFile};
+    let h = harness(Config::default());
+    assert!(h.service.files_at(&[]).unwrap().is_empty());
+    assert_eq!(h.fixture.request_count(), 0);
+
+    let at = |path: &str| (repo(), REPO_SHA.to_owned(), path.to_owned());
+    let wanted = [
+        at("docs/devel/llm-usage.rst"),
+        at("docs/devel/link.md"),
+        at("docs/devel/missing.md"),
+        at("nowhere/x.md"),
+        at("README.md/x.md"),
+        at("docs/devel"),
+        at("docs/devel/no-id.md"),
+        at("docs/devel/other-blob.md"),
+        at("root.md"),
+        at("gone.md"),
+    ];
+    let commit = json!({"__typename": "Commit"});
+    let entry = |name: &str, kind: &str, mode: u32, oid: &str| json!({"name": name, "type": kind, "mode": mode, "oid": oid});
+    let devel = json!({"__typename": "Tree", "entries": [
+        entry("llm-usage.rst", "blob", 0o100644, "aaa"),
+        entry("link.md", "blob", 0o120000, "bbb"),
+        entry("no-id.md", "blob", 0o100644, ""),
+        entry("other-blob.md", "blob", 0o100644, "ccc"),
+    ]});
+    let docs = json!({"__typename": "Tree", "entries": [entry("devel", "tree", 0o040000, "ddd")]});
+    let blob = |oid: &str, text: &str| json!({"oid": oid, "byteSize": text.len(), "isTruncated": false, "text": text});
+    h.fixture.expect_graphql(ApiResponse::json(
+        200,
+        &json!({
+            "data": {
+                "s0": {"commit": commit, "dir": devel, "file": blob("aaa", "Line 1\nLine 2\n")},
+                "s1": {"commit": commit, "dir": devel, "file": blob("bbb", "POLICY.md")},
+                "s2": {"commit": commit, "dir": devel, "file": null},
+                "s3": {"commit": commit, "dir": null, "file": null},
+                "s4": {"commit": commit, "dir": {"__typename": "Blob"}, "file": null},
+                "s5": {"commit": commit, "dir": docs, "file": {}},
+                "s6": {"commit": commit, "dir": devel, "file": blob("", "x")},
+                "s7": {"commit": commit, "dir": devel, "file": blob("eee", "x")},
+                "s8": {"commit": commit, "dir": null, "file": null},
+                "s9": null,
+            },
+            "errors": [{"type": "NOT_FOUND", "path": ["s9"], "message": "Could not resolve"}],
+        }),
+    ));
+    let files = h.service.files_at(&wanted).unwrap();
+    h.fixture.assert_drained();
+    let Some(Recorded::Graphql { variables, .. }) = h.fixture.requests().pop() else {
+        panic!("expected one GraphQL query")
+    };
+    assert_eq!(variables["n0"], json!("widget"));
+    assert_eq!(variables["c0"], json!(REPO_SHA));
+    assert_eq!(variables["d0"], json!(format!("{REPO_SHA}:docs/devel")));
+    assert_eq!(
+        variables["f0"],
+        json!(format!("{REPO_SHA}:docs/devel/llm-usage.rst"))
+    );
+    assert_eq!(variables["d8"], json!(format!("{REPO_SHA}:")));
+    assert_eq!(
+        files,
+        [
+            FileAt::Found(FoundFile {
+                oid: "aaa".into(),
+                symlink: false,
+                text: "Line 1\nLine 2\n".into(),
+                truncated: false,
+                size: 14,
+            }),
+            FileAt::Found(FoundFile {
+                oid: "bbb".into(),
+                symlink: true,
+                text: "POLICY.md".into(),
+                truncated: false,
+                size: 9,
+            }),
+            // No such entry; no such directory; the parent is a file; a
+            // directory is not a file.
+            FileAt::Absent,
+            FileAt::Absent,
+            FileAt::Absent,
+            FileAt::Absent,
+            // An entry without its id, or a blob that is not the entry's.
+            FileAt::Unreadable,
+            FileAt::Unreadable,
+            // A null root tree is a partial answer; an error is unknown.
+            FileAt::Unreadable,
+            FileAt::Unreadable,
+        ]
+    );
+
+    assert!(is_candidate_path("CONTRIBUTING.md"));
+    assert!(is_candidate_path("docs/contributing.rst"));
+    assert!(is_candidate_path(".github/PULL_REQUEST_TEMPLATE/bug.md"));
+    assert!(!is_candidate_path("docs/CONTRIBUTE.md"));
+    assert!(!is_candidate_path("docs/devel/llm-usage.rst"));
+}

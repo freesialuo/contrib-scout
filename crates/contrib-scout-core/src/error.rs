@@ -18,6 +18,11 @@ pub enum ScoutError {
     NotImplemented { feature: &'static str },
     /// Invalid arguments or values supplied by the caller. Exit code 2.
     Usage(String),
+    /// A request refused on what was read, not on its arguments (`policy
+    /// confirm` when the policy changed or its evidence cannot be re-read).
+    /// Reported as `usage` (exit 2) like before, but with its own next step,
+    /// since fixing the arguments cannot help.
+    Refused { message: String, hint: &'static str },
     /// The per-invocation request budget (`--max-requests`) is spent.
     BudgetExhausted { limit: u32 },
     /// Shared quota is at or below its reserve threshold (§9, default core 500, search 5).
@@ -89,7 +94,7 @@ impl ScoutError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::NotImplemented { .. } => "not_implemented",
-            Self::Usage(_) | Self::InvalidLines { .. } => "usage",
+            Self::Usage(_) | Self::Refused { .. } | Self::InvalidLines { .. } => "usage",
             Self::BudgetExhausted { .. } => "budget_exhausted",
             Self::QuotaReserved { .. } => "quota_reserved",
             Self::WindowLimit { .. } => "window_limit",
@@ -104,7 +109,7 @@ impl ScoutError {
     /// Process exit code (§10): `2` for usage errors, `1` for everything else.
     pub fn exit_code(&self) -> u8 {
         match self {
-            Self::Usage(_) | Self::InvalidLines { .. } => 2,
+            Self::Usage(_) | Self::Refused { .. } | Self::InvalidLines { .. } => 2,
             _ => 1,
         }
     }
@@ -115,7 +120,7 @@ impl ScoutError {
     pub fn details(&self) -> Option<serde_json::Value> {
         let details = match self {
             Self::NotImplemented { feature } => json!({ "feature": feature }),
-            Self::Usage(_) | Self::NetworkUnavailable { .. } => return None,
+            Self::Usage(_) | Self::Refused { .. } | Self::NetworkUnavailable { .. } => return None,
             Self::BudgetExhausted { limit } => json!({ "limit": limit }),
             Self::QuotaReserved {
                 resource,
@@ -203,6 +208,7 @@ impl ScoutError {
             Self::Usage(_) | Self::InvalidLines { .. } => {
                 "fix the arguments (see --help); retrying unchanged fails the same way"
             }
+            Self::Refused { hint, .. } => *hint,
             Self::BudgetExhausted { .. } => {
                 "continue from cache with --offline (gates still need live data), or rerun once with a higher --max-requests; do not raise it repeatedly"
             }
@@ -282,7 +288,9 @@ impl fmt::Display for ScoutError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotImplemented { feature } => write!(f, "{feature} is not implemented yet"),
-            Self::Usage(message) | Self::InvalidLines { message, .. } => f.write_str(message),
+            Self::Usage(message)
+            | Self::Refused { message, .. }
+            | Self::InvalidLines { message, .. } => f.write_str(message),
             Self::BudgetExhausted { limit } => {
                 write!(f, "request budget exhausted ({limit} requests)")
             }

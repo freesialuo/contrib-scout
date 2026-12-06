@@ -540,3 +540,24 @@ fn fixture_transport_scripts_and_records() {
     mismatched.expect_get("/a", ApiResponse::new(200, ""));
     assert!(mismatched.get(&ApiRequest::get("/b")).is_err());
 }
+
+#[test]
+fn a_refusal_is_a_usage_error_with_its_own_hint() {
+    let error = ScoutError::Refused {
+        message: "cannot confirm the mark on o/r".into(),
+        hint: "re-read it and record the mark again with `policy set`",
+    };
+    assert_eq!(error.code(), "usage");
+    assert_eq!(error.exit_code(), 2);
+    assert_eq!(error.details(), None);
+    assert_eq!(error.to_string(), "cannot confirm the mark on o/r");
+    assert_eq!(
+        error.hint(),
+        "re-read it and record the mark again with `policy set`"
+    );
+    assert_eq!(error.gate_hint(), error.hint());
+    let info = ErrorInfo::from_error(&error.clone().into());
+    assert_eq!(info.code, "usage");
+    assert_eq!(info.exit_code, 2);
+    assert_eq!(info.hint.as_deref(), Some(error.hint().as_ref()));
+}

@@ -1464,3 +1464,54 @@ fn a_404_for_an_unindexed_issue_does_not_claim_it_was_removed() {
     );
     assert!(!message.contains("no longer"), "{message}");
 }
+
+#[test]
+fn indexed_labels_cover_one_repository_or_every_repository_of_an_owner() {
+    let mut store = Store::memory().unwrap();
+    let row = |issue: &str, labels: &[&str]| {
+        let now = at(10, 0);
+        (
+            contrib_scout_core::models::IssueRow {
+                issue: issue.parse().unwrap(),
+                title: issue.into(),
+                state: contrib_scout_core::models::IssueState::Open,
+                labels: labels.iter().map(|l| (*l).to_owned()).collect(),
+                assignees: Vec::new(),
+                comments: 0,
+                created_at: None,
+                updated_at: now,
+                fetched_at: now,
+            },
+            json!({}),
+        )
+    };
+    store
+        .save_issues(&[
+            row("acme/widget#1", &["🌱 good first issue", "bug"]),
+            row("acme/widget#2", &["bug"]),
+            row("acme/other#3", &["Good First Issue"]),
+            row("acmeco/tool#4", &["acmeco only"]),
+        ])
+        .unwrap();
+    let labels = |owner: &str, repo: Option<&str>| {
+        let repo: Option<RepoName> = repo.map(|r| r.parse().unwrap());
+        let (count, labels) = store.indexed_labels(owner, repo.as_ref()).unwrap();
+        (count, labels.into_iter().collect::<Vec<_>>())
+    };
+    assert_eq!(
+        labels("acme", Some("Acme/Widget")),
+        (2, vec!["bug".into(), "🌱 good first issue".into()])
+    );
+    assert_eq!(
+        labels("ACME", None),
+        (
+            3,
+            vec![
+                "Good First Issue".into(),
+                "bug".into(),
+                "🌱 good first issue".into()
+            ]
+        )
+    );
+    assert_eq!(labels("nobody", None), (0, Vec::new()));
+}

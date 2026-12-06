@@ -62,6 +62,8 @@ Every command that touches a repository returns `meta.reminders`. Read them befo
    ```
    - `--stance`: `bans`, `restricts`, `disclose`, `allows`, `welcomes`, `none_found`. Choose from the text, not from keywords alone; prohibitive words that are not about AI do not make a ban.
    - Evidence is mandatory: the file path (or external URL, e.g. a project website) with lines. A range covers at most 3 lines (`PATH:40-42`); longer ranges are rejected, so quote the decisive lines and repeat `--evidence` for separate passages. For `none_found`, list the paths you checked (no lines needed).
+   - Cite any file of the repository by its exact path when the policy lives outside the listed files (`--evidence docs/devel/llm-usage.rst:92-93`); it is quoted and pinned like the others. An external URL cannot be re-read, so `policy confirm` will refuse the mark: prefer a repository file whenever one holds the text.
+   - Read `meta.warnings` after `policy set`: they flag org rules your repository mark drops, a `--forbid-label` that matches no indexed label (use the exact label, e.g. `🌱 good first issue`), and a mark that contradicts itself.
    - When `policy files` lists an `owner/.github` source that exists, also cite one of its paths, present or absent (`--evidence owner/.github/AI_POLICY.md`), so a later `policy confirm` can compare it; `policy set` warns when you did not.
    - Capture scope with `--scope K=V` (repeatable). These are the only keys:
      - `code`, `pr_text`, `comments`, `autonomous_agents`: `unspecified` (default), `allowed`, `disclose`, `human_written`, or `forbidden`;

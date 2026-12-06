@@ -339,3 +339,185 @@ fn cache_prune_gate_log_age_overflow_is_a_usage_error() {
         usage_envelope(&output);
     }
 }
+
+#[test]
+fn policy_set_warns_about_shadowed_rules_unmatched_labels_and_contradictions() {
+    use contrib_scout_core::models::{IssueRow, IssueState};
+    let fixture = Fixture::new("policy-set-warnings");
+    let set = |args: &[&str]| {
+        let mut all = vec!["--offline", "--agent", "agent-a", "policy", "set"];
+        all.extend_from_slice(args);
+        all.extend_from_slice(&["--evidence", "https://example.org/ai-policy", "--note", "n"]);
+        fixture.json(&all)
+    };
+    let org = set(&[
+        "acme",
+        "--stance",
+        "restricts",
+        "--forbid-label",
+        "good first issue",
+        "--require",
+        "disclose_in_pr",
+    ]);
+    assert_eq!(org["meta"]["warnings"], json!([]), "{org}");
+    let now = Utc::now();
+    Store::open(fixture.db())
+        .unwrap()
+        .save_issues(&[(
+            IssueRow {
+                issue: "acme/widget#1".parse().unwrap(),
+                title: "t".into(),
+                state: IssueState::Open,
+                labels: vec!["🌱 good first issue".into()],
+                assignees: Vec::new(),
+                comments: 0,
+                created_at: None,
+                updated_at: now,
+                fetched_at: now,
+            },
+            json!({}),
+        )])
+        .unwrap();
+
+    let envelope = set(&[
+        "acme/widget",
+        "--stance",
+        "bans",
+        "--scope",
+        "code=allowed",
+        "--forbid-label",
+        "good first issue",
+    ]);
+    assert_eq!(envelope["meta"]["requests"], 0, "{envelope}");
+    // Warnings never block: the mark is recorded as given.
+    assert_eq!(envelope["data"]["mark"]["stance"], "bans", "{envelope}");
+    assert_eq!(
+        envelope["data"]["mark"]["scope"]["forbidden_labels"],
+        json!(["good first issue"])
+    );
+    let warnings: Vec<&str> = envelope["meta"]["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w.as_str().unwrap())
+        .collect();
+    assert_eq!(warnings.len(), 3, "{warnings:#?}");
+    assert!(
+        warnings[0].starts_with("this repository mark overrides the org mark on acme (restricts)")
+            && warnings[0].contains("requirement disclose_in_pr"),
+        "{warnings:#?}"
+    );
+    assert!(
+        warnings[1].starts_with("--forbid-label `good first issue` matches no label")
+            && warnings[1].contains("`🌱 good first issue`"),
+        "{warnings:#?}"
+    );
+    assert!(
+        warnings[2].starts_with("stance bans together with scope code=allowed"),
+        "{warnings:#?}"
+    );
+    let output = fixture.run(&[
+        "--offline",
+        "--agent",
+        "agent-a",
+        "policy",
+        "set",
+        "acme/widget",
+        "--stance",
+        "none_found",
+        "--require",
+        "disclose_in_pr",
+        "--evidence",
+        "https://example.org/ai-policy",
+        "--note",
+        "n",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        stdout(&output).contains("Recorded mark on acme/widget."),
+        "{output:?}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("stance none_found together with"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn policy_set_warnings_that_cannot_be_checked_never_block() {
+    let fixture = Fixture::new("policy-set-warnings-unreadable");
+    fixture.set("acme", "restricts", "Org rules");
+    // An org mark this version cannot read (a newer or damaged row).
+    rusqlite::Connection::open(fixture.db())
+        .unwrap()
+        .execute(
+            "UPDATE policy_marks SET scope_json = '{\"forbidden_labels\":\"x\"}' WHERE target = 'acme'",
+            [],
+        )
+        .unwrap();
+    let envelope = fixture.json(&[
+        "--offline",
+        "--agent",
+        "agent-a",
+        "policy",
+        "set",
+        "acme/widget",
+        "--stance",
+        "allows",
+        "--evidence",
+        "https://example.org/ai-policy",
+        "--note",
+        "Repo",
+    ]);
+    assert_eq!(envelope["data"]["mark"]["stance"], "allows", "{envelope}");
+    let warnings = envelope["meta"]["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{envelope}");
+    assert!(
+        warnings[0]
+            .as_str()
+            .unwrap()
+            .starts_with("could not check the org mark on acme: "),
+        "{envelope}"
+    );
+    // The repository mark was written.
+    let written: i64 = rusqlite::Connection::open(fixture.db())
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM policy_marks WHERE target = 'acme/widget'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(written, 1);
+}
+
+#[test]
+fn policy_confirm_refuses_external_evidence_with_its_own_hint() {
+    let fixture = Fixture::new("policy-confirm-external");
+    fixture.set("acme/widget", "bans", "Banned per the project book");
+    let output = fixture.run(&[
+        "--json",
+        "--agent",
+        "agent-a",
+        "policy",
+        "confirm",
+        "acme/widget",
+    ]);
+    let envelope = usage_envelope(&output);
+    let error = &envelope["error"];
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.contains("its external evidence cannot be re-read (https://example.org/ai-policy)")
+            && message.contains("re-read it and record the mark again with `policy set`"),
+        "{envelope}"
+    );
+    let hint = error["hint"].as_str().unwrap();
+    assert!(
+        hint.starts_with("external evidence (a URL outside the repository) cannot be re-read")
+            && !hint.contains("fix the arguments"),
+        "{envelope}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(&format!("hint: {hint}")), "{stderr}");
+}
