@@ -783,6 +783,36 @@ fn stored_index_json_keeps_a_body_excerpt_not_the_body() {
     assert!(long.ends_with('…'), "{long}");
 }
 
+#[test]
+fn body_indexed_tells_a_blank_body_from_a_row_indexed_before_excerpts() {
+    let db = temp_db("index-body-indexed");
+    let h = harness_on(Store::open(&db).unwrap().shared(), 10, Config::default());
+    let mut blank = issue(2, at(1, 0), "open", 0);
+    blank["body"] = json!("   \n ");
+    let mut null_body = issue(3, at(1, 0), "open", 0);
+    null_body["body"] = Value::Null;
+    h.fixture.expect_get(
+        FIRST,
+        page(vec![issue(1, at(1, 0), "open", 0), blank, null_body], None),
+    );
+    h.indexer.sync(&repo(), Freshness::Default).unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    // A row written before excerpts existed: no `body` and no `body_excerpt`.
+    conn.execute(
+        "UPDATE issues SET raw_json = json_remove(raw_json, '$.body_excerpt') WHERE number = 1",
+        [],
+    )
+    .unwrap();
+    let rows = h.store.lock().unwrap().open_issues(&[]).unwrap();
+    let get = |number: u64| rows.iter().find(|r| r.row.issue.number == number).unwrap();
+    assert!(!get(1).body_indexed);
+    assert_eq!(get(1).body_excerpt, None);
+    for number in [2, 3] {
+        assert!(get(number).body_indexed, "#{number}");
+        assert_eq!(get(number).body_excerpt, None, "#{number}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Details
 // ---------------------------------------------------------------------------

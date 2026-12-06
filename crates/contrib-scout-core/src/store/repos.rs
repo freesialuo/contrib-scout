@@ -57,6 +57,10 @@ pub struct IndexedIssue {
     /// The start of the body as indexed
     /// ([`body_excerpt`](super::issues::body_excerpt)); `None` without a body.
     pub body_excerpt: Option<String>,
+    /// Whether the body was indexed at all ([`body_indexed`](super::issues::body_indexed)):
+    /// `false` for rows indexed before excerpts existed, so a `None`
+    /// [`body_excerpt`](Self::body_excerpt) means "not indexed", not "blank".
+    pub body_indexed: bool,
 }
 
 const REPO_COLUMNS: &str = "repo, archived, fork, license, default_branch, language, description, \
@@ -341,6 +345,7 @@ impl Store {
                 .as_ref()
                 .is_some_and(|raw| raw.get("pull_request").is_some_and(|v| !v.is_null()));
             let body_excerpt = raw.as_ref().and_then(super::issues::indexed_body_excerpt);
+            let body_indexed = raw.as_ref().is_some_and(super::issues::body_indexed);
             out.push(IndexedIssue {
                 row: IssueRow {
                     issue: IssueRef::new(repo, u64::try_from(number).unwrap_or_default()),
@@ -355,6 +360,7 @@ impl Store {
                 },
                 is_pull_request,
                 body_excerpt,
+                body_indexed,
             });
         }
         Ok(out)

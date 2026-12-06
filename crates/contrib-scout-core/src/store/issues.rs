@@ -167,6 +167,14 @@ pub(crate) fn indexed_body_excerpt(raw: &Value) -> Option<String> {
     }
 }
 
+/// Whether an index row's `raw_json` reflects the issue body: it has the
+/// `body_excerpt` key (written by `index_json`, `null` for a blank body)
+/// or still carries the whole `body`. Rows written before excerpts existed
+/// have neither; `sync --full` re-lists them.
+pub fn body_indexed(raw: &Value) -> bool {
+    raw.get(BODY_EXCERPT_KEY).is_some() || raw.get("body").is_some()
+}
+
 /// `raw_json` for the index: GitHub's JSON with the `body`, which is fetched
 /// on demand (§6) and would only grow every row `candidates` reads, replaced
 /// by its [`body_excerpt`] under `body_excerpt`.
@@ -177,9 +185,12 @@ fn index_json(raw: &Value) -> String {
             let excerpt = map
                 .remove("body")
                 .and_then(|body| body.as_str().and_then(body_excerpt));
-            if let Some(excerpt) = excerpt {
-                map.insert(BODY_EXCERPT_KEY.to_owned(), Value::String(excerpt));
-            }
+            // Always written (null for a blank body), so a row whose body was
+            // indexed is told apart from one indexed before excerpts existed.
+            map.insert(
+                BODY_EXCERPT_KEY.to_owned(),
+                excerpt.map_or(Value::Null, Value::String),
+            );
             Value::Object(map).to_string()
         }
         _ => raw.to_string(),
