@@ -141,6 +141,11 @@ pub fn run(ctx: &mut Context<'_>, args: &CandidatesArgs) -> Result<Report> {
     for reminder in result.reminders {
         report.meta.remind(reminder);
     }
+    // Repositories left out because their policy mark cannot be read.
+    for warning in result.warnings {
+        report.meta.warn(warning);
+        report.meta.partial = true;
+    }
     copy_metrics(&mut report, &services);
     Ok(report)
 }

@@ -3,7 +3,9 @@
 
 use chrono::{DateTime, TimeDelta, Utc};
 use contrib_scout_core::issue_marks::{IssueMark, IssueVerdict, SkipReason};
-use contrib_scout_core::models::{Evidence, IssueRow, IssueState, PolicyMark, PolicyScope, Stance};
+use contrib_scout_core::models::{
+    Evidence, IssueRow, IssueState, PolicyMark, PolicyScope, RepoProfile, Stance,
+};
 use contrib_scout_core::store::Store;
 use serde_json::{json, Value};
 use std::{
@@ -652,4 +654,453 @@ fn inbox_and_candidates_entries_carry_a_body_excerpt_from_the_index() {
     let listed = by_ref(&candidates["data"]["candidates"], &["issue", "issue"]);
     let first = listed.iter().find(|(r, _)| r == "o/r#1").unwrap().1;
     assert_eq!(first["body_excerpt"].as_str(), Some(excerpt));
+}
+
+// --- --spread ---
+
+/// o/r#1..#6 new (#1 created most recently); o/r#7..#9 changed since their
+/// marks (#7 updated most recently).
+fn spread_fixture(name: &str) -> Fixture {
+    let fixture = Fixture::new(name);
+    let mut store = fixture.store();
+    let new: Vec<_> = (1..=6).map(|n| row(&format!("o/r#{n}"), n, n)).collect();
+    let changed: Vec<_> = (7..=9)
+        .map(|n| row(&format!("o/r#{n}"), 20, n - 6))
+        .collect();
+    store.save_issues(&new).unwrap();
+    store.save_issues(&changed).unwrap();
+    for (issue, _) in &changed {
+        mark(&mut store, issue, IssueVerdict::Skip, true, None);
+    }
+    fixture
+}
+
+fn inbox(fixture: &Fixture, args: &[&str]) -> Value {
+    let mut full = vec!["--json"];
+    full.extend_from_slice(args);
+    full.extend_from_slice(&["issue", "inbox"]);
+    envelope(&fixture.run(&full))
+}
+
+#[test]
+fn spread_orders_by_a_fixed_hash_of_agent_and_issue() {
+    let fixture = spread_fixture("inbox-spread");
+    let spread = |agent: &str| {
+        envelope(&fixture.run(&["--json", "--agent", agent, "issue", "inbox", "--spread"]))
+    };
+    let a = spread("agent-a");
+    assert_eq!(a["data"]["order"], "agent_hash", "{a}");
+    // Pinned: the order must never drift between versions.
+    assert_eq!(
+        refs(&a["data"], "new"),
+        ["o/r#3", "o/r#2", "o/r#4", "o/r#1", "o/r#6", "o/r#5"]
+    );
+    assert_eq!(refs(&a["data"], "changed"), ["o/r#9", "o/r#8", "o/r#7"]);
+    assert_eq!(
+        a["data"]["counts"],
+        json!({"new": 6, "changed": 3, "shortlisted": 0, "skipped": 0})
+    );
+    // The same agent gets the same order again, whatever the id's case.
+    assert_eq!(spread("agent-a")["data"], a["data"]);
+    assert_eq!(spread("AGENT-A")["data"]["new"], a["data"]["new"]);
+    // Another agent starts elsewhere.
+    assert_eq!(
+        refs(&spread("agent-b")["data"], "new"),
+        ["o/r#5", "o/r#2", "o/r#1", "o/r#4", "o/r#6", "o/r#3"]
+    );
+    // --limit cuts the spread order.
+    let limited = envelope(&fixture.run(&[
+        "--json", "--agent", "agent-a", "issue", "inbox", "--spread", "--limit", "2",
+    ]));
+    assert_eq!(refs(&limited["data"], "new"), ["o/r#3", "o/r#2"]);
+    assert_eq!(limited["data"]["counts"]["new"], 6);
+}
+
+#[test]
+fn the_default_order_is_unchanged_and_says_newest() {
+    let fixture = spread_fixture("inbox-default-order");
+    let data = &inbox(&fixture, &["--agent", "agent-a"])["data"];
+    assert_eq!(data["order"], "newest", "{data}");
+    assert_eq!(
+        refs(data, "new"),
+        ["o/r#1", "o/r#2", "o/r#3", "o/r#4", "o/r#5", "o/r#6"]
+    );
+    assert_eq!(refs(data, "changed"), ["o/r#7", "o/r#8", "o/r#9"]);
+}
+
+#[test]
+fn spread_needs_an_agent_id() {
+    let fixture = spread_fixture("inbox-spread-usage");
+    let output = fixture.run(&["--json", "issue", "inbox", "--spread"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let envelope: Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(envelope["error"]["code"], "usage", "{envelope}");
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--agent"),
+        "{envelope}"
+    );
+}
+
+#[test]
+fn two_agents_spreading_over_800_issues_barely_overlap() {
+    let fixture = Fixture::new("inbox-spread-800");
+    let rows: Vec<_> = (1..=800)
+        .map(|n| row(&format!("starship/starship#{n}"), n % 300, n % 300))
+        .collect();
+    fixture.store().save_issues(&rows).unwrap();
+    let top = |agent: &str, spread: bool| {
+        let mut args = vec![
+            "--json", "--agent", agent, "issue", "inbox", "--limit", "50",
+        ];
+        if spread {
+            args.push("--spread");
+        }
+        let envelope = envelope(&fixture.run(&args));
+        assert_eq!(envelope["data"]["counts"]["new"], 800);
+        refs(&envelope["data"], "new")
+    };
+    let overlap = |a: &[String], b: &[String]| a.iter().filter(|r| b.contains(r)).count();
+    // Without --spread both read the same 50.
+    assert_eq!(overlap(&top("agent-j", false), &top("agent-k", false)), 50);
+    let j = top("agent-j", true);
+    let k = top("agent-k", true);
+    assert_eq!(j.len(), 50);
+    assert!(overlap(&j, &k) < 15, "overlap {}", overlap(&j, &k));
+    assert_eq!(top("agent-j", true), j, "same agent, same order");
+}
+
+// --- --lang ---
+
+fn profile(repo: &str, language: Option<&str>) -> RepoProfile {
+    let now = Utc::now();
+    RepoProfile {
+        repo: repo.parse().unwrap(),
+        description: None,
+        archived: false,
+        fork: false,
+        license: None,
+        default_branch: Some("main".into()),
+        language: language.map(str::to_owned),
+        topics: Vec::new(),
+        stars: 1,
+        pushed_at: Some(now),
+        fetched_at: now,
+        activity: None,
+    }
+}
+
+#[test]
+fn inbox_lang_keeps_only_repositories_with_that_primary_language() {
+    let fixture = Fixture::new("inbox-lang");
+    let mut store = fixture.store();
+    store
+        .save_issues(&[
+            row("a/rusty#1", 1, 1),
+            row("b/snake#2", 2, 2),
+            row("c/none#3", 3, 3),
+        ])
+        .unwrap();
+    store
+        .save_repo(&profile("a/rusty", Some("Rust")), &json!({}), None)
+        .unwrap();
+    store
+        .save_repo(&profile("b/snake", Some("Python")), &json!({}), None)
+        .unwrap();
+    let all = inbox(&fixture, &[]);
+    assert_eq!(all["data"]["counts"]["new"], 3);
+    for lang in ["rust", "RUST", " Rust "] {
+        let rust = envelope(&fixture.run(&["--json", "issue", "inbox", "--lang", lang]));
+        assert_eq!(refs(&rust["data"], "new"), ["a/rusty#1"], "{lang}");
+        assert_eq!(
+            rust["data"]["counts"],
+            json!({"new": 1, "changed": 0, "shortlisted": 0, "skipped": 0}),
+            "{lang}"
+        );
+    }
+    let go = envelope(&fixture.run(&["--json", "issue", "inbox", "--lang", "go"]));
+    assert_eq!(go["data"]["counts"]["new"], 0);
+}
+
+// --- the excerpt fact ---
+
+#[test]
+fn inbox_names_rows_whose_body_was_never_indexed() {
+    let fixture = Fixture::new("inbox-excerpts");
+    let mut store = fixture.store();
+    let (with_body, _) = row("o/r#1", 1, 1);
+    let (blank, _) = row("o/r#2", 2, 2);
+    let (old_a, _) = row("o/r#3", 3, 3);
+    let (old_b, _) = row("p/q#4", 4, 4);
+    let (old_c, _) = row("p/q#5", 5, 5);
+    store
+        .save_issues(&[
+            (with_body, json!({ "body": "Steps to reproduce" })),
+            (blank, json!({ "body": null })),
+            // Indexed before excerpts existed: neither key.
+            (old_a, json!({})),
+            (old_b, json!({})),
+            (old_c, json!({})),
+        ])
+        .unwrap();
+
+    let envelope = inbox(&fixture, &[]);
+    let data = &envelope["data"];
+    let new = by_ref(&data["new"], &["issue", "issue"]);
+    let indexed: Vec<(String, bool)> = new
+        .iter()
+        .map(|(r, entry)| (r.clone(), entry["body_indexed"].as_bool().unwrap()))
+        .collect();
+    assert_eq!(
+        indexed,
+        [
+            ("o/r#1".to_owned(), true),
+            ("o/r#2".to_owned(), true),
+            ("o/r#3".to_owned(), false),
+            ("p/q#4".to_owned(), false),
+            ("p/q#5".to_owned(), false),
+        ]
+    );
+    assert_eq!(
+        data["excerpts_not_indexed"],
+        json!([{"repo": "o/r", "issues": 1}, {"repo": "p/q", "issues": 2}]),
+        "{data}"
+    );
+    let warnings = envelope["meta"]["warnings"].as_array().unwrap();
+    assert!(
+        warnings.contains(&json!(
+            "2 open issues of p/q have no indexed body; `contrib-scout sync --full p/q` \
+             re-lists them (about 1 request per 100 open issues and PRs)"
+        )),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings.contains(&json!(
+            "1 open issue of o/r has no indexed body; `contrib-scout sync --full o/r` \
+             re-lists it (about 1 request per 100 open issues and PRs)"
+        )),
+        "singular: {warnings:?}"
+    );
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert_eq!(envelope["meta"]["partial"], false, "a fact, not a gap");
+
+    // Fully indexed: nothing to say.
+    let scoped = self::envelope(
+        &fixture.run(&["--json", "issue", "inbox", "--repo", "o/r", "--limit", "2"]),
+    );
+    assert_eq!(scoped["data"]["excerpts_not_indexed"][0]["issues"], 1);
+    let candidates = self::envelope(&fixture.run(&["--json", "candidates"]));
+    let listed = by_ref(&candidates["data"]["candidates"], &["issue", "issue"]);
+    let old = listed.iter().find(|(r, _)| r == "p/q#4").unwrap().1;
+    assert_eq!(old["body_indexed"], false);
+}
+
+// --- one unreadable row ---
+
+/// Corrupts the stored policy mark of `target` the way a newer version could.
+fn corrupt_policy(fixture: &Fixture, target: &str) {
+    rusqlite::Connection::open(fixture.root.join("scout.db"))
+        .unwrap()
+        .execute(
+            "UPDATE policy_marks SET scope_json = '{\"forbidden_labels\":\"x\"}' WHERE target = ?1",
+            [target],
+        )
+        .unwrap();
+}
+
+#[test]
+fn inbox_leaves_out_a_repository_whose_policy_mark_is_unreadable() {
+    let fixture = Fixture::new("inbox-bad-policy");
+    let mut store = fixture.store();
+    store
+        .save_issues(&[row("a/good#1", 1, 1), row("b/bad#2", 2, 2)])
+        .unwrap();
+    store
+        .put_mark(&policy("b/bad", Stance::Allows, &[]))
+        .unwrap();
+    corrupt_policy(&fixture, "b/bad");
+
+    let envelope = inbox(&fixture, &["--agent", "agent-a"]);
+    let data = &envelope["data"];
+    assert_eq!(refs(data, "new"), ["a/good#1"], "{data}");
+    assert_eq!(data["counts"]["new"], 1, "in no count: {data}");
+    assert_eq!(data["excluded_marked"], 0, "{data}");
+    assert_eq!(envelope["meta"]["partial"], true, "{envelope}");
+    let warnings: Vec<&str> = envelope["meta"]["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w.as_str().unwrap())
+        .collect();
+    let named: Vec<&&str> = warnings
+        .iter()
+        .filter(|w| w.starts_with("left out every issue of b/bad: its policy mark cannot be read"))
+        .collect();
+    assert_eq!(named.len(), 1, "{warnings:?}");
+    // Never presented as unmarked.
+    for reminder in envelope["meta"]["reminders"].as_array().unwrap() {
+        assert_ne!(reminder["repo"], "b/bad", "{reminder}");
+    }
+}
+
+#[test]
+fn issue_marks_lists_the_readable_rows_around_an_unreadable_one() {
+    let fixture = Fixture::new("marks-bad-row");
+    let mut store = fixture.store();
+    let rows = [row("o/r#1", 2, 2), row("o/r#2", 2, 2), row("o/r#3", 2, 2)];
+    store.save_issues(&rows).unwrap();
+    for (issue, _) in &rows {
+        mark(&mut store, issue, IssueVerdict::Skip, false, None);
+    }
+    rusqlite::Connection::open(fixture.root.join("scout.db"))
+        .unwrap()
+        .execute(
+            "UPDATE issue_marks SET verdict = 'maybe' WHERE issue_ref = 'o/r#2'",
+            [],
+        )
+        .unwrap();
+    let envelope = envelope(&fixture.run(&["--json", "issue", "marks"]));
+    let listed: Vec<String> = by_ref(&envelope["data"], &["mark", "issue"])
+        .into_iter()
+        .map(|(issue, _)| issue)
+        .collect();
+    assert_eq!(sorted(listed), ["o/r#1", "o/r#3"], "{envelope}");
+    assert_eq!(envelope["meta"]["partial"], true, "{envelope}");
+    let warnings = envelope["meta"]["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let warning = warnings[0].as_str().unwrap();
+    assert!(
+        warning.contains("o/r#2") && warning.contains("maybe"),
+        "{warning}"
+    );
+}
+
+/// a/good#1 and b/bad#2 indexed, each with a skip mark; b/bad's policy mark
+/// is unreadable.
+fn bad_policy_fixture(name: &str) -> Fixture {
+    let fixture = Fixture::new(name);
+    let mut store = fixture.store();
+    let rows = [row("a/good#1", 1, 1), row("b/bad#2", 2, 2)];
+    store.save_issues(&rows).unwrap();
+    for (issue, _) in &rows {
+        mark(&mut store, issue, IssueVerdict::Skip, false, None);
+    }
+    store
+        .put_mark(&policy("b/bad", Stance::Allows, &[]))
+        .unwrap();
+    corrupt_policy(&fixture, "b/bad");
+    fixture
+}
+
+fn warnings_of(envelope: &Value) -> Vec<String> {
+    envelope["meta"]["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w.as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn issue_marks_survives_an_unreadable_policy_mark() {
+    let fixture = bad_policy_fixture("marks-bad-policy");
+    let envelope = envelope(&fixture.run(&["--json", "issue", "marks"]));
+    let listed: Vec<String> = by_ref(&envelope["data"], &["mark", "issue"])
+        .into_iter()
+        .map(|(issue, _)| issue)
+        .collect();
+    assert_eq!(sorted(listed), ["a/good#1", "b/bad#2"], "{envelope}");
+    assert_eq!(envelope["meta"]["partial"], true, "{envelope}");
+    let warnings = warnings_of(&envelope);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("no policy reminder for b/bad: its policy mark cannot be read"),
+        "{warnings:?}"
+    );
+    let reminded: Vec<&str> = envelope["meta"]["reminders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["repo"].as_str().unwrap())
+        .collect();
+    assert_eq!(reminded, ["a/good"], "never shown as unmarked");
+}
+
+#[test]
+fn a_committed_write_never_fails_on_an_unreadable_policy_reminder() {
+    let fixture = bad_policy_fixture("write-bad-policy");
+    let single = envelope(&fixture.run(&[
+        "--json",
+        "--agent",
+        "agent-m",
+        "issue",
+        "mark",
+        "b/bad#2",
+        "--verdict",
+        "shortlist",
+        "--note",
+        "worth it",
+    ]));
+    assert_eq!(single["data"]["mark"]["verdict"], "shortlist", "{single}");
+    assert_eq!(single["data"]["replaced"]["verdict"], "skip", "{single}");
+    assert_eq!(single["meta"]["partial"], true, "{single}");
+    assert!(
+        warnings_of(&single)
+            .iter()
+            .any(|w| w.starts_with("the reminders for b/bad#2 cannot be read")),
+        "{single}"
+    );
+
+    let path = fixture.root.join("marks.ndjson");
+    fs::write(
+        &path,
+        "{\"ref\":\"b/bad#3\",\"verdict\":\"shortlist\",\"note\":\"also\"}\n\
+         {\"ref\":\"b/bad#2\",\"verdict\":\"skip\",\"reason\":\"other\",\"note\":\"j\"}\n",
+    )
+    .unwrap();
+    let batch = envelope(&fixture.run(&[
+        "--json",
+        "--agent",
+        "agent-j",
+        "issue",
+        "mark",
+        "--from",
+        path.to_str().unwrap(),
+    ]));
+    let data = &batch["data"];
+    assert_eq!(data["written"], 1, "{batch}");
+    assert_eq!(data["kept"][0]["issue"], "b/bad#2", "{batch}");
+    assert_eq!(batch["meta"]["partial"], true, "{batch}");
+    assert!(
+        warnings_of(&batch)
+            .iter()
+            .any(|w| w.starts_with("no policy reminder for b/bad: its policy mark cannot be read")),
+        "{batch}"
+    );
+
+    let unmark =
+        envelope(&fixture.run(&["--json", "--agent", "agent-m", "issue", "unmark", "b/bad#3"]));
+    assert_eq!(unmark["data"]["removed"], true, "{unmark}");
+}
+
+#[test]
+fn inbox_lang_keeps_the_unreadable_policy_warning() {
+    let fixture = Fixture::new("inbox-lang-bad-policy");
+    let mut store = fixture.store();
+    store.save_issues(&[row("b/bad#2", 2, 2)]).unwrap();
+    store
+        .put_mark(&policy("b/bad", Stance::Allows, &[]))
+        .unwrap();
+    corrupt_policy(&fixture, "b/bad");
+    let envelope = envelope(&fixture.run(&["--json", "issue", "inbox", "--lang", "rust"]));
+    assert_eq!(envelope["data"]["counts"]["new"], 0);
+    assert_eq!(envelope["meta"]["partial"], true, "{envelope}");
+    assert!(
+        warnings_of(&envelope)
+            .iter()
+            .any(|w| w.starts_with("left out every issue of b/bad")),
+        "{envelope}"
+    );
 }

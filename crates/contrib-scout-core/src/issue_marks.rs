@@ -212,6 +212,82 @@ impl IssueMark {
     }
 }
 
+/// Seconds before `--if-unchanged-since` within which another agent's live
+/// mark is still kept: see [`MarkGuard::KeepOthers`].
+pub const UNCHANGED_SINCE_MARGIN_SECS: i64 = 1;
+
+/// What [`Store::put_issue_marks_guarded`] does when the issue already has a
+/// stored mark. Decided per mark, under the store's write lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkGuard {
+    /// Replace whatever is stored (a single `issue mark`: the deliberate
+    /// "I disagree" path). The replaced mark is still reported.
+    Overwrite,
+    /// Keep a live mark written by another agent that the writer cannot have
+    /// seen: with `unchanged_since: None`, every live mark by another agent;
+    /// with `Some(t)`, those marked at or after `t` minus
+    /// [`UNCHANGED_SINCE_MARGIN_SECS`] (compared in whole seconds, as
+    /// stored), so a mark clearly older than the writer's read is still
+    /// replaced. The margin covers a writer that took the write lock (and its
+    /// `marked_at`) just before the read but committed after it; it errs
+    /// towards keeping. The writer's own marks and expired marks are always
+    /// replaced.
+    KeepOthers {
+        unchanged_since: Option<DateTime<Utc>>,
+    },
+}
+
+impl MarkGuard {
+    /// Whether `mark` may replace `previous` under this guard.
+    pub fn allows(&self, mark: &IssueMark, previous: &PreviousMark) -> bool {
+        match self {
+            Self::Overwrite => true,
+            Self::KeepOthers { unchanged_since } => {
+                !previous.is_live_by_other(&mark.marked_by)
+                    || unchanged_since.is_some_and(|since| {
+                        previous.marked_at.timestamp()
+                            < since.timestamp() - UNCHANGED_SINCE_MARGIN_SECS
+                    })
+            }
+        }
+    }
+}
+
+/// The mark stored on an issue before a write, as raw stored values so a row
+/// this version cannot parse (say, a verdict written by a newer version) is
+/// still reported.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviousMark {
+    pub marked_by: String,
+    pub verdict: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    pub note: String,
+    pub marked_at: DateTime<Utc>,
+    /// Unexpired at the time of the write.
+    pub active: bool,
+}
+
+impl PreviousMark {
+    /// Live and written by someone other than `agent` (compared exactly, as
+    /// claims compare agent ids).
+    pub fn is_live_by_other(&self, agent: &AgentId) -> bool {
+        self.active && self.marked_by != agent.as_str()
+    }
+}
+
+/// The outcome of one mark in [`Store::put_issue_marks_guarded`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkWrite {
+    /// The mark was stored (with its history row); `false` when the guard kept `previous`.
+    pub written: bool,
+    /// The mark stored on the issue before this write, if any.
+    pub previous: Option<PreviousMark>,
+    /// The mark as written (or, when kept, as it would have been), with
+    /// `marked_at` set to the commit time.
+    pub mark: IssueMark,
+}
+
 /// What an agent supplies to `issue mark`; the snapshot and authorship are
 /// filled in by [`mark_issue`].
 #[derive(Clone, Debug, PartialEq, Eq)]

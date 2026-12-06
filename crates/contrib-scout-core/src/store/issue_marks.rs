@@ -8,7 +8,7 @@ use super::{from_unix, Store};
 use crate::error::Result;
 use crate::issue_marks::{
     IssueMark, IssueMarkAction, IssueMarkEvent, IssueMarkFilter, IssueMarkStatus, IssueVerdict,
-    SkipReason,
+    MarkGuard, MarkWrite, PreviousMark, SkipReason,
 };
 use crate::models::{AgentId, IssueRef};
 use anyhow::{anyhow, Context};
@@ -145,6 +145,45 @@ fn upsert_mark(tx: &Transaction<'_>, mark: &IssueMark) -> Result<()> {
     Ok(())
 }
 
+/// The mark stored on `issue`, read inside `tx` (so under the write lock),
+/// as raw values; `active` at `now`.
+fn previous_mark(
+    tx: &Transaction<'_>,
+    issue: &IssueRef,
+    now: DateTime<Utc>,
+) -> Result<Option<PreviousMark>> {
+    let row = tx
+        .query_row(
+            "SELECT marked_by, verdict, reason, note, marked_at, expires_at
+             FROM issue_marks WHERE issue_ref = ?1",
+            params![issue.to_string()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((marked_by, verdict, reason, note, marked_at, expires_at)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(PreviousMark {
+        marked_by,
+        verdict,
+        reason,
+        note,
+        marked_at: from_unix(marked_at)
+            .with_context(|| format!("stored issue mark {issue} marked_at"))?,
+        // The same "live" rule as `IssueMarkFilter::active_at`.
+        active: expires_at.is_none_or(|expires_at| expires_at > now.timestamp()),
+    }))
+}
+
 fn history_row(
     tx: &Transaction<'_>,
     issue: &IssueRef,
@@ -185,7 +224,9 @@ impl Store {
     }
 
     /// [`Store::put_issue_mark`] for each mark, in order, in one transaction:
-    /// all are written or none is.
+    /// all are written or none is ([`MarkGuard::Overwrite`]).
+    /// Each mark is stored as given, `marked_at` included (no guard, no
+    /// re-stamp; for imports and tests).
     pub fn put_issue_marks(&mut self, marks: &[IssueMark]) -> Result<()> {
         let tx = self
             .conn
@@ -195,6 +236,55 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Compare-and-set over [`Store::put_issue_marks`], in one immediate
+    /// transaction. Once the write lock is held, `clock` is read once: every
+    /// mark's `marked_at` (and its history row's time) is set to that commit
+    /// time, and it decides whether a stored mark is still live (expiring at
+    /// exactly that second counts as expired). Then each mark's stored
+    /// predecessor is read and the mark is written (upsert plus history row)
+    /// only if `guard` allows it.
+    ///
+    /// Stamping under the lock means a mark committed after another agent's
+    /// read never looks older than that read, however long its writer ran
+    /// before committing. The snapshot (`seen_updated_at`, `seen_comments`)
+    /// is kept as given. A mark whose `expires_at` is no longer after the
+    /// commit time fails [`IssueMark::validate`] and nothing is written.
+    /// Returns one [`MarkWrite`] per mark, in order. No schema change: older
+    /// binaries sharing the database still overwrite unconditionally.
+    pub fn put_issue_marks_guarded(
+        &mut self,
+        marks: &[IssueMark],
+        guard: MarkGuard,
+        clock: impl Fn() -> DateTime<Utc>,
+    ) -> Result<Vec<MarkWrite>> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = clock();
+        let mut writes = Vec::with_capacity(marks.len());
+        for mark in marks {
+            let mark = IssueMark {
+                marked_at: now,
+                ..mark.clone()
+            };
+            mark.validate()?;
+            let previous = previous_mark(&tx, &mark.issue, now)?;
+            let written = previous
+                .as_ref()
+                .is_none_or(|previous| guard.allows(&mark, previous));
+            if written {
+                upsert_mark(&tx, &mark)?;
+            }
+            writes.push(MarkWrite {
+                written,
+                previous,
+                mark,
+            });
+        }
+        tx.commit()?;
+        Ok(writes)
     }
 
     /// Deletes the mark and, if one existed, appends an `unmark` history row
@@ -283,6 +373,32 @@ impl Store {
 
     /// Marks matching `filter`, newest first.
     pub fn issue_marks(&self, filter: &IssueMarkFilter) -> Result<Vec<IssueMark>> {
+        self.raw_marks(filter)?
+            .into_iter()
+            .map(RawMark::into_mark)
+            .collect()
+    }
+
+    /// [`Store::issue_marks`] that skips the rows it cannot read (for example
+    /// a verdict written by a newer version sharing the database) instead of
+    /// failing. Returns the readable marks, newest first, and one message per
+    /// skipped row. Database errors still fail.
+    pub fn issue_marks_tolerant(
+        &self,
+        filter: &IssueMarkFilter,
+    ) -> Result<(Vec<IssueMark>, Vec<String>)> {
+        let mut marks = Vec::new();
+        let mut skipped = Vec::new();
+        for raw in self.raw_marks(filter)? {
+            match raw.into_mark() {
+                Ok(mark) => marks.push(mark),
+                Err(error) => skipped.push(format!("{error:#}")),
+            }
+        }
+        Ok((marks, skipped))
+    }
+
+    fn raw_marks(&self, filter: &IssueMarkFilter) -> Result<Vec<RawMark>> {
         let mut sql = format!("SELECT {COLUMNS} FROM issue_marks WHERE 1 = 1");
         let mut values: Vec<SqlValue> = Vec::new();
         if let Some(verdict) = filter.verdict {
@@ -302,7 +418,7 @@ impl Store {
         let raws = stmt
             .query_map(params_from_iter(values), raw_mark)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        raws.into_iter().map(RawMark::into_mark).collect()
+        Ok(raws)
     }
 
     /// The issue's mark compared with its current index row (§5b `changed_since_mark`).
@@ -326,10 +442,27 @@ impl Store {
     ) -> Result<Vec<IssueMarkStatus>> {
         self.issue_marks(filter)?
             .into_iter()
-            .map(|mark| {
-                let row = self.issue(&mark.issue)?.map(|cached| cached.data);
-                Ok(IssueMarkStatus::new(mark, row.as_ref(), now))
-            })
+            .map(|mark| self.status_of(mark, now))
             .collect()
+    }
+
+    /// [`Store::issue_mark_statuses`] over [`Store::issue_marks_tolerant`]:
+    /// the readable rows' statuses, and one message per skipped row.
+    pub fn issue_mark_statuses_tolerant(
+        &self,
+        filter: &IssueMarkFilter,
+        now: DateTime<Utc>,
+    ) -> Result<(Vec<IssueMarkStatus>, Vec<String>)> {
+        let (marks, skipped) = self.issue_marks_tolerant(filter)?;
+        let statuses = marks
+            .into_iter()
+            .map(|mark| self.status_of(mark, now))
+            .collect::<Result<Vec<_>>>()?;
+        Ok((statuses, skipped))
+    }
+
+    fn status_of(&self, mark: IssueMark, now: DateTime<Utc>) -> Result<IssueMarkStatus> {
+        let row = self.issue(&mark.issue)?.map(|cached| cached.data);
+        Ok(IssueMarkStatus::new(mark, row.as_ref(), now))
     }
 }

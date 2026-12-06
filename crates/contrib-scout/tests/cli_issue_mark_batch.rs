@@ -2,7 +2,9 @@
 //! all-or-nothing transaction. Offline, from a seeded database: zero requests.
 
 use chrono::{DateTime, TimeDelta, Utc};
-use contrib_scout_core::issue_marks::{IssueMarkAction, IssueMarkFilter, IssueVerdict};
+use contrib_scout_core::issue_marks::{
+    IssueMark, IssueMarkAction, IssueMarkFilter, IssueVerdict, SkipReason,
+};
 use contrib_scout_core::models::{IssueRow, IssueState};
 use contrib_scout_core::store::Store;
 use serde_json::{json, Value};
@@ -205,7 +207,7 @@ fn batch_ndjson_writes_one_envelope_per_mark_then_a_summary() {
     assert_eq!(envelopes[2]["data"]["issue"], "o/s#3");
     assert_eq!(
         envelopes[3]["data"],
-        json!({ "written": 3, "marks": [] }),
+        json!({ "written": 3, "marks": [], "kept": [], "replaced": [] }),
         "{output:?}"
     );
 }
@@ -365,4 +367,442 @@ fn out_of_range_issue_number_is_an_invalid_line() {
     let numbers: Vec<u64> = lines.iter().map(|l| l["line"].as_u64().unwrap()).collect();
     assert_eq!(numbers, [2], "{envelope}");
     assert_eq!(fixture.mark_count(), 0);
+}
+
+// --- lost updates: a batch never replaces another agent's mark it cannot have seen ---
+
+/// NDJSON marking `refs` with `verdict` (skip lines carry a reason).
+fn batch_of(refs: &[&str], verdict: &str, note: &str) -> String {
+    refs.iter()
+        .map(|reference| {
+            let mut line = json!({ "ref": reference, "verdict": verdict, "note": note });
+            if verdict == "skip" {
+                line["reason"] = json!("other");
+            }
+            format!("{line}\n")
+        })
+        .collect()
+}
+
+impl Fixture {
+    /// `issue mark --from` as `agent`, with `extra` flags; the envelope.
+    fn batch(&self, agent: &str, input: &str, extra: &[&str]) -> Value {
+        let mut args = vec!["--json", "--agent", agent, "issue", "mark", "--from", "-"];
+        args.extend_from_slice(extra);
+        let output = self.run_stdin(&args, input);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        envelopes(&output).remove(0)
+    }
+
+    /// The stored mark's `(marked_by, note)` of each ref.
+    fn authors(&self, refs: &[&str]) -> Vec<(String, String)> {
+        let store = self.store();
+        refs.iter()
+            .map(|reference| {
+                let mark = store
+                    .issue_mark(&reference.parse().unwrap())
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{reference} has no mark"));
+                (mark.marked_by.as_str().to_owned(), mark.note)
+            })
+            .collect()
+    }
+
+    fn history_len(&self, reference: &str) -> usize {
+        self.store()
+            .issue_mark_history(&reference.parse().unwrap())
+            .unwrap()
+            .len()
+    }
+}
+
+const THREE: [&str; 3] = ["o/r#1", "o/r#2", "o/r#3"];
+
+fn warnings(envelope: &Value) -> Vec<String> {
+    envelope["meta"]["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w.as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn a_batch_keeps_another_agents_live_marks_and_says_so() {
+    let fixture = Fixture::new("batch-keep-others");
+    let k = fixture.batch("agent-k", &batch_of(&THREE, "shortlist", "k read it"), &[]);
+    assert_eq!(k["data"]["written"], 3, "{k}");
+
+    let j = fixture.batch("agent-j", &batch_of(&THREE, "skip", "j read it"), &[]);
+    let data = &j["data"];
+    assert_eq!(data["written"], 0, "{j}");
+    assert_eq!(data["marks"], json!([]), "{j}");
+    assert_eq!(data["replaced"], json!([]), "{j}");
+    let kept = data["kept"].as_array().unwrap();
+    assert_eq!(kept.len(), 3, "{j}");
+    for (i, entry) in kept.iter().enumerate() {
+        assert_eq!(entry["line"], i + 1, "{entry}");
+        assert_eq!(entry["issue"], THREE[i], "{entry}");
+        let existing = &entry["existing"];
+        assert_eq!(existing["marked_by"], "agent-k", "{entry}");
+        assert_eq!(existing["verdict"], "shortlist", "{entry}");
+        assert_eq!(existing["note"], "k read it", "{entry}");
+        assert_eq!(existing["active"], true, "{entry}");
+        assert!(existing["marked_at"].is_string(), "{entry}");
+    }
+    assert_eq!(
+        warnings(&j)
+            .iter()
+            .filter(|w| w.starts_with("3 lines not written: another agent"))
+            .count(),
+        1,
+        "{j}"
+    );
+    // k's marks are untouched, and j added no history row.
+    for (by, note) in fixture.authors(&THREE) {
+        assert_eq!((by.as_str(), note.as_str()), ("agent-k", "k read it"));
+    }
+    for reference in THREE {
+        assert_eq!(fixture.history_len(reference), 1, "{reference}");
+    }
+
+    // A mixed batch writes the free lines and keeps the rest.
+    let input = batch_of(&["o/r#2", "o/r#9"], "skip", "j again");
+    let mixed = fixture.batch("agent-j", &input, &[]);
+    assert_eq!(mixed["data"]["written"], 1, "{mixed}");
+    assert_eq!(mixed["data"]["marks"][0]["issue"], "o/r#9", "{mixed}");
+    assert_eq!(mixed["data"]["kept"][0]["line"], 1, "{mixed}");
+    let human = fixture.run_stdin(
+        &["--agent", "agent-j", "issue", "mark", "--from", "-"],
+        &input,
+    );
+    assert!(human.status.success(), "{human:?}");
+    // Said once, as a warning on stderr, in the singular.
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|l| l
+                .starts_with("Warning: 1 line not written: another agent holds a live mark on it;"))
+            .count(),
+        1,
+        "{human:?}"
+    );
+    assert!(!stdout(&human).contains("not written"), "{human:?}");
+}
+
+#[test]
+fn if_unchanged_since_replaces_only_marks_older_than_the_read() {
+    let fixture = Fixture::new("batch-unchanged-since");
+    let k = fixture.batch("agent-k", &batch_of(&THREE, "shortlist", "k read it"), &[]);
+    let marked_at: DateTime<Utc> = k["data"]["marks"][0]["marked_at"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // j read before k marked: k's marks are newer than the read, so kept.
+    let before = (marked_at - TimeDelta::seconds(60)).to_rfc3339();
+    let j = fixture.batch(
+        "agent-j",
+        &batch_of(&THREE, "skip", "j read it"),
+        &["--if-unchanged-since", &before],
+    );
+    assert_eq!(j["data"]["written"], 0, "{j}");
+    assert_eq!(j["data"]["kept"].as_array().unwrap().len(), 3, "{j}");
+    assert!(
+        warnings(&j).contains(
+            &"3 lines not written: another agent marked them after your read; see data.kept"
+                .to_owned()
+        ),
+        "{j}"
+    );
+    for (by, _) in fixture.authors(&THREE) {
+        assert_eq!(by, "agent-k");
+    }
+
+    // Within the one-second margin of k's marks: still kept.
+    let near = (marked_at + TimeDelta::seconds(1)).to_rfc3339();
+    let j = fixture.batch(
+        "agent-j",
+        &batch_of(&THREE, "skip", "j read it"),
+        &["--if-unchanged-since", &near],
+    );
+    assert_eq!(j["data"]["written"], 0, "{j}");
+
+    // j read well after k marked (k's marks were in its inbox): replaced, and listed.
+    let after = (marked_at + TimeDelta::seconds(2)).to_rfc3339();
+    let j = fixture.batch(
+        "agent-j",
+        &batch_of(&THREE, "skip", "j re-triaged"),
+        &["--if-unchanged-since", &after],
+    );
+    let data = &j["data"];
+    assert_eq!(data["written"], 3, "{j}");
+    assert_eq!(data["kept"], json!([]), "{j}");
+    let replaced = data["replaced"].as_array().unwrap();
+    assert_eq!(replaced.len(), 3, "{j}");
+    for (i, entry) in replaced.iter().enumerate() {
+        assert_eq!(entry["issue"], THREE[i], "{entry}");
+        assert_eq!(entry["previous"]["marked_by"], "agent-k", "{entry}");
+        assert_eq!(entry["previous"]["note"], "k read it", "{entry}");
+    }
+    assert!(
+        warnings(&j).iter().all(|w| !w.contains("not written")),
+        "{j}"
+    );
+    for (by, note) in fixture.authors(&THREE) {
+        assert_eq!((by.as_str(), note.as_str()), ("agent-j", "j re-triaged"));
+    }
+    for reference in THREE {
+        assert_eq!(
+            fixture.history_len(reference),
+            2,
+            "history kept: {reference}"
+        );
+    }
+}
+
+#[test]
+fn own_and_expired_marks_are_always_replaced() {
+    let fixture = Fixture::new("batch-own-expired");
+    fixture.batch("agent-j", &batch_of(&["o/r#1"], "shortlist", "mine"), &[]);
+    let now = Utc::now();
+    fixture
+        .store()
+        .put_issue_mark(&IssueMark {
+            issue: "o/r#2".parse().unwrap(),
+            verdict: IssueVerdict::Skip,
+            reason: Some(SkipReason::Other),
+            note: "k's old mark".into(),
+            seen_updated_at: None,
+            seen_comments: None,
+            marked_by: "agent-k".parse().unwrap(),
+            marked_at: now - TimeDelta::days(10),
+            expires_at: Some(now - TimeDelta::days(1)),
+        })
+        .unwrap();
+    let j = fixture.batch(
+        "agent-j",
+        &batch_of(&["o/r#1", "o/r#2"], "skip", "re-read"),
+        &[],
+    );
+    let data = &j["data"];
+    assert_eq!(data["written"], 2, "{j}");
+    assert_eq!(data["kept"], json!([]), "{j}");
+    let replaced = data["replaced"].as_array().unwrap();
+    assert_eq!(replaced[0]["previous"]["marked_by"], "agent-j", "{j}");
+    assert_eq!(replaced[0]["previous"]["active"], true, "{j}");
+    assert_eq!(replaced[1]["previous"]["marked_by"], "agent-k", "{j}");
+    assert_eq!(replaced[1]["previous"]["active"], false, "{j}");
+    assert!(warnings(&j).is_empty(), "{j}");
+}
+
+#[test]
+fn a_single_mark_overwrites_and_reports_what_it_replaced() {
+    let fixture = Fixture::new("single-replaced");
+    let single = |agent: &str, note: &str| {
+        let output = fixture.run(&[
+            "--json",
+            "--agent",
+            agent,
+            "issue",
+            "mark",
+            "o/r#1",
+            "--verdict",
+            "shortlist",
+            "--note",
+            note,
+        ]);
+        assert!(output.status.success(), "{output:?}");
+        envelopes(&output).remove(0)
+    };
+    let first = single("agent-k", "k first");
+    assert_eq!(first["data"]["replaced"], Value::Null, "{first}");
+    assert!(warnings(&first).is_empty(), "{first}");
+
+    let own = single("agent-k", "k again");
+    assert_eq!(own["data"]["replaced"]["note"], "k first", "{own}");
+    assert!(warnings(&own).is_empty(), "own mark: {own}");
+
+    let other = single("agent-j", "j disagrees");
+    let replaced = &other["data"]["replaced"];
+    assert_eq!(replaced["marked_by"], "agent-k", "{other}");
+    assert_eq!(replaced["verdict"], "shortlist", "{other}");
+    assert_eq!(replaced["note"], "k again", "{other}");
+    assert_eq!(replaced["active"], true, "{other}");
+    let warnings = warnings(&other);
+    assert_eq!(warnings.len(), 1, "{other}");
+    assert!(
+        warnings[0]
+            .starts_with("replaced the live mark shortlist: \"k again\" by agent-k on o/r#1"),
+        "{warnings:?}"
+    );
+    assert_eq!(fixture.authors(&["o/r#1"])[0].0, "agent-j");
+}
+
+#[test]
+fn concurrent_batches_lose_no_mark() {
+    let fixture = Fixture::new("batch-concurrent");
+    let refs: Vec<String> = (1..=40).map(|n| format!("o/r#{n}")).collect();
+    let refs: Vec<&str> = refs.iter().map(String::as_str).collect();
+    let spawn = |agent: &str| {
+        let mut child = fixture
+            .command(&["--json", "--agent", agent, "issue", "mark", "--from", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = batch_of(&refs, "skip", &format!("{agent} read it"));
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child
+    };
+    // Create the database first so both writers open an existing one.
+    fixture.store();
+    let children = [spawn("agent-j"), spawn("agent-k")];
+    let outputs: Vec<Output> = children
+        .into_iter()
+        .map(|child| child.wait_with_output().unwrap())
+        .collect();
+    let mut written_by: Vec<(String, String)> = Vec::new();
+    let (mut written, mut kept) = (0, 0);
+    for (agent, output) in ["agent-j", "agent-k"].iter().zip(&outputs) {
+        assert!(output.status.success(), "{output:?}");
+        let envelope = envelopes(output).remove(0);
+        written += envelope["data"]["written"].as_u64().unwrap();
+        kept += envelope["data"]["kept"].as_array().unwrap().len();
+        for mark in envelope["data"]["marks"].as_array().unwrap() {
+            written_by.push((
+                mark["issue"].as_str().unwrap().to_owned(),
+                (*agent).to_owned(),
+            ));
+        }
+    }
+    // Every issue was written exactly once, by whichever batch got there
+    // first; the other batch kept that mark instead of overwriting it.
+    assert_eq!(written, 40);
+    assert_eq!(kept, 40);
+    written_by.sort();
+    let mut stored: Vec<(String, String)> = refs
+        .iter()
+        .zip(fixture.authors(&refs))
+        .map(|(reference, (by, _))| ((*reference).to_owned(), by))
+        .collect();
+    stored.sort();
+    assert_eq!(stored, written_by);
+    for reference in &refs {
+        assert_eq!(fixture.history_len(reference), 1, "{reference}");
+    }
+}
+
+#[test]
+fn if_unchanged_since_needs_from_and_an_rfc3339_time() {
+    let fixture = Fixture::new("batch-since-usage");
+    let single = fixture.run(&[
+        "--json",
+        "--agent",
+        "a1",
+        "issue",
+        "mark",
+        "o/r#1",
+        "--verdict",
+        "shortlist",
+        "--note",
+        "x",
+        "--if-unchanged-since",
+        "2026-12-01T00:00:00Z",
+    ]);
+    assert_eq!(single.status.code(), Some(2), "{single:?}");
+    let path = fixture.file(VALID);
+    let bad = fixture.run(&[
+        "--json",
+        "--agent",
+        "a1",
+        "issue",
+        "mark",
+        "--from",
+        &path,
+        "--if-unchanged-since",
+        "yesterday",
+    ]);
+    assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+    assert_eq!(fixture.mark_count(), 0);
+}
+
+#[test]
+fn a_writer_that_started_before_the_read_but_committed_after_it_is_kept() {
+    let fixture = Fixture::new("batch-slow-writer");
+    fixture.store();
+    // agent-k starts first and blocks on stdin before writing anything.
+    let mut k = fixture
+        .command(&[
+            "--json", "--agent", "agent-k", "issue", "mark", "--from", "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // More than a second later (so in a later whole second than agent-k's
+    // start), agent-j reads the inbox.
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    let inbox = fixture.run(&["--json", "--agent", "agent-j", "issue", "inbox"]);
+    assert!(inbox.status.success(), "{inbox:?}");
+    let as_of = envelopes(&inbox)[0]["meta"]["as_of"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Only now does agent-k commit its mark.
+    k.stdin
+        .take()
+        .unwrap()
+        .write_all(batch_of(&["o/r#1"], "skip", "K verdict").as_bytes())
+        .unwrap();
+    let k = k.wait_with_output().unwrap();
+    assert!(k.status.success(), "{k:?}");
+    let k = envelopes(&k).remove(0);
+    let marked_at: DateTime<Utc> = k["data"]["marks"][0]["marked_at"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let read_at: DateTime<Utc> = as_of.parse().unwrap();
+    assert!(
+        marked_at >= read_at,
+        "stamped at commit: {marked_at} vs {as_of}"
+    );
+
+    // agent-j's batch, guarded by its read, must not replace it.
+    let j = fixture.batch(
+        "agent-j",
+        &batch_of(&["o/r#1"], "shortlist", "J verdict"),
+        &["--if-unchanged-since", &as_of],
+    );
+    assert_eq!(j["data"]["written"], 0, "{j}");
+    assert_eq!(
+        j["data"]["kept"][0]["existing"]["marked_by"], "agent-k",
+        "{j}"
+    );
+    assert_eq!(
+        warnings(&j),
+        ["1 line not written: another agent marked it after your read; see data.kept"],
+        "{j}"
+    );
+    assert_eq!(
+        fixture.authors(&["o/r#1"]),
+        [("agent-k".to_owned(), "K verdict".to_owned())]
+    );
+    // The history row has the same commit time as the mark.
+    let history = fixture
+        .store()
+        .issue_mark_history(&"o/r#1".parse().unwrap())
+        .unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].at.timestamp(), marked_at.timestamp());
 }

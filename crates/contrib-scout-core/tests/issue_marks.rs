@@ -3,8 +3,8 @@
 use chrono::{DateTime, TimeDelta, TimeZone, Utc};
 use contrib_scout_core::index::parse_issue_row;
 use contrib_scout_core::issue_marks::{
-    changed_since_mark, issue_reminders, mark_issue, IssueMarkAction, IssueMarkFilter,
-    IssueVerdict, NewIssueMark, SkipReason,
+    changed_since_mark, issue_reminders, mark_issue, IssueMark, IssueMarkAction, IssueMarkFilter,
+    IssueVerdict, MarkGuard, NewIssueMark, SkipReason,
 };
 use contrib_scout_core::models::ReminderKind;
 use contrib_scout_core::policy::human_line;
@@ -271,4 +271,336 @@ fn tracked_repositories() {
     assert!(store.remove_tracked(&repo).unwrap());
     assert!(!store.remove_tracked(&repo).unwrap());
     assert!(store.tracked_repos().unwrap().is_empty());
+}
+
+// --- guarded writes (lost updates) ---
+
+fn other() -> AgentId {
+    "agent-k".parse().unwrap()
+}
+
+/// A mark by `by` at `marked_at`, expiring at `expires_at`.
+fn stored(
+    reference: &str,
+    by: &AgentId,
+    marked_at: DateTime<Utc>,
+    expires_at: Option<DateTime<Utc>>,
+) -> IssueMark {
+    IssueMark {
+        issue: issue(reference),
+        verdict: IssueVerdict::Skip,
+        reason: Some(SkipReason::TooLarge),
+        note: format!("{by}'s note"),
+        seen_updated_at: None,
+        seen_comments: None,
+        marked_by: by.clone(),
+        marked_at,
+        expires_at,
+    }
+}
+
+fn shortlist_by(reference: &str, by: &AgentId, marked_at: DateTime<Utc>) -> IssueMark {
+    IssueMark {
+        verdict: IssueVerdict::Shortlist,
+        reason: None,
+        note: format!("{by} shortlists it"),
+        ..stored(reference, by, marked_at, None)
+    }
+}
+
+#[test]
+fn keep_others_keeps_live_marks_by_other_agents_and_replaces_own_and_expired() {
+    let mut store = Store::memory().unwrap();
+    let now = at(10);
+    store
+        .put_issue_marks(&[
+            stored("o/r#1", &other(), at(5), None),
+            stored("o/r#2", &agent(), at(5), None),
+            stored("o/r#3", &other(), at(2), Some(at(4))),
+        ])
+        .unwrap();
+    let batch = [
+        shortlist_by("o/r#1", &agent(), now),
+        shortlist_by("o/r#2", &agent(), now),
+        shortlist_by("o/r#3", &agent(), now),
+        shortlist_by("o/r#4", &agent(), now),
+    ];
+    let writes = store
+        .put_issue_marks_guarded(
+            &batch,
+            MarkGuard::KeepOthers {
+                unchanged_since: None,
+            },
+            || now,
+        )
+        .unwrap();
+    let written: Vec<bool> = writes.iter().map(|w| w.written).collect();
+    assert_eq!(written, [false, true, true, true]);
+    let kept = writes[0].previous.as_ref().unwrap();
+    assert_eq!(kept.marked_by, "agent-k");
+    assert_eq!(kept.verdict, "skip");
+    assert_eq!(kept.reason.as_deref(), Some("too_large"));
+    assert_eq!(kept.note, "agent-k's note");
+    assert_eq!(kept.marked_at, at(5));
+    assert!(kept.active);
+    assert_eq!(writes[1].previous.as_ref().unwrap().marked_by, "agent-a");
+    assert!(!writes[2].previous.as_ref().unwrap().active, "expired");
+    assert_eq!(writes[3].previous, None);
+
+    // The kept mark is untouched and has no new history row.
+    let one = store.issue_mark(&issue("o/r#1")).unwrap().unwrap();
+    assert_eq!(one, stored("o/r#1", &other(), at(5), None));
+    assert_eq!(store.issue_mark_history(&issue("o/r#1")).unwrap().len(), 1);
+    for reference in ["o/r#2", "o/r#3", "o/r#4"] {
+        let mark = store.issue_mark(&issue(reference)).unwrap().unwrap();
+        assert_eq!(mark.marked_by, agent(), "{reference}");
+        assert_eq!(mark.verdict, IssueVerdict::Shortlist, "{reference}");
+    }
+    assert_eq!(store.issue_mark_history(&issue("o/r#2")).unwrap().len(), 2);
+}
+
+#[test]
+fn unchanged_since_keeps_marks_from_one_second_before_it_in_whole_seconds() {
+    let marked = at(5) + TimeDelta::milliseconds(700);
+    let cases = [
+        // (unchanged_since, written)
+        (at(5) - TimeDelta::seconds(1), false),
+        (at(5), false),
+        // Stored marked_at has whole seconds: 12:00:00.700 is stored as 12:00:00.
+        (at(5) + TimeDelta::milliseconds(900), false),
+        // The one-second margin: a mark stamped just before the read (its
+        // writer held the lock across it) is still kept.
+        (at(5) + TimeDelta::seconds(1), false),
+        (at(5) + TimeDelta::milliseconds(1900), false),
+        (at(5) + TimeDelta::seconds(2), true),
+    ];
+    for (since, expected) in cases {
+        let mut store = Store::memory().unwrap();
+        store
+            .put_issue_mark(&stored("o/r#1", &other(), marked, None))
+            .unwrap();
+        let writes = store
+            .put_issue_marks_guarded(
+                &[shortlist_by("o/r#1", &agent(), at(6))],
+                MarkGuard::KeepOthers {
+                    unchanged_since: Some(since),
+                },
+                || at(6),
+            )
+            .unwrap();
+        assert_eq!(writes[0].written, expected, "since {since}");
+        let by = store
+            .issue_mark(&issue("o/r#1"))
+            .unwrap()
+            .unwrap()
+            .marked_by;
+        assert_eq!(by == agent(), expected, "since {since}");
+    }
+}
+
+#[test]
+fn overwrite_replaces_any_mark_and_reports_it() {
+    let mut store = Store::memory().unwrap();
+    store
+        .put_issue_mark(&stored("o/r#1", &other(), at(5), None))
+        .unwrap();
+    let writes = store
+        .put_issue_marks_guarded(
+            &[shortlist_by("o/r#1", &agent(), at(6))],
+            MarkGuard::Overwrite,
+            || at(6),
+        )
+        .unwrap();
+    assert!(writes[0].written);
+    let previous = writes[0].previous.as_ref().unwrap();
+    assert!(previous.is_live_by_other(&agent()));
+    assert!(!previous.is_live_by_other(&other()));
+    assert_eq!(
+        store
+            .issue_mark(&issue("o/r#1"))
+            .unwrap()
+            .unwrap()
+            .marked_by,
+        agent()
+    );
+}
+
+/// A store in a file, so a test can write rows this version cannot read.
+fn file_store(name: &str) -> (Store, std::path::PathBuf) {
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "issue-marks-{name}-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("scout.db");
+    (Store::open(&db).unwrap(), db)
+}
+
+#[test]
+fn an_unreadable_mark_is_still_guarded_and_reported_raw() {
+    let (mut store, db) = file_store("guard-raw");
+    store
+        .put_issue_mark(&stored("o/r#1", &other(), at(5), None))
+        .unwrap();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("UPDATE issue_marks SET verdict = 'maybe'", [])
+        .unwrap();
+    assert!(store.issue_mark(&issue("o/r#1")).is_err(), "unreadable");
+    let writes = store
+        .put_issue_marks_guarded(
+            &[shortlist_by("o/r#1", &agent(), at(6))],
+            MarkGuard::KeepOthers {
+                unchanged_since: None,
+            },
+            || at(6),
+        )
+        .unwrap();
+    assert!(!writes[0].written);
+    assert_eq!(writes[0].previous.as_ref().unwrap().verdict, "maybe");
+}
+
+#[test]
+fn tolerant_readers_skip_unreadable_rows_and_name_them() {
+    let (mut store, db) = file_store("tolerant");
+    store
+        .put_issue_marks(&[
+            stored("o/r#1", &other(), at(5), None),
+            stored("o/r#2", &agent(), at(4), None),
+        ])
+        .unwrap();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE issue_marks SET verdict = 'maybe' WHERE issue_ref = 'o/r#1'",
+            [],
+        )
+        .unwrap();
+    assert!(store.issue_marks(&IssueMarkFilter::default()).is_err());
+    let (marks, skipped) = store
+        .issue_marks_tolerant(&IssueMarkFilter::default())
+        .unwrap();
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0].issue, issue("o/r#2"));
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(skipped[0].contains("o/r#1"), "{skipped:?}");
+    assert!(skipped[0].contains("maybe"), "{skipped:?}");
+    let (statuses, skipped) = store
+        .issue_mark_statuses_tolerant(&IssueMarkFilter::default(), at(6))
+        .unwrap();
+    assert_eq!(statuses.len(), 1);
+    assert!(statuses[0].active);
+    assert_eq!(skipped.len(), 1);
+}
+
+// --- commit-time stamp ---
+
+#[test]
+fn a_guarded_write_is_stamped_at_commit_time_so_a_slow_writer_is_kept() {
+    let mut store = Store::memory().unwrap();
+    // agent-k prepared its mark at 12:00 on day 5 (process start) with an
+    // index snapshot, but only commits on day 7, after agent-a read on day 6.
+    let prepared = IssueMark {
+        seen_updated_at: Some(at(1)),
+        seen_comments: Some(3),
+        ..stored("o/r#1", &other(), at(5), None)
+    };
+    let writes = store
+        .put_issue_marks_guarded(
+            &[prepared],
+            MarkGuard::KeepOthers {
+                unchanged_since: None,
+            },
+            || at(7),
+        )
+        .unwrap();
+    assert_eq!(writes[0].mark.marked_at, at(7), "stamped at commit");
+    let mark = store.issue_mark(&issue("o/r#1")).unwrap().unwrap();
+    assert_eq!(mark.marked_at, at(7));
+    // The snapshot is the issue as indexed when the mark was prepared.
+    assert_eq!(mark.seen_updated_at, Some(at(1)));
+    assert_eq!(mark.seen_comments, Some(3));
+    // The history row carries the same time, inside and out.
+    let history = store.issue_mark_history(&issue("o/r#1")).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].at, at(7));
+    assert_eq!(history[0].mark.as_ref().unwrap().marked_at, at(7));
+
+    // agent-a read on day 6: agent-k's mark was committed after that read.
+    let writes = store
+        .put_issue_marks_guarded(
+            &[shortlist_by("o/r#1", &agent(), at(6))],
+            MarkGuard::KeepOthers {
+                unchanged_since: Some(at(6)),
+            },
+            || at(8),
+        )
+        .unwrap();
+    assert!(!writes[0].written, "kept: committed after the read");
+    assert_eq!(
+        store
+            .issue_mark(&issue("o/r#1"))
+            .unwrap()
+            .unwrap()
+            .marked_by,
+        other()
+    );
+}
+
+#[test]
+fn a_mark_expiring_exactly_at_the_commit_time_counts_as_expired() {
+    for (commit, written) in [(at(6) - TimeDelta::seconds(1), false), (at(6), true)] {
+        let mut store = Store::memory().unwrap();
+        store
+            .put_issue_mark(&stored("o/r#1", &other(), at(5), Some(at(6))))
+            .unwrap();
+        let writes = store
+            .put_issue_marks_guarded(
+                &[shortlist_by("o/r#1", &agent(), at(5))],
+                MarkGuard::KeepOthers {
+                    unchanged_since: None,
+                },
+                || commit,
+            )
+            .unwrap();
+        let previous = writes[0].previous.as_ref().unwrap();
+        assert_eq!(previous.active, !written, "commit {commit}");
+        assert_eq!(writes[0].written, written, "commit {commit}");
+        // The same boundary as `IssueMarkFilter::active_at` and `is_active`.
+        let mark = stored("o/r#1", &other(), at(5), Some(at(6)));
+        assert_eq!(mark.is_active(commit), !written, "commit {commit}");
+    }
+    let mut store = Store::memory().unwrap();
+    store
+        .put_issue_mark(&stored("o/r#1", &other(), at(5), Some(at(6))))
+        .unwrap();
+    let active = store
+        .issue_marks(&IssueMarkFilter {
+            active_at: Some(at(6)),
+            ..IssueMarkFilter::default()
+        })
+        .unwrap();
+    assert!(active.is_empty(), "expired at exactly at(6)");
+}
+
+#[test]
+fn a_mark_whose_expiry_passed_before_the_commit_writes_nothing() {
+    let mut store = Store::memory().unwrap();
+    let expiring = stored("o/r#1", &agent(), at(5), Some(at(6)));
+    let error = store
+        .put_issue_marks_guarded(
+            &[shortlist_by("o/r#2", &agent(), at(5)), expiring],
+            MarkGuard::Overwrite,
+            || at(7),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(ScoutError::find(&error), Some(ScoutError::Usage(_))),
+        "{error:#}"
+    );
+    assert!(store
+        .issue_marks(&IssueMarkFilter::default())
+        .unwrap()
+        .is_empty());
 }

@@ -3,6 +3,7 @@
 use anyhow::anyhow;
 use chrono::{SecondsFormat, TimeDelta, Utc};
 use contrib_scout_core::config::Config;
+use contrib_scout_core::discover::DiscoverReport;
 use contrib_scout_core::discover::{
     search_path, search_query, CandidateQuery, DiscoverQuery, Discovery, Pipeline, Stage,
 };
@@ -11,7 +12,7 @@ use contrib_scout_core::index::{IssueIndexer, SyncReport, SyncSkip};
 use contrib_scout_core::models::{
     ClaimStatus, Evidence, IssueDetail, IssueRef, PolicyMark, PolicyScope, ReminderKind, Stance,
 };
-use contrib_scout_core::store::{SharedStore, Store};
+use contrib_scout_core::store::{SharedStore, Store, SyncState};
 use contrib_scout_core::transport::fixture::Recorded;
 use contrib_scout_core::transport::{ApiResponse, FixtureTransport};
 use contrib_scout_core::{Freshness, Live, LiveRead, RepoName};
@@ -1681,4 +1682,188 @@ fn discover_counts_assigned_issues_of_kept_repositories() {
         serde_json::to_value(&report).unwrap()["excluded_assigned"],
         1
     );
+}
+
+// --- offline ---
+
+/// A pipeline whose index sync answers with `sync`, over the harness's store and fixture.
+fn pipeline_with_sync(h: &Harness, sync: SyncReport) -> Pipeline {
+    let gateway = Gateway::new(h.fixture.clone(), HostPolicy::default(), Budget::new(50))
+        .with_cache(h.store.clone())
+        .with_sleep(Arc::new(|_| {}));
+    Pipeline::new(Arc::new(gateway), h.store.clone(), Config::default())
+        .with_indexer(Arc::new(ScriptedIndexer(sync)))
+}
+
+#[test]
+fn offline_discover_leaves_repositories_with_nothing_cached_unchecked() {
+    let h = harness("offline-unchecked", 50);
+    // Online first, over c/two and d/three only: their metadata and activity
+    // are cached; a/one is never fetched.
+    h.fixture.expect_get(
+        search_path(&search_query(&query())),
+        ApiResponse::json(200, &search_json(&["c/two", "d/three"])),
+    );
+    for repo in ["c/two", "d/three"] {
+        h.fixture.expect_get(
+            format!("/repos/{repo}"),
+            ApiResponse::json(200, &repo_json(repo, false)),
+        );
+        h.fixture
+            .expect_graphql(ApiResponse::json(200, &activity_json()));
+    }
+    h.pipeline.discover(&query(), Freshness::Default).unwrap();
+    h.fixture.assert_drained();
+    // The cached search run now also lists a/one, which nothing else caches.
+    let q = search_query(&query());
+    h.store
+        .lock()
+        .unwrap()
+        .save_discover_run(
+            &contrib_scout_core::store::DiscoverRun {
+                query_key: format!("issues:{q}"),
+                query: q.clone(),
+                params: json!({}),
+                repos: ["a/one", "c/two", "d/three"]
+                    .iter()
+                    .map(|r| r.parse().unwrap())
+                    .collect(),
+            },
+            Utc::now(),
+        )
+        .unwrap();
+    // d/three has an indexed issue; c/two was never indexed.
+    insert_issue(
+        &h.db,
+        "d/three",
+        1,
+        "open",
+        &["good first issue"],
+        &[],
+        0,
+        json!({}),
+    );
+    let mut offline = sync_report();
+    offline.skipped = Some(SyncSkip::Offline);
+    let pipeline = pipeline_with_sync(&h, offline);
+
+    let report = pipeline.discover(&query(), Freshness::Offline).unwrap();
+    assert_eq!(h.fixture.request_count(), 5, "offline sends nothing");
+    let unchecked: Vec<String> = report.unchecked.iter().map(ToString::to_string).collect();
+    assert_eq!(unchecked, ["a/one", "c/two"], "{report:?}");
+    assert!(report.excluded.is_empty(), "{:?}", report.excluded);
+    let listed: Vec<String> = report
+        .repos
+        .iter()
+        .map(|r| r.profile.repo.to_string())
+        .collect();
+    assert_eq!(listed, ["d/three"]);
+    assert!(report.partial);
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert!(
+        report.warnings[0].starts_with("2 repositories were not checked: --offline"),
+        "{:?}",
+        report.warnings
+    );
+}
+
+/// Offline discover over a/one (metadata cached, no qualifying indexed
+/// issue) after its index recorded `state`.
+fn offline_over_an_empty_index(name: &str, state: SyncState) -> DiscoverReport {
+    let h = harness(name, 50);
+    let mut offline = sync_report();
+    offline.skipped = Some(SyncSkip::Offline);
+    offline.watermark = state.since;
+    let pipeline = pipeline_with_sync(&h, offline);
+    h.fixture.expect_get(
+        search_path(&search_query(&query())),
+        ApiResponse::json(200, &search_json(&["a/one"])),
+    );
+    h.fixture.expect_get(
+        "/repos/a/one",
+        ApiResponse::json(200, &repo_json("a/one", false)),
+    );
+    h.fixture
+        .expect_graphql(ApiResponse::json(200, &activity_json()));
+    pipeline.discover(&query(), Freshness::Default).unwrap();
+    h.fixture.assert_drained();
+    h.store
+        .lock()
+        .unwrap()
+        .save_sync_state(&"a/one".parse().unwrap(), &state)
+        .unwrap();
+    pipeline.discover(&query(), Freshness::Offline).unwrap()
+}
+
+#[test]
+fn offline_an_empty_index_is_excluded_only_after_a_completed_pass() {
+    let hour_ago = Utc::now() - TimeDelta::hours(1);
+    // A completed pass with no matching issue is a real answer, offline or not.
+    let report = offline_over_an_empty_index(
+        "offline-indexed-empty",
+        SyncState {
+            since: Some(hour_ago),
+            last_full_at: Some(hour_ago),
+            last_sync_at: Some(hour_ago),
+            ..SyncState::default()
+        },
+    );
+    assert!(report.unchecked.is_empty(), "{:?}", report.unchecked);
+    assert_eq!(report.excluded.len(), 1, "{:?}", report.excluded);
+    assert_eq!(report.excluded[0].stage, Stage::Index);
+    assert!(!report.partial, "{:?}", report.warnings);
+
+    // An interrupted first pass sets the watermark but never completed.
+    let report = offline_over_an_empty_index(
+        "offline-interrupted-pass",
+        SyncState {
+            since: Some(hour_ago),
+            last_full_at: None,
+            last_sync_at: Some(hour_ago),
+            partial: true,
+            ..SyncState::default()
+        },
+    );
+    let unchecked: Vec<String> = report.unchecked.iter().map(ToString::to_string).collect();
+    assert_eq!(unchecked, ["a/one"], "{report:?}");
+    assert!(report.excluded.is_empty(), "{:?}", report.excluded);
+    assert!(report.partial);
+}
+
+#[test]
+fn offline_a_cached_404_is_still_excluded_not_unchecked() {
+    let h = harness("offline-cached-404", 50);
+    h.fixture.expect_get(
+        search_path(&search_query(&query())),
+        ApiResponse::json(200, &search_json(&["a/gone"])),
+    );
+    h.fixture.expect_get(
+        "/repos/a/gone",
+        ApiResponse::json(404, &json!({"message": "Not Found"})),
+    );
+    let online = h.pipeline.discover(&query(), Freshness::Default).unwrap();
+    h.fixture.assert_drained();
+    assert_eq!(online.excluded.len(), 1, "{:?}", online.excluded);
+
+    let report = h.pipeline.discover(&query(), Freshness::Offline).unwrap();
+    assert_eq!(h.fixture.request_count(), 2, "offline sends nothing");
+    assert!(report.unchecked.is_empty(), "{:?}", report.unchecked);
+    assert_eq!(report.excluded.len(), 1, "{:?}", report.excluded);
+    assert_eq!(report.excluded[0].stage, Stage::Metadata);
+    assert!(
+        report.warnings.iter().all(|w| !w.contains("not checked")),
+        "{:?}",
+        report.warnings
+    );
+}
+
+#[test]
+fn the_spread_key_is_pinned_and_case_insensitive() {
+    use contrib_scout_core::discover::spread_key;
+    let key =
+        |agent: &str, issue: &str| spread_key(&agent.parse().unwrap(), &issue.parse().unwrap());
+    // Fixed constants: these values must never change between versions.
+    assert_eq!(key("agent-a", "o/r#1"), 0xa43b_c7b4_9c32_296e);
+    assert_eq!(key("AGENT-A", "O/R#1"), key("agent-a", "o/r#1"));
+    assert_ne!(key("agent-b", "o/r#1"), key("agent-a", "o/r#1"));
 }

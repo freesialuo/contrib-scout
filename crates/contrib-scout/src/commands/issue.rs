@@ -7,12 +7,12 @@ use anyhow::Result;
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use clap::Subcommand;
 use contrib_scout_core::config::parse_duration;
-use contrib_scout_core::discover::{InboxQuery, Pipeline};
+use contrib_scout_core::discover::{is_unreadable_row, InboxQuery, Pipeline};
 use contrib_scout_core::error::LineError;
 use contrib_scout_core::index::GitHubIndexer;
 use contrib_scout_core::issue_marks::{
-    issue_reminders, mark_issue, prepare_mark, IssueMark, IssueMarkAction, IssueMarkEvent,
-    IssueMarkFilter, IssueMarkStatus, IssueVerdict, NewIssueMark, SkipReason,
+    issue_reminders, prepare_mark, IssueMark, IssueMarkAction, IssueMarkEvent, IssueMarkFilter,
+    IssueMarkStatus, IssueVerdict, MarkGuard, NewIssueMark, PreviousMark, SkipReason,
 };
 use contrib_scout_core::models::{AgentId, Claim, ClaimRecord, GateLogEntry, IssueDetail};
 use contrib_scout_core::policy::reminder_for;
@@ -35,7 +35,8 @@ pub enum IssueCommand {
         reference: IssueRef,
     },
     /// Record your verdict on an issue so later agents need not re-read it (local only).
-    /// With --from, record a whole triage pass at once.
+    /// With --from, record a whole triage pass at once; a batch never replaces another
+    /// agent's live mark it cannot have seen (see --if-unchanged-since).
     Mark {
         /// owner/repo#N or an issue URL
         #[arg(value_name = "REF", required_unless_present = "from")]
@@ -63,6 +64,12 @@ pub enum IssueCommand {
             conflicts_with_all = ["reference", "verdict", "reason", "note", "until"]
         )]
         from: Option<PathBuf>,
+        /// With --from: the time you read the issues (the inbox's meta.as_of, RFC 3339).
+        /// Another agent's live mark is then kept only if marked at or after it; without
+        /// this flag every live mark by another agent is kept. Kept lines are listed in
+        /// data.kept.
+        #[arg(long, value_name = "RFC3339", requires = "from", value_parser = parse_rfc3339)]
+        if_unchanged_since: Option<DateTime<Utc>>,
     },
     /// Remove an issue mark.
     Unmark {
@@ -95,6 +102,14 @@ pub enum IssueCommand {
         /// Maximum issues listed in each of new and changed (counts are not capped).
         #[arg(long, value_name = "N", default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=1000))]
         limit: u32,
+        /// Order new and changed by a hash of your agent id and the issue instead of
+        /// newest first, so agents reading the same inbox start on different issues
+        /// (needs --agent).
+        #[arg(long)]
+        spread: bool,
+        /// Only repositories whose primary language is L (case-insensitive).
+        #[arg(long, value_name = "L")]
+        lang: Option<String>,
     },
 }
 
@@ -102,8 +117,10 @@ pub fn run(ctx: &mut Context<'_>, command: &IssueCommand) -> Result<Report> {
     match command {
         IssueCommand::Show { reference } => show(ctx, reference),
         IssueCommand::Mark {
-            from: Some(from), ..
-        } => mark_batch(ctx, from),
+            from: Some(from),
+            if_unchanged_since,
+            ..
+        } => mark_batch(ctx, from, *if_unchanged_since),
         IssueCommand::Mark {
             reference: Some(reference),
             verdict: Some(verdict),
@@ -111,6 +128,7 @@ pub fn run(ctx: &mut Context<'_>, command: &IssueCommand) -> Result<Report> {
             note: Some(note),
             until,
             from: None,
+            if_unchanged_since: None,
         } => {
             let expires_at = until
                 .as_deref()
@@ -136,8 +154,20 @@ pub fn run(ctx: &mut Context<'_>, command: &IssueCommand) -> Result<Report> {
             active,
             changed,
         } => marks(ctx, *verdict, repo.as_ref(), *active, *changed),
-        IssueCommand::Inbox { repos, limit } => inbox(ctx, repos, *limit),
+        IssueCommand::Inbox {
+            repos,
+            limit,
+            spread,
+            lang,
+        } => inbox(ctx, repos, *limit, *spread, lang.as_deref()),
     }
+}
+
+/// `--if-unchanged-since`: an RFC 3339 time.
+fn parse_rfc3339(value: &str) -> Result<DateTime<Utc>, String> {
+    DateTime::parse_from_rfc3339(value.trim())
+        .map(|time| time.with_timezone(&Utc))
+        .map_err(|error| format!("expected an RFC 3339 time such as 2026-12-01T10:00:00Z: {error}"))
 }
 
 /// `--until`: `YYYY-MM-DD` (midnight UTC), RFC 3339, or a duration from now.
@@ -173,6 +203,32 @@ fn add_reminders(
         report.meta.remind(reminder);
     }
     Ok(())
+}
+
+/// [`add_reminders`] after a committed write: a reminder that cannot be read
+/// (say, an unreadable policy mark) is a warning, never an error, so the
+/// caller still gets what was written.
+fn add_reminders_after_write(
+    report: &mut Report,
+    store: &Store,
+    issue: &IssueRef,
+    now: DateTime<Utc>,
+) {
+    if let Err(error) = add_reminders(report, store, issue, now) {
+        report.meta.warn(format!(
+            "the reminders for {issue} cannot be read ({error:#}); the write itself succeeded"
+        ));
+        report.meta.partial = true;
+    }
+}
+
+/// `"1 line"` or `"N lines"`, with `it` or `them` to match.
+fn lines_not_written(n: usize) -> (String, &'static str) {
+    if n == 1 {
+        ("1 line not written".to_owned(), "it")
+    } else {
+        (format!("{n} lines not written"), "them")
+    }
 }
 
 fn show(ctx: &mut Context<'_>, reference: &IssueRef) -> Result<Report> {
@@ -486,8 +542,27 @@ fn mark(ctx: &mut Context<'_>, new: NewIssueMark) -> Result<Report> {
     let agent = ctx.agent()?;
     let mut store = ctx.open_store()?;
     let issue = new.issue.clone();
-    let mark = mark_issue(&mut store, new, &agent, ctx.now)?;
-    let status = store.issue_mark_status(&issue, ctx.now)?;
+    let prepared = prepare_mark(&store, new, &agent, ctx.now)?;
+    // A single mark always overwrites (the deliberate "I disagree" path),
+    // and says what it replaced. `marked_at` is the commit time.
+    let write = store
+        .put_issue_marks_guarded(
+            std::slice::from_ref(&prepared),
+            MarkGuard::Overwrite,
+            Utc::now,
+        )?
+        .pop()
+        .expect("one write per mark");
+    let (mark, replaced) = (write.mark, write.previous);
+    let mut warnings = Vec::new();
+    let status = store
+        .issue_mark_status(&issue, ctx.now)
+        .unwrap_or_else(|error| {
+            warnings.push(format!(
+                "the mark on {issue} was written, but its status cannot be read ({error:#})"
+            ));
+            None
+        });
     let mut line = format!("Marked {} {}", mark.issue, mark.verdict);
     if let Some(reason) = &mark.reason {
         line.push_str(&format!(" ({reason})"));
@@ -506,10 +581,34 @@ fn mark(ctx: &mut Context<'_>, new: NewIssueMark) -> Result<Report> {
                 .into(),
         );
     }
-    let mut report = Report::new(json!({ "mark": mark, "status": status }));
-    add_reminders(&mut report, &store, &issue, ctx.now)?;
+    let mut report = Report::new(json!({ "mark": mark, "status": status, "replaced": replaced }));
+    if let Some(previous) = replaced.as_ref().filter(|p| p.is_live_by_other(&agent)) {
+        // Printed once, as `Warning:` on stderr in human output.
+        report.meta.warn(format!(
+            "replaced the live mark {} by {} on {issue} (marked {}); \
+             it stays in the issue's mark history (`contrib-scout issue show {issue}`)",
+            previous_summary(previous),
+            previous.marked_by,
+            previous.marked_at.format("%Y-%m-%d %H:%M UTC"),
+        ));
+    }
+    for warning in warnings {
+        report.meta.warn(warning);
+        report.meta.partial = true;
+    }
+    add_reminders_after_write(&mut report, &store, &issue, ctx.now);
     report.human = lines;
     Ok(report)
+}
+
+/// `skip (too_large): "<note>"` for a replaced or kept mark.
+fn previous_summary(previous: &PreviousMark) -> String {
+    let mut text = previous.verdict.clone();
+    if let Some(reason) = &previous.reason {
+        text.push_str(&format!(" ({reason})"));
+    }
+    text.push_str(&format!(": \"{}\"", previous.note));
+    text
 }
 
 /// One `issue mark --from` NDJSON line; every field is checked as the
@@ -528,10 +627,17 @@ struct MarkLine {
 }
 
 /// `issue mark --from`: validates and snapshots every line exactly as a
-/// single `issue mark` would, then writes all marks (one history row each)
+/// single `issue mark` would, then writes the marks (one history row each)
 /// in one transaction. Any invalid line fails the whole batch with
-/// `details.lines` and writes nothing. Zero requests.
-fn mark_batch(ctx: &mut Context<'_>, from: &Path) -> Result<Report> {
+/// `details.lines` and writes nothing. A line whose issue carries a live mark
+/// by another agent that the writer cannot have seen ([`MarkGuard::KeepOthers`]:
+/// any such mark, or with `--if-unchanged-since T` one marked at or after T)
+/// is not written and is listed in `data.kept`. Zero requests.
+fn mark_batch(
+    ctx: &mut Context<'_>,
+    from: &Path,
+    unchanged_since: Option<DateTime<Utc>>,
+) -> Result<Report> {
     let agent = ctx.agent()?;
     let input = read_from(from)?;
     let mut store = ctx.open_store()?;
@@ -582,8 +688,32 @@ fn mark_batch(ctx: &mut Context<'_>, from: &Path) -> Result<Report> {
     if marks.is_empty() {
         return Err(ScoutError::Usage("--from has no marks (no non-empty lines)".into()).into());
     }
-    let marks: Vec<IssueMark> = marks.into_iter().map(|(_, mark)| mark).collect();
-    store.put_issue_marks(&marks)?;
+    let (line_numbers, prepared): (Vec<usize>, Vec<IssueMark>) = marks.into_iter().unzip();
+    // `marked_at` is stamped under the write lock (the commit time), so a
+    // mark never looks older than a read it was committed after.
+    let writes = store.put_issue_marks_guarded(
+        &prepared,
+        MarkGuard::KeepOthers { unchanged_since },
+        Utc::now,
+    )?;
+    let mut marks: Vec<IssueMark> = Vec::new();
+    let mut kept = Vec::new();
+    let mut replaced = Vec::new();
+    for (line, write) in line_numbers.iter().zip(writes) {
+        let issue = write.mark.issue.clone();
+        match (write.written, write.previous) {
+            (true, previous) => {
+                marks.push(write.mark);
+                if let Some(previous) = previous {
+                    replaced.push(json!({ "issue": issue, "previous": previous }));
+                }
+            }
+            (false, Some(existing)) => {
+                kept.push(json!({ "line": line, "issue": issue, "existing": existing }));
+            }
+            (false, None) => unreachable!("a mark with nothing stored is always written"),
+        }
+    }
 
     let skip = marks
         .iter()
@@ -603,10 +733,28 @@ fn mark_batch(ctx: &mut Context<'_>, from: &Path) -> Result<Report> {
             "{unindexed} of them are not in the local index; no snapshot was taken (run `contrib-scout sync` to index them)."
         ));
     }
-    let mut report =
-        Report::new(json!({ "written": marks.len(), "marks": marks })).records("marks");
+    let mut report = Report::new(json!({
+        "written": marks.len(),
+        "marks": marks,
+        "kept": kept,
+        "replaced": replaced,
+    }))
+    .records("marks");
+    if !kept.is_empty() {
+        // Printed once, as `Warning:` on stderr in human output.
+        let (not_written, them) = lines_not_written(kept.len());
+        report.meta.warn(match unchanged_since {
+            Some(_) => {
+                format!("{not_written}: another agent marked {them} after your read; see data.kept")
+            }
+            None => format!(
+                "{not_written}: another agent holds a live mark on {them}; see data.kept \
+                 (pass --if-unchanged-since with the inbox's meta.as_of to replace marks you saw)"
+            ),
+        });
+    }
     // One reminder per repository, compared case-insensitively as the store does.
-    let repos: std::collections::BTreeMap<String, &RepoName> = marks
+    let repos: std::collections::BTreeMap<String, &RepoName> = prepared
         .iter()
         .map(|mark| {
             (
@@ -615,11 +763,20 @@ fn mark_batch(ctx: &mut Context<'_>, from: &Path) -> Result<Report> {
             )
         })
         .collect();
+    // The marks are committed: an unreadable policy mark only costs its reminder.
     for repo in repos.into_values() {
-        let policy = store.effective_mark(repo)?;
-        report
-            .meta
-            .remind(reminder_for(repo, policy.as_ref(), ctx.now));
+        match store.effective_mark(repo) {
+            Ok(policy) => report
+                .meta
+                .remind(reminder_for(repo, policy.as_ref(), ctx.now)),
+            Err(error) => {
+                report.meta.warn(format!(
+                    "no policy reminder for {repo}: its policy mark cannot be read ({error:#}); \
+                     the marks were written"
+                ));
+                report.meta.partial = true;
+            }
+        }
     }
     report.human = lines;
     Ok(report)
@@ -674,7 +831,7 @@ fn unmark(ctx: &mut Context<'_>, issue: &IssueRef) -> Result<Report> {
         "removed": removed.is_some(),
         "mark": removed,
     }));
-    add_reminders(&mut report, &store, issue, ctx.now)?;
+    add_reminders_after_write(&mut report, &store, issue, ctx.now);
     report.human = vec![line];
     Ok(report)
 }
@@ -692,21 +849,38 @@ fn marks(
         repo: repo.cloned(),
         active_at: active.then_some(ctx.now),
     };
-    let mut statuses = store.issue_mark_statuses(&filter, ctx.now)?;
+    // A row this version cannot read (say, a verdict written by a newer
+    // one) is left out with a warning instead of failing the whole list.
+    let (mut statuses, skipped) = store.issue_mark_statuses_tolerant(&filter, ctx.now)?;
     if changed {
         statuses.retain(|status| status.changed_since_mark == Some(true));
     }
     let mut report = Report::new(serde_json::to_value(&statuses)?);
+    for error in &skipped {
+        report.meta.warn(format!(
+            "left an unreadable issue mark out (possibly written by a newer contrib-scout): {error}"
+        ));
+    }
+    report.meta.partial |= !skipped.is_empty();
     let repos: BTreeSet<&RepoName> = statuses
         .iter()
         .map(|status| &status.mark.issue.repo)
         .chain(repo)
         .collect();
     for repo in repos {
-        let mark = store.effective_mark(repo)?;
-        report
-            .meta
-            .remind(reminder_for(repo, mark.as_ref(), ctx.now));
+        match store.effective_mark(repo) {
+            Ok(mark) => report
+                .meta
+                .remind(reminder_for(repo, mark.as_ref(), ctx.now)),
+            // Never shown as unmarked: no reminder, and a warning instead.
+            Err(error) if is_unreadable_row(&error) => {
+                report.meta.warn(format!(
+                    "no policy reminder for {repo}: its policy mark cannot be read ({error:#})"
+                ));
+                report.meta.partial = true;
+            }
+            Err(error) => return Err(error),
+        }
     }
     report.human = if statuses.is_empty() {
         vec!["No issue marks.".into()]
@@ -716,7 +890,13 @@ fn marks(
     Ok(report)
 }
 
-fn inbox(ctx: &mut Context<'_>, repos: &[RepoName], limit: u32) -> Result<Report> {
+fn inbox(
+    ctx: &mut Context<'_>,
+    repos: &[RepoName],
+    limit: u32,
+    spread: bool,
+    lang: Option<&str>,
+) -> Result<Report> {
     let services = ctx.services()?;
     let pipeline = Pipeline::new(
         services.gateway.clone(),
@@ -727,6 +907,8 @@ fn inbox(ctx: &mut Context<'_>, repos: &[RepoName], limit: u32) -> Result<Report
         repos: repos.to_vec(),
         limit,
         agent: ctx.cli.agent.clone(),
+        spread,
+        language: lang.map(str::to_owned),
     })?;
 
     let counts = result.counts;
@@ -769,6 +951,23 @@ fn inbox(ctx: &mut Context<'_>, repos: &[RepoName], limit: u32) -> Result<Report
         .also_records("changed");
     for reminder in result.reminders {
         report.meta.remind(reminder);
+    }
+    for warning in result.warnings {
+        report.meta.warn(warning);
+        report.meta.partial = true;
+    }
+    // A null `body_excerpt` on these rows means "never indexed", not "blank".
+    for missing in &result.excerpts_not_indexed {
+        let (issues, have, them) = if missing.issues == 1 {
+            ("1 open issue".to_owned(), "has", "it")
+        } else {
+            (format!("{} open issues", missing.issues), "have", "them")
+        };
+        report.meta.warn(format!(
+            "{issues} of {repo} {have} no indexed body; `contrib-scout sync --full {repo}` \
+             re-lists {them} (about 1 request per 100 open issues and PRs)",
+            repo = missing.repo
+        ));
     }
     copy_metrics(&mut report, &services);
     Ok(report)

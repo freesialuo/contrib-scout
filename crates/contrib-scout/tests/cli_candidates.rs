@@ -398,3 +398,73 @@ fn candidates_count_assigned_issues_without_listing_them() {
     let none = stdout(&fixture.run(&["candidates", "--label", "missing"]));
     assert!(!none.contains("assigned"), "{none}");
 }
+
+#[test]
+fn candidates_leave_out_a_repository_whose_policy_mark_is_unreadable() {
+    let fixture = seeded("cand-bad-policy");
+    let now = Utc::now();
+    // An org mark that, readable, would forbid a/one's labels.
+    fixture
+        .store()
+        .put_mark(&PolicyMark {
+            target: "a".parse().unwrap(),
+            stance: Stance::Restricts,
+            scope: PolicyScope {
+                forbidden_labels: vec!["good-first-issue".into()],
+                ..PolicyScope::default()
+            },
+            requirements: Vec::new(),
+            evidence: vec![Evidence {
+                path: "CONTRIBUTING.md".into(),
+                lines: None,
+                url: "https://github.com/a/.github/blob/abc/CONTRIBUTING.md".into(),
+                excerpt: "No AI on good first issues.".into(),
+            }],
+            note: "no AI on good first issues".into(),
+            marked_by: "agent-a".parse().unwrap(),
+            marked_at: now,
+            expires_at: now + TimeDelta::days(30),
+        })
+        .unwrap();
+    // As a newer version might have written it: unreadable here.
+    rusqlite::Connection::open(fixture.root.join("scout.db"))
+        .unwrap()
+        .execute(
+            "UPDATE policy_marks SET scope_json = '{\"forbidden_labels\":\"x\"}' WHERE target = 'a'",
+            [],
+        )
+        .unwrap();
+
+    for extra in [&[][..], &["--include-marked"][..]] {
+        let mut args = vec!["--json", "candidates", "--include-claimed"];
+        args.extend_from_slice(extra);
+        let envelope = envelope(&fixture.run(&args));
+        // Fail closed: a/one is neither listed nor shown as unmarked.
+        assert_eq!(listed(&envelope), ["b/two#4"], "{extra:?}: {envelope}");
+        assert_eq!(
+            envelope["data"]["excluded_forbidden_label"], 0,
+            "{envelope}"
+        );
+        assert_eq!(envelope["meta"]["partial"], true, "{envelope}");
+        let warnings: Vec<&str> = envelope["meta"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w.as_str().unwrap())
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0]
+                .starts_with("left out every issue of a/one: its policy mark cannot be read"),
+            "{warnings:?}"
+        );
+        for reminder in envelope["meta"]["reminders"].as_array().unwrap() {
+            assert_ne!(reminder["repo"], "a/one", "{reminder}");
+        }
+    }
+    // Scoped to the healthy repository: nothing to warn about.
+    let scoped = envelope(&fixture.run(&["--json", "candidates", "--repo", "b/two"]));
+    assert_eq!(listed(&scoped), ["b/two#4"]);
+    assert_eq!(scoped["meta"]["warnings"], json!([]));
+    assert_eq!(scoped["meta"]["partial"], false);
+}

@@ -55,10 +55,10 @@ use crate::config::Config;
 use crate::error::{Result, ScoutError};
 use crate::freshness::Freshness;
 use crate::gateway::Gateway;
-use crate::index::{GitHubIndexer, IssueIndexer};
+use crate::index::{GitHubIndexer, IssueIndexer, SyncSkip};
 use crate::models::{
-    normalize_label, AgentId, Claim, ClaimStatus, IssueRow, ParseError, PolicyMark, Reminder,
-    RepoActivity, RepoName, RepoProfile, Stance,
+    normalize_label, AgentId, Claim, ClaimStatus, IssueRef, IssueRow, ParseError, PolicyMark,
+    Reminder, RepoActivity, RepoName, RepoProfile, Stance,
 };
 use crate::policy::reminders::reminder_for;
 use crate::profile::{GitHubProfiler, RepoProfiler};
@@ -243,6 +243,11 @@ pub struct Candidate {
     /// body is empty or the index row predates excerpts.
     #[serde(default)]
     pub body_excerpt: Option<String>,
+    /// Whether the index row reflects the issue body
+    /// ([`IndexedIssue::body_indexed`]): `false` for rows indexed before
+    /// excerpts existed, so a null `body_excerpt` means "not indexed", not "blank".
+    #[serde(default)]
+    pub body_indexed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -363,6 +368,11 @@ pub struct CandidatesReport {
     /// One reminder per repository in the output or excluded by a mark.
     #[serde(default)]
     pub reminders: Vec<Reminder>,
+    /// One line per repository left out because its policy mark cannot be
+    /// read (fail closed: never shown as unmarked). For `meta.warnings`,
+    /// with `meta.partial`; not part of `data`.
+    #[serde(skip)]
+    pub warnings: Vec<String>,
 }
 
 /// `issue inbox` arguments; local data only, zero requests.
@@ -376,6 +386,69 @@ pub struct InboxQuery {
     /// The calling agent, as in [`CandidateQuery::agent`].
     #[serde(default)]
     pub agent: Option<AgentId>,
+    /// Order `new` and `changed` by [`spread_key`] of the agent and the issue
+    /// instead of newest first, so agents reading the same inbox start from
+    /// different issues. Needs `agent`.
+    #[serde(default)]
+    pub spread: bool,
+    /// Only issues of repositories whose cached profile has this primary
+    /// language (case-insensitive), as `candidates --lang`.
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+/// How `issue inbox` ordered `new` and `changed`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxOrder {
+    /// `new` by `created_at`, `changed` by `updated_at`, newest first.
+    #[default]
+    Newest,
+    /// By [`spread_key`] of the calling agent and the issue (`--spread`).
+    AgentHash,
+}
+
+/// Open issues of one repository listed by the inbox whose index row has no
+/// body ([`Candidate::body_indexed`] false).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExcerptsNotIndexed {
+    pub repo: RepoName,
+    /// How many of its `new` and `changed` issues (before `limit`).
+    pub issues: u32,
+}
+
+/// FNV-1a 64 of `bytes`, with the published offset basis and prime: fixed
+/// here so the `--spread` order never changes across versions.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    bytes.iter().fold(OFFSET_BASIS, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(PRIME)
+    })
+}
+
+/// MurmurHash3's 64-bit finalizer (fixed constants). FNV-1a alone barely
+/// mixes its last bytes, so refs that differ only in their last digits would
+/// sort in nearly the same order for many agent ids.
+fn fmix64(mut hash: u64) -> u64 {
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    hash ^ (hash >> 33)
+}
+
+/// The `issue inbox --spread` sort key: FNV-1a 64 of the ASCII-lower-cased
+/// agent id, a newline, and the ASCII-lower-cased `owner/repo#N`, through a
+/// fixed finalizer. Stable for a given agent and issue across versions;
+/// different agents get unrelated orders.
+pub fn spread_key(agent: &AgentId, issue: &IssueRef) -> u64 {
+    let text = format!(
+        "{}\n{}",
+        agent.as_str().to_ascii_lowercase(),
+        issue.to_string().to_ascii_lowercase()
+    );
+    fmix64(fnv1a64(text.as_bytes()))
 }
 
 /// How many in-scope issues have each triage (before `limit`).
@@ -406,6 +479,17 @@ pub struct InboxReport {
     /// One reminder per repository listed or excluded by a policy mark.
     #[serde(default)]
     pub reminders: Vec<Reminder>,
+    /// The order of `new` and `changed`.
+    #[serde(default)]
+    pub order: InboxOrder,
+    /// Per repository, the `new` and `changed` issues whose index row has no
+    /// body (indexed before excerpts existed), so their `body_excerpt` is
+    /// null without meaning a blank body. Empty when every row has one.
+    #[serde(default)]
+    pub excerpts_not_indexed: Vec<ExcerptsNotIndexed>,
+    /// As [`CandidatesReport::warnings`]; not part of `data`.
+    #[serde(skip)]
+    pub warnings: Vec<String>,
 }
 
 pub trait Discovery {
@@ -525,6 +609,15 @@ fn stops_run(error: &anyhow::Error) -> bool {
 
 fn is_not_found(error: &anyhow::Error) -> bool {
     matches!(ScoutError::find(error), Some(ScoutError::NotFound { .. }))
+}
+
+/// `--offline` found nothing cached for the request (the gateway's offline
+/// miss), as opposed to a cached 404, which is a recorded answer.
+fn is_offline_cache_miss(error: &anyhow::Error) -> bool {
+    matches!(
+        ScoutError::find(error),
+        Some(ScoutError::NotFound { what }) if what.ends_with("(offline)")
+    )
 }
 
 const BEGINNER_LABELS: &[&str] = &[
@@ -686,7 +779,10 @@ fn make_candidate(
     now: DateTime<Utc>,
 ) -> Candidate {
     let IndexedIssue {
-        row, body_excerpt, ..
+        row,
+        body_excerpt,
+        body_indexed,
+        ..
     } = indexed;
     let (repo_points, mut reasons) = profile.map_or((0.0, Vec::new()), |p| repo_score(p, now));
     let (issue_points, issue_reasons) = issue_score(&row, now);
@@ -704,6 +800,7 @@ fn make_candidate(
         claim: None,
         forbidden_label: None,
         body_excerpt,
+        body_indexed,
     }
 }
 
@@ -716,6 +813,14 @@ fn forbidden_label(row: &IssueRow, mark: Option<&PolicyMark>) -> Option<String> 
         .iter()
         .find(|label| scope.forbids_label(label))
         .cloned()
+}
+
+/// The cached profile's primary language is `language` (case-insensitive);
+/// no profile or no language never matches.
+fn language_matches(profile: Option<&RepoProfile>, language: &str) -> bool {
+    profile
+        .and_then(|p| p.language.as_deref())
+        .is_some_and(|l| l.eq_ignore_ascii_case(language.trim()))
 }
 
 /// Every label in `wanted` is on the issue, compared case-insensitively.
@@ -778,11 +883,21 @@ impl Pipeline {
     pub fn inbox(&self, query: &InboxQuery) -> Result<InboxReport> {
         let now = Utc::now();
         let caller = query.agent.as_ref();
+        let spread_agent = match (query.spread, caller) {
+            (false, _) => None,
+            (true, Some(agent)) => Some(agent),
+            (true, None) => return Err(ScoutError::Usage(
+                "--spread orders the inbox by agent id; pass --agent ID or set CONTRIB_SCOUT_AGENT"
+                    .into(),
+            )
+            .into()),
+        };
         let LocalView {
             rows,
             issue_marks,
             claims,
             marks,
+            unreadable,
             profiles,
         } = local_view(&lock(&self.store), &query.repos, caller, now)?;
         let mut report = InboxReport {
@@ -794,8 +909,17 @@ impl Pipeline {
             excluded_forbidden_label: 0,
             excluded_claimed: 0,
             reminders: Vec::new(),
+            order: if spread_agent.is_some() {
+                InboxOrder::AgentHash
+            } else {
+                InboxOrder::Newest
+            },
+            excerpts_not_indexed: Vec::new(),
+            warnings: Vec::new(),
         };
         let mut remind: BTreeMap<String, RepoName> = BTreeMap::new();
+        let mut omitted = Omitted::default();
+        let mut not_indexed: BTreeMap<String, ExcerptsNotIndexed> = BTreeMap::new();
         for indexed in rows {
             if indexed.is_pull_request {
                 continue;
@@ -804,6 +928,15 @@ impl Pipeline {
             let profile = profiles.get(&repo.key());
             if profile.is_some_and(|p| p.archived || p.fork) {
                 continue;
+            }
+            // Before `--lang`, so the warning is never filtered away.
+            if omitted.check(&repo, &unreadable) {
+                continue;
+            }
+            if let Some(language) = query.language.as_deref() {
+                if !language_matches(profile, language) {
+                    continue;
+                }
             }
             if !indexed.row.assignees.is_empty() {
                 report.excluded_assigned += 1;
@@ -833,31 +966,57 @@ impl Pipeline {
                 status: claim.status.clone(),
                 pr_url: claim.pr_url.clone(),
             });
-            match candidate.triage {
+            let listed = match candidate.triage {
                 Some(Triage::New) => {
                     report.counts.new += 1;
-                    report.new.push(candidate);
+                    &mut report.new
                 }
                 Some(Triage::Changed) => {
                     report.counts.changed += 1;
-                    report.changed.push(candidate);
+                    &mut report.changed
                 }
-                Some(Triage::Shortlisted) => report.counts.shortlisted += 1,
-                Some(Triage::Skipped) | None => report.counts.skipped += 1,
+                Some(Triage::Shortlisted) => {
+                    report.counts.shortlisted += 1;
+                    continue;
+                }
+                Some(Triage::Skipped) | None => {
+                    report.counts.skipped += 1;
+                    continue;
+                }
+            };
+            if !candidate.body_indexed {
+                not_indexed
+                    .entry(repo.key())
+                    .or_insert_with(|| ExcerptsNotIndexed {
+                        repo: repo.clone(),
+                        issues: 0,
+                    })
+                    .issues += 1;
             }
+            listed.push(candidate);
         }
-        report.new.sort_by(|a, b| {
-            b.issue
-                .created_at
-                .cmp(&a.issue.created_at)
-                .then(a.issue.issue.cmp(&b.issue.issue))
-        });
-        report.changed.sort_by(|a, b| {
-            b.issue
-                .updated_at
-                .cmp(&a.issue.updated_at)
-                .then(a.issue.issue.cmp(&b.issue.issue))
-        });
+        if let Some(agent) = spread_agent {
+            for list in [&mut report.new, &mut report.changed] {
+                list.sort_by_cached_key(|c| {
+                    (spread_key(agent, &c.issue.issue), c.issue.issue.clone())
+                });
+            }
+        } else {
+            report.new.sort_by(|a, b| {
+                b.issue
+                    .created_at
+                    .cmp(&a.issue.created_at)
+                    .then(a.issue.issue.cmp(&b.issue.issue))
+            });
+            report.changed.sort_by(|a, b| {
+                b.issue
+                    .updated_at
+                    .cmp(&a.issue.updated_at)
+                    .then(a.issue.issue.cmp(&b.issue.issue))
+            });
+        }
+        report.excerpts_not_indexed = not_indexed.into_values().collect();
+        report.warnings = omitted.warnings;
         let limit = usize::try_from(query.limit.max(1)).unwrap_or(usize::MAX);
         report.new.truncate(limit);
         report.changed.truncate(limit);
@@ -882,6 +1041,9 @@ struct LocalView {
     claims: HashMap<String, Claim>,
     /// Effective policy marks by repository key.
     marks: HashMap<String, PolicyMark>,
+    /// Repositories whose effective policy mark cannot be read, by key, with
+    /// the reason; their issues are left out (fail closed).
+    unreadable: HashMap<String, String>,
     /// Cached profiles (with activity) by repository key.
     profiles: HashMap<String, RepoProfile>,
 }
@@ -919,11 +1081,23 @@ fn local_view(
         repos.entry(repo.key()).or_insert_with(|| repo.clone());
     }
     let repo_list: Vec<RepoName> = repos.values().cloned().collect();
-    let marks: HashMap<String, PolicyMark> = store
-        .effective_marks(&repo_list)?
-        .into_iter()
-        .map(|(repo, mark)| (repo.key(), mark))
-        .collect();
+    // One repository at a time, so one unreadable policy row (say, written
+    // by a newer version) leaves out that repository instead of failing the
+    // whole read. A database failure still fails.
+    let mut marks: HashMap<String, PolicyMark> = HashMap::new();
+    let mut unreadable: HashMap<String, String> = HashMap::new();
+    for repo in &repo_list {
+        match store.effective_mark(repo) {
+            Ok(Some(mark)) => {
+                marks.insert(repo.key(), mark);
+            }
+            Ok(None) => {}
+            Err(error) if is_unreadable_row(&error) => {
+                unreadable.insert(repo.key(), format!("{error:#}"));
+            }
+            Err(error) => return Err(error),
+        }
+    }
     let mut profiles: HashMap<String, RepoProfile> = HashMap::new();
     for repo in &repo_list {
         if let Some((cached, _)) = store.repo(repo)? {
@@ -937,8 +1111,50 @@ fn local_view(
         issue_marks,
         claims,
         marks,
+        unreadable,
         profiles,
     })
+}
+
+/// A stored row this version cannot parse (for example a policy mark written
+/// by a newer version), as opposed to a database failure, which must still
+/// fail the command.
+pub fn is_unreadable_row(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .all(|cause| match cause.downcast_ref::<rusqlite::Error>() {
+            None => true,
+            Some(sql) => matches!(
+                sql,
+                rusqlite::Error::InvalidColumnType(..)
+                    | rusqlite::Error::FromSqlConversionFailure(..)
+                    | rusqlite::Error::IntegralValueOutOfRange(..)
+            ),
+        })
+}
+
+/// Repositories `candidates` or the inbox left out because their policy mark
+/// cannot be read, with one warning each.
+#[derive(Default)]
+struct Omitted {
+    seen: HashSet<String>,
+    warnings: Vec<String>,
+}
+
+impl Omitted {
+    /// Whether `repo`'s issues must be left out; warns the first time.
+    fn check(&mut self, repo: &RepoName, unreadable: &HashMap<String, String>) -> bool {
+        let Some(error) = unreadable.get(&repo.key()) else {
+            return false;
+        };
+        if self.seen.insert(repo.key()) {
+            self.warnings.push(format!(
+                "left out every issue of {repo}: its policy mark cannot be read ({error}); \
+                 it is not shown as unmarked. `contrib-scout policy show {repo}` names the row"
+            ));
+        }
+        true
+    }
 }
 
 /// Mutable state of one discover run.
@@ -1059,6 +1275,9 @@ impl Discovery for Pipeline {
             .collect();
         let limit = usize::try_from(query.limit.max(1)).unwrap_or(usize::MAX);
         let mut limited_empty: HashSet<String> = HashSet::new();
+        // `--offline` with nothing cached to judge by: not checked, as under
+        // a request limit, rather than excluded.
+        let mut offline_unchecked: HashSet<String> = HashSet::new();
 
         for repo in &repos {
             if run.report.repos.len() >= limit || run.stopped {
@@ -1077,6 +1296,10 @@ impl Discovery for Pipeline {
             // Stage 3: metadata.
             let mut profile = match self.profiler.profile(repo, mode) {
                 Ok(profile) => profile,
+                Err(error) if mode == Freshness::Offline && is_offline_cache_miss(&error) => {
+                    offline_unchecked.insert(repo.key());
+                    continue;
+                }
                 Err(error) => {
                     if !run.failed(repo, Stage::Metadata, &error) {
                         run.exclude(repo, Stage::Metadata, format!("{error:#}"));
@@ -1119,9 +1342,14 @@ impl Discovery for Pipeline {
             // A repository whose sync hit a request limit and has no
             // qualifying indexed issue was not checked rather than empty.
             let mut limited = false;
+            let mut never_indexed_offline = false;
             match self.indexer.sync(repo, mode) {
                 Ok(sync) => {
                     limited = sync.limit_reached;
+                    // No completed first pass: an interrupted one sets the
+                    // watermark but not `last_full_at`.
+                    never_indexed_offline = sync.skipped == Some(SyncSkip::Offline)
+                        && lock(&self.store).sync_state(repo)?.last_full_at.is_none();
                     if sync.stale() && sync.warnings.is_empty() {
                         run.warn(format!("issue index of {repo} was not fully refreshed"));
                     }
@@ -1173,6 +1401,10 @@ impl Discovery for Pipeline {
                 limited_empty.insert(repo.key());
                 continue;
             }
+            if candidates.is_empty() && never_indexed_offline {
+                offline_unchecked.insert(repo.key());
+                continue;
+            }
             if candidates.is_empty() {
                 let reason = match (forbidden_here, skipped_here) {
                     (0, 0) => format!(
@@ -1216,10 +1448,18 @@ impl Discovery for Pipeline {
             .iter()
             .filter(|repo| {
                 limited_empty.contains(&repo.key())
+                    || offline_unchecked.contains(&repo.key())
                     || (run.stopped && !evaluated.contains(&repo.key()))
             })
             .cloned()
             .collect();
+        if !offline_unchecked.is_empty() {
+            run.warn(format!(
+                "{} repositories were not checked: --offline, and their metadata or issue \
+                 index is not cached (see unchecked); run without --offline to check them",
+                offline_unchecked.len()
+            ));
+        }
         run.report.repos.sort_by(|a, b| b.score.total_cmp(&a.score));
         Ok(run.report)
     }
@@ -1355,6 +1595,7 @@ pub fn local_candidates(
         issue_marks,
         claims,
         marks,
+        unreadable,
         profiles,
     } = local_view(store, &query.repos, caller, now)?;
 
@@ -1366,8 +1607,10 @@ pub fn local_candidates(
         excluded_forbidden_label: 0,
         excluded_claimed: 0,
         reminders: Vec::new(),
+        warnings: Vec::new(),
     };
     let mut remind: BTreeMap<String, RepoName> = BTreeMap::new();
+    let mut omitted = Omitted::default();
     for indexed in rows {
         if indexed.is_pull_request || !has_all_labels(&indexed.row, &query.labels) {
             continue;
@@ -1377,11 +1620,12 @@ pub fn local_candidates(
         if profile.is_some_and(|p| p.archived || p.fork) {
             continue;
         }
+        // Before `--lang`, so the warning is never filtered away.
+        if omitted.check(&repo, &unreadable) {
+            continue;
+        }
         if let Some(language) = query.language.as_deref() {
-            let matches = profile
-                .and_then(|p| p.language.as_deref())
-                .is_some_and(|l| l.eq_ignore_ascii_case(language.trim()));
-            if !matches {
+            if !language_matches(profile, language) {
                 continue;
             }
         }
@@ -1449,5 +1693,6 @@ pub fn local_candidates(
         .values()
         .map(|repo| reminder_for(repo, marks.get(&repo.key()), now))
         .collect();
+    report.warnings = omitted.warnings;
     Ok(report)
 }
