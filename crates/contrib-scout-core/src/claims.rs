@@ -161,7 +161,8 @@ fn not_held(issue: &IssueRef, agent: &AgentId) -> anyhow::Error {
 ///
 /// Requires `https`, the host issues live on (`github.com`, or `www.github.com`
 /// as issue refs accept; no credentials or port) and a `/{owner}/{repo}/pull/{N}` path with a valid owner, repository
-/// and positive number. Anything after the number (`/files`, a query, a
+/// and positive number no greater than `i64::MAX` (the store's integer
+/// range, as for issue numbers). Anything after the number (`/files`, a query, a
 /// fragment) is dropped, so a URL copied from the browser works. The PR may be
 /// in any repository: it normally lives in the issue's (forks open PRs
 /// against upstream), but fixes from another repository are legitimate, and
@@ -195,9 +196,19 @@ pub fn canonical_pr_url(input: &str) -> Result<String> {
         return Err(invalid("expected /owner/repo/pull/N"));
     };
     let repo = RepoName::new(owner, name).map_err(|e| invalid(&e.reason))?;
+    let digits = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
     let number = match number.parse::<u64>() {
-        Ok(n) if n > 0 && number.bytes().all(|b| b.is_ascii_digit()) => n,
+        Ok(n) if n > 0 && digits => n,
+        // All digits but past u64: as out of range as past i64 below.
+        Err(_) if digits => u64::MAX,
         _ => return Err(invalid("the PR number must be a positive integer")),
     };
+    // The store's integer range, as for issue numbers.
+    if i64::try_from(number).is_err() {
+        return Err(invalid(&format!(
+            "the PR number must be at most {}",
+            i64::MAX
+        )));
+    }
     Ok(format!("https://github.com/{repo}/pull/{number}"))
 }

@@ -165,6 +165,119 @@ fn policy_list_shows_repo_and_org_marks_sorted_by_target() {
     assert_eq!(stdout(&output).lines().count(), 4);
 }
 
+/// One `policy_marks` row this version cannot read (damaged, or written by a
+/// newer version) no longer fails `policy list`: the readable marks are
+/// listed, the unreadable one is named in a warning, and the result is
+/// partial. A gate on that repository still fails closed.
+#[test]
+fn policy_list_skips_an_unreadable_mark_and_gates_still_fail_closed() {
+    let fixture = Fixture::new("policy-list-unreadable");
+    // Any request would go to a missing `gh` and fail.
+    fs::write(
+        fixture.root.join("config.toml"),
+        "gh_path = '/nonexistent/contrib-scout-test/gh'\n",
+    )
+    .unwrap();
+    fixture.set("acme/widget", "allows", "Fine");
+    fixture.set("bad/repo", "bans", "Broken later");
+    fixture.set("zeta", "restricts", "Org rules");
+    rusqlite::Connection::open(fixture.db())
+        .unwrap()
+        .execute(
+            "UPDATE policy_marks SET scope_json = 'not json' WHERE target = 'bad/repo'",
+            [],
+        )
+        .unwrap();
+
+    let envelope = fixture.json(&["--offline", "policy", "list"]);
+    assert_eq!(targets(&envelope), ["acme/widget", "zeta"], "{envelope}");
+    assert_eq!(envelope["meta"]["partial"], true, "{envelope}");
+    let warnings = envelope["meta"]["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{envelope}");
+    let warning = warnings[0].as_str().unwrap();
+    assert!(
+        warning.starts_with("the policy mark on bad/repo cannot be read, so it is not listed (stored policy mark bad/repo scope")
+            && warning.contains("contrib-scout policy set bad/repo"),
+        "{warning}"
+    );
+    // Filters apply to the readable marks only.
+    let bans = fixture.json(&["--offline", "policy", "list", "--stance", "bans"]);
+    assert_eq!(bans["data"], json!([]), "{bans}");
+    assert_eq!(bans["meta"]["warnings"].as_array().unwrap().len(), 1);
+    let output = fixture.run(&["policy", "list"]);
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Partial results")
+            && stderr.contains("Warning: the policy mark on bad/repo"),
+        "{stderr}"
+    );
+
+    // Decisions read the mark strictly and fail closed: exit 1, no pass.
+    let gate = fixture.run(&["--json", "--agent", "a1", "gate", "start", "bad/repo#1"]);
+    assert_eq!(gate.status.code(), Some(1), "{gate:?}");
+    let envelope: Value = serde_json::from_str(stdout(&gate).trim()).unwrap();
+    assert_eq!(envelope["data"], Value::Null, "{envelope}");
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("stored policy mark bad/repo scope"),
+        "{envelope}"
+    );
+}
+
+/// A skipped row whose target `policy set` cannot name (not text, or not a
+/// repository or organization) is reported without suggesting that command.
+#[test]
+fn policy_list_names_no_set_command_for_an_unreadable_target() {
+    let fixture = Fixture::new("policy-list-unreadable-target");
+    fixture.set("acme/widget", "allows", "Fine");
+    fixture.set("odd/blob", "bans", "Target becomes a blob");
+    fixture.set("odd/text", "bans", "Target becomes free text");
+    let db = rusqlite::Connection::open(fixture.db()).unwrap();
+    db.execute(
+        "UPDATE policy_marks SET target = X'FF' WHERE target = 'odd/blob'",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE policy_marks SET target = 'not a target' WHERE target = 'odd/text'",
+        [],
+    )
+    .unwrap();
+
+    let envelope = fixture.json(&["--offline", "policy", "list"]);
+    assert_eq!(targets(&envelope), ["acme/widget"], "{envelope}");
+    assert_eq!(envelope["meta"]["partial"], true, "{envelope}");
+    let warnings: Vec<&str> = envelope["meta"]["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w.as_str().unwrap())
+        .collect();
+    assert_eq!(warnings.len(), 2, "{envelope}");
+    for warning in &warnings {
+        assert!(
+            !warning.contains("contrib-scout policy set")
+                && !warning.contains("(unreadable target)")
+                && warning.ends_with("; `policy set` cannot name that target to record it again"),
+            "{warning}"
+        );
+    }
+    assert!(
+        warnings.iter().any(|w| w
+            .starts_with("a policy mark whose stored target \"not a target\" is not a repository or organization cannot be read, so it is not listed (")),
+        "{warnings:#?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.starts_with(
+            "a policy mark whose stored target is not text cannot be read, so it is not listed ("
+        )),
+        "{warnings:#?}"
+    );
+}
+
 #[test]
 fn policy_list_filters_by_stance() {
     let fixture = Fixture::new("policy-list-stance");
@@ -201,9 +314,17 @@ fn policy_list_due_matches_policy_due() {
     let fixture = Fixture::new("policy-list-due");
     let output = fixture.run(&["config", "set", "mark_ttl_bans", "0s"]);
     assert!(output.status.success(), "{output:?}");
-    fixture.set("old/repo", "bans", "Expired \u{1b}[31mred\u{1b}[0m note");
+    fixture.set("old/repo", "bans", "Expired red note");
     fixture.set("new/repo", "allows", "Still fresh");
     fixture.set("acme", "bans", "Org expired");
+    // A note stored before notes were limited to one line of text.
+    rusqlite::Connection::open(fixture.db())
+        .unwrap()
+        .execute(
+            "UPDATE policy_marks SET note = ?1 WHERE target = 'old/repo'",
+            ["Expired \u{1b}[31mred\u{1b}[0m note\n- [x] forged line"],
+        )
+        .unwrap();
 
     let all = fixture.json(&["--offline", "policy", "list"]);
     let flags: Vec<(String, bool)> = all["data"]
@@ -251,10 +372,13 @@ fn policy_list_due_matches_policy_due() {
     assert_eq!(classic["meta"]["reminders"][0]["repo"], "old/repo");
     assert_eq!(classic["meta"]["reminders"][0]["review_due"], true);
 
-    // Human lines are sanitised like every other human line.
+    // Human lines are sanitised like every other human line, and a stored
+    // line break is folded: the note cannot start a line of its own.
     let human = fixture.human(&["policy", "list", "--due"]);
     assert!(!human.contains('\u{1b}'), "{human:?}");
     assert!(human.contains("red"), "{human}");
+    assert!(human.contains("note - [x] forged line"), "{human}");
+    assert!(!human.lines().any(|l| l.starts_with("- [x]")), "{human}");
     assert!(human.contains("(now)"), "{human}");
     assert!(human.contains("2 mark(s)."), "{human}");
 }
@@ -359,7 +483,13 @@ fn policy_set_warns_about_shadowed_rules_unmatched_labels_and_contradictions() {
         "--require",
         "disclose_in_pr",
     ]);
-    assert_eq!(org["meta"]["warnings"], json!([]), "{org}");
+    // Nothing of acme is indexed yet: the labels cannot be checked, and the
+    // notice says so (rather than staying silent).
+    assert_eq!(
+        org["meta"]["warnings"],
+        json!(["cannot check --forbid-label: no indexed issues of acme's repositories; run `contrib-scout sync acme/REPO` for the repositories it covers (a later `policy set` checks the labels against them)"]),
+        "{org}"
+    );
     let now = Utc::now();
     Store::open(fixture.db())
         .unwrap()

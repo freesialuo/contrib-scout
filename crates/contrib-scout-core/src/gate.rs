@@ -727,6 +727,12 @@ pub fn evaluate(
         (Vec::new(), Vec::new())
     };
     let verdict = verdict_for(&findings);
+    // Every check above read the whole comments. The report carries each
+    // body cut to `MAX_GATE_COMMENT_CHARS` (its URL and `issue show` have
+    // the rest), so one long bot comment cannot swamp the reader.
+    for comment in &mut detail.comments {
+        comment.truncate_body();
+    }
     GateReport {
         kind,
         issue: issue.clone(),

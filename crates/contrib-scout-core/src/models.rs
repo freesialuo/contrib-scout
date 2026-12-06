@@ -40,15 +40,98 @@ impl std::error::Error for ParseError {}
 /// in characters after trimming. Notes already stored are never re-checked.
 pub const MAX_NOTE_CHARS: usize = 2000;
 
-/// The usage message for a note being written that is longer than
-/// [`MAX_NOTE_CHARS`]; `None` when it fits.
-pub fn note_too_long(note: &str) -> Option<String> {
-    let chars = note.trim().chars().count();
-    (chars > MAX_NOTE_CHARS).then(|| {
-        format!(
+/// The usage message for a note being written that cannot be stored; `None`
+/// when it can. A note is one line of visible text, so after trimming it
+/// must:
+/// - have at most [`MAX_NOTE_CHARS`] characters;
+/// - hold no control character (a newline, carriage return or tab among
+///   them), no line or paragraph separator (U+2028, U+2029) and no
+///   bidirectional embedding, override or isolate (U+202A to U+202E,
+///   U+2066 to U+2069), which can make printed text read out of order;
+/// - keep at least one visible character once whitespace and invisible
+///   characters (zero-width spaces and joiners, format and filler
+///   characters, combining marks with nothing to combine with) are set
+///   aside.
+///
+/// An empty note passes: each caller has its own "a note is required" check.
+/// Notes already stored are never re-checked.
+pub fn note_problem(note: &str) -> Option<String> {
+    let note = note.trim();
+    let chars = note.chars().count();
+    if chars > MAX_NOTE_CHARS {
+        return Some(format!(
             "the note has {chars} characters, more than the limit of {MAX_NOTE_CHARS}; write one precise sentence"
+        ));
+    }
+    if let Some(c) = note
+        .chars()
+        .find(|&c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') || is_bidi_control(c))
+    {
+        let what = match c {
+            '\n' => "a line break",
+            '\r' => "a carriage return",
+            '\t' => "a tab",
+            '\u{2028}' => "a line separator",
+            '\u{2029}' => "a paragraph separator",
+            c if is_bidi_control(c) => "a bidirectional control character",
+            _ => "a control character",
+        };
+        return Some(format!(
+            "the note contains {what} (U+{:04X}); a note is one line of text: replace line breaks and tabs with spaces",
+            u32::from(c)
+        ));
+    }
+    if !note.is_empty() && !note.chars().any(|c| !is_invisible(c)) {
+        return Some(
+            "the note has no visible character (only spaces or invisible characters); write one precise sentence".into(),
+        );
+    }
+    None
+}
+
+/// [`note_problem`], under its original name: the length limit was its
+/// first check. Every note write path goes through one of the two.
+pub fn note_too_long(note: &str) -> Option<String> {
+    note_problem(note)
+}
+
+/// A bidirectional embedding, override or isolate: U+202A to U+202E, U+2066
+/// to U+2069.
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Whitespace, or a character that renders as nothing on its own: zero-width
+/// spaces, joiners and marks, format controls, combining marks, variation
+/// selectors, interlinear annotation controls, fillers and tags.
+fn is_invisible(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{0300}'..='\u{036F}'
+                | '\u{061C}'
+                | '\u{115F}'
+                | '\u{1160}'
+                | '\u{17B4}'
+                | '\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{1AB0}'..='\u{1AFF}'
+                | '\u{1DC0}'..='\u{1DFF}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{20D0}'..='\u{20FF}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FE20}'..='\u{FE2F}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E007F}'
+                | '\u{E0100}'..='\u{E01EF}'
         )
-    })
 }
 
 /// Defines a string-valued enum with a forward-compatible `Unknown(String)`
@@ -997,6 +1080,37 @@ pub struct IssueComment {
     pub body: String,
     pub created_at: DateTime<Utc>,
     pub url: String,
+    /// `body` was cut to its first [`MAX_GATE_COMMENT_CHARS`] characters
+    /// (gate reports only; `url` and `issue show` have the whole comment).
+    /// Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub body_truncated: bool,
+    /// The length of the whole body in characters, when `body` was cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_chars: Option<u64>,
+}
+
+/// The longest comment body a gate report carries, in characters.
+pub const MAX_GATE_COMMENT_CHARS: usize = 4000;
+
+impl IssueComment {
+    /// Cuts `body` to [`MAX_GATE_COMMENT_CHARS`] characters, recording the
+    /// cut in `body_truncated` and the whole length in `body_chars`. A body
+    /// that fits is left alone.
+    pub fn truncate_body(&mut self) {
+        let chars = self.body.chars().count();
+        if chars <= MAX_GATE_COMMENT_CHARS {
+            return;
+        }
+        let end = self
+            .body
+            .char_indices()
+            .nth(MAX_GATE_COMMENT_CHARS)
+            .map_or(self.body.len(), |(at, _)| at);
+        self.body.truncate(end);
+        self.body_truncated = true;
+        self.body_chars = Some(chars as u64);
+    }
 }
 
 /// A PR linked to an issue through timeline `cross-referenced` / `connected` events.
@@ -1240,7 +1354,9 @@ pub struct GateObservation {
 /// not from the CLI's summary (§8).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct GateRaw {
-    /// Body, the last `gate_comments` comments verbatim, and timeline-linked PRs.
+    /// Body, the last `gate_comments` comments (each body cut to
+    /// [`MAX_GATE_COMMENT_CHARS`] characters, flagged `body_truncated`), and
+    /// timeline-linked PRs.
     pub issue: Option<IssueDetail>,
     pub repo: Option<RepoProfile>,
     /// The effective policy mark: note, scope, requirements, evidence excerpts and pinned URLs.

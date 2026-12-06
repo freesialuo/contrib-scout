@@ -2,7 +2,7 @@
 
 use super::discover::{candidate_line, copy_metrics};
 use super::Context;
-use crate::render::Report;
+use crate::render::{one_line, Report};
 use anyhow::Result;
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use clap::Subcommand;
@@ -429,7 +429,7 @@ impl LocalContext {
                 if let Some(reason) = &mark.reason {
                     line.push_str(&format!(", {reason}"));
                 }
-                line.push_str(&format!(": \"{}\")", mark.note));
+                line.push_str(&format!(": \"{}\")", one_line(&mark.note)));
             }
             lines.push(line);
         }
@@ -567,7 +567,7 @@ fn mark(ctx: &mut Context<'_>, new: NewIssueMark) -> Result<Report> {
     if let Some(reason) = &mark.reason {
         line.push_str(&format!(" ({reason})"));
     }
-    line.push_str(&format!(": {}", mark.note));
+    line.push_str(&format!(": {}", one_line(&mark.note)));
     if let Some(expires_at) = mark.expires_at {
         line.push_str(&format!(
             " (until {})",
@@ -607,7 +607,7 @@ fn previous_summary(previous: &PreviousMark) -> String {
     if let Some(reason) = &previous.reason {
         text.push_str(&format!(" ({reason})"));
     }
-    text.push_str(&format!(": \"{}\"", previous.note));
+    text.push_str(&format!(": \"{}\"", one_line(&previous.note)));
     text
 }
 
@@ -982,7 +982,7 @@ fn mark_line(status: &IssueMarkStatus) -> String {
     }
     line.push_str(&format!(
         " — \"{}\" ({} by {})",
-        mark.note,
+        one_line(&mark.note),
         mark.marked_at.format("%Y-%m-%d"),
         mark.marked_by
     ));

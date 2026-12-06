@@ -198,42 +198,57 @@ fn machine(output: &mut impl Write, report: &Report, data: &Value) -> anyhow::Re
 }
 
 /// Renders a failure and returns its exit code. In JSON modes the error
-/// envelope goes to stdout; the message (and its hint, if any) always goes
-/// to stderr. `gate` marks a failed live gate, whose hint never offers
-/// `--offline` ([`ErrorInfo::for_gate`]).
-pub fn write_error(error: &anyhow::Error, json: bool, gate: bool) -> u8 {
+/// envelope goes to stdout, with `meta` (the requests the invocation sent
+/// before failing, and the shared quota) and `as_of` set to now; the message
+/// (and its hint, if any) always goes to stderr, followed by the request
+/// count under `-v`. `gate` marks a failed live gate, whose hint never
+/// offers `--offline` ([`ErrorInfo::for_gate`]).
+pub fn write_error(error: &anyhow::Error, meta: Meta, cli: &Cli, gate: bool) -> u8 {
     let now = chrono::Utc::now();
     let mut info = ErrorInfo::from_error_at(error, now);
     if gate {
         info = info.for_gate(error);
     }
-    if json {
-        write_envelope(now, info.clone());
+    let verbose = (cli.verbose > 0).then_some((meta.requests, meta.served_304));
+    if cli.json || cli.ndjson {
+        write_envelope(now, meta, info.clone());
     }
     eprintln!("error: {}", clean(&info.message));
     if let Some(hint) = &info.hint {
         eprintln!("hint: {hint}");
     }
+    if let Some((requests, served_304)) = verbose {
+        eprintln!("Requests: {requests} ({served_304} unchanged)");
+    }
     info.exit_code
 }
 
 /// Writes only the error envelope to stdout, for callers that report the
-/// message on stderr themselves (clap's argument errors).
+/// message on stderr themselves (clap's argument errors: no request sent).
 pub fn write_error_envelope(error: &anyhow::Error) {
     let now = chrono::Utc::now();
-    write_envelope(now, ErrorInfo::from_error_at(error, now));
+    write_envelope(now, Meta::default(), ErrorInfo::from_error_at(error, now));
 }
 
-/// `data: null` plus `info`, as of `now` (as [`Envelope::failure`]).
-fn write_envelope(now: chrono::DateTime<chrono::Utc>, info: ErrorInfo) {
+/// `data: null` plus `info`, with `meta` as of `now` (as [`Envelope::failure`]).
+pub(crate) fn error_envelope(
+    now: chrono::DateTime<chrono::Utc>,
+    meta: Meta,
+    info: ErrorInfo,
+) -> Envelope<Value> {
     let meta = Meta {
         as_of: Some(now),
-        ..Meta::default()
+        ..meta
     };
-    let envelope = Envelope {
+    Envelope {
         error: Some(info),
         ..Envelope::new(meta, Value::Null)
-    };
+    }
+}
+
+/// Writes [`error_envelope`] to stdout as one line.
+fn write_envelope(now: chrono::DateTime<chrono::Utc>, meta: Meta, info: ErrorInfo) {
+    let envelope = error_envelope(now, meta, info);
     if let Ok(text) = serde_json::to_string(&envelope) {
         let mut stdout = io::stdout().lock();
         let _ = writeln!(stdout, "{text}");
@@ -245,7 +260,7 @@ fn write_envelope(now: chrono::DateTime<chrono::Utc>, info: ErrorInfo) {
 /// may quote repository text), so they get the same sanitising as every
 /// other human line; only our own highlight escape is added afterwards.
 fn reminder_line(reminder: &Reminder, color: bool) -> String {
-    let line = clean(&human_line(reminder));
+    let line = clean(&one_line(&human_line(reminder)));
     if color {
         format!("\x1b[1;33m{line}\x1b[0m")
     } else {
@@ -254,10 +269,27 @@ fn reminder_line(reminder: &Reminder, color: bool) -> String {
 }
 
 /// Strips control characters (except newline and tab) from untrusted text.
+/// Newlines are kept for the human lines that print multi-line text on
+/// purpose (an issue body); text meant to be one line goes through
+/// [`one_line`] first.
 pub fn clean(text: &str) -> String {
     text.chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
         .collect()
+}
+
+/// Folds every line break (CR LF, LF, CR, vertical tab, form feed, NEL,
+/// U+2028, U+2029) into one space, for human lines that must stay one line
+/// whatever stored text they quote: a note written before notes were
+/// limited to one line cannot start a line of its own (a forged checklist
+/// item, say).
+pub fn one_line(text: &str) -> String {
+    text.replace("\r\n", " ").replace(
+        [
+            '\n', '\r', '\u{0B}', '\u{0C}', '\u{85}', '\u{2028}', '\u{2029}',
+        ],
+        " ",
+    )
 }
 
 #[cfg(test)]
@@ -477,5 +509,21 @@ mod tests {
             .and_then(|rest| rest.strip_suffix("\x1b[0m"))
             .expect("highlighted");
         assert_eq!(inner, plain);
+    }
+
+    /// A note stored before notes were one line cannot start a line of its
+    /// own in a reminder: `clean` keeps newlines, so the line folds first.
+    #[test]
+    fn reminder_lines_fold_line_breaks() {
+        let reminder: Reminder = serde_json::from_value(serde_json::json!({
+            "kind": "marked",
+            "repo": "o/r",
+            "stance": "allows",
+            "note": "Fine.\n[ ] forged\r\nitem\u{2028}end",
+        }))
+        .unwrap();
+        let line = reminder_line(&reminder, false);
+        assert!(!line.contains(['\n', '\r', '\u{2028}']), "{line:?}");
+        assert!(line.contains("Fine. [ ] forged item end"), "{line:?}");
     }
 }

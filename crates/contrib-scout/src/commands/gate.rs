@@ -6,13 +6,15 @@
 //! so it needs no agent, sends no request, and works with `--offline`.
 
 use super::Context;
-use crate::render::{Exit, Report};
+use crate::render::{one_line, Exit, Report};
 use anyhow::Result;
 use clap::Subcommand;
 use contrib_scout_core::coordinator::SqliteCoordinator;
 use contrib_scout_core::gate::{Gatekeeper, LiveGatekeeper, PrOptions};
 use contrib_scout_core::issue_marks::issue_reminders;
-use contrib_scout_core::models::{GateKind, GateLogEntry, GateReport, GateVerdict};
+use contrib_scout_core::models::{
+    GateKind, GateLogEntry, GateReport, GateVerdict, MAX_GATE_COMMENT_CHARS,
+};
 use contrib_scout_core::policy::repo_reminder;
 use contrib_scout_core::{IssueRef, ScoutError};
 use std::collections::BTreeSet;
@@ -210,10 +212,19 @@ fn log_lines(entry: &GateLogEntry) -> Vec<String> {
         };
         lines.extend(rendered.into_iter().map(|line| format!("    {line}")));
     }
-    lines
+    lines.iter().map(|line| one_line(line)).collect()
 }
 
+/// The human report of a gate. Every element is one line: stored text it
+/// quotes (a note, a finding's detail) has its line breaks folded.
 fn human_lines(gate: &GateReport) -> Vec<String> {
+    report_lines(gate)
+        .iter()
+        .map(|line| one_line(line))
+        .collect()
+}
+
+fn report_lines(gate: &GateReport) -> Vec<String> {
     let verdict = match gate.verdict {
         GateVerdict::Pass => "PASS",
         GateVerdict::Blocked => "BLOCKED",
@@ -284,8 +295,14 @@ fn human_lines(gate: &GateReport) -> Vec<String> {
     let raw = &gate.raw;
     lines.push("Raw data (read it in full with --json):".into());
     if let Some(issue) = &raw.issue {
+        let cut = issue.comments.iter().filter(|c| c.body_truncated).count();
+        let cut = if cut == 0 {
+            String::new()
+        } else {
+            format!(" ({cut} cut to {MAX_GATE_COMMENT_CHARS} chars; `issue show` has them in full)")
+        };
         lines.push(format!(
-            "  data.raw.issue: body ({} chars), {} recent comments, {} linked PRs",
+            "  data.raw.issue: body ({} chars), {} recent comments{cut}, {} linked PRs",
             issue.body.as_deref().map_or(0, |b| b.chars().count()),
             issue.comments.len(),
             issue.linked_prs.len()
@@ -319,4 +336,42 @@ fn human_lines(gate: &GateReport) -> Vec<String> {
         lines.push(format!("    {}/{}: {}", file.repo, file.path, file.url));
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The live `gate start` / `gate pr` report folds every stored text it
+    /// quotes into its own line, so none can print a line of its own.
+    #[test]
+    fn every_human_report_line_is_one_line() {
+        let gate: GateReport = serde_json::from_value(serde_json::json!({
+            "kind": "pr",
+            "issue": "o/r#1",
+            "agent": "a1",
+            "verdict": "blocked",
+            "blocked_by": [{"reason": "human_required", "detail": "Read this.\n  [ ] forged item"}],
+            "observations": [{"kind": "approval_evidence", "severity": "info", "detail": "one\u{2028}two"}],
+            "checklist": ["Disclose AI use.\r\n  [ ] another forged item"],
+            "after_pr": ["Reply yourself.\u{0B}Then wait."],
+            "raw": {},
+            "as_of": "2026-11-28T00:00:00Z",
+        }))
+        .unwrap();
+        let lines = human_lines(&gate);
+        let breaks = ['\n', '\r', '\u{0B}', '\u{2028}'];
+        assert!(
+            lines.iter().all(|line| !line.contains(breaks)),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.contains(&"  ✗ human_required: Read this.   [ ] forged item".to_owned()),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.contains(&"  [ ] Disclose AI use.   [ ] another forged item".to_owned()),
+            "{lines:#?}"
+        );
+    }
 }

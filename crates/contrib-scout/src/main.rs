@@ -5,6 +5,7 @@ mod render;
 use clap::error::ErrorKind;
 use clap::Parser;
 use commands::gate::GateCommand;
+use contrib_scout_core::envelope::Meta;
 use contrib_scout_core::ScoutError;
 use std::{io, process::ExitCode};
 
@@ -18,9 +19,19 @@ fn main() -> ExitCode {
     match commands::run(&cli) {
         Ok(report) => match render::write(&report, &cli) {
             Ok(()) => ExitCode::from(report.exit.code()),
-            Err(error) => fail(&error, &cli),
+            Err(error) => {
+                // The command ran; only its output failed. Its request
+                // accounting still holds.
+                let meta = Meta {
+                    requests: report.meta.requests,
+                    served_304: report.meta.served_304,
+                    quota: report.meta.quota.clone(),
+                    ..Meta::default()
+                };
+                fail(&error, meta, &cli)
+            }
         },
-        Err(error) => fail(&error, &cli),
+        Err(failure) => fail(&failure.error, failure.meta, &cli),
     }
 }
 
@@ -57,7 +68,8 @@ fn parse_failure(error: clap::Error) -> ExitCode {
     ExitCode::from(2)
 }
 
-fn fail(error: &anyhow::Error, cli: &args::Cli) -> ExitCode {
+/// `meta`: the error envelope's request counts and quota.
+fn fail(error: &anyhow::Error, meta: Meta, cli: &args::Cli) -> ExitCode {
     if is_broken_pipe(error) {
         return ExitCode::SUCCESS;
     }
@@ -66,7 +78,7 @@ fn fail(error: &anyhow::Error, cli: &args::Cli) -> ExitCode {
         cli.command,
         args::Command::Gate(GateCommand::Start { .. } | GateCommand::Pr { .. })
     );
-    ExitCode::from(render::write_error(error, cli.json || cli.ndjson, gate))
+    ExitCode::from(render::write_error(error, meta, cli, gate))
 }
 
 /// The reader of stdout went away. JSON output is written through

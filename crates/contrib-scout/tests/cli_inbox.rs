@@ -1104,3 +1104,47 @@ fn inbox_lang_keeps_the_unreadable_policy_warning() {
         "{envelope}"
     );
 }
+
+#[test]
+fn a_stored_multi_line_note_prints_on_one_line() {
+    let fixture = Fixture::new("marks-multi-line-note");
+    let mut store = fixture.store();
+    let rows = [row("o/r#1", 2, 2)];
+    store.save_issues(&rows).unwrap();
+    mark(&mut store, &rows[0].0, IssueVerdict::Skip, false, None);
+    // A note written before notes were limited to one line.
+    rusqlite::Connection::open(fixture.root.join("scout.db"))
+        .unwrap()
+        .execute(
+            "UPDATE issue_marks SET note = 'line one\nline two\r\nline three' \
+             WHERE issue_ref = 'o/r#1'",
+            [],
+        )
+        .unwrap();
+    let listed = fixture.run(&["issue", "marks"]);
+    assert!(listed.status.success(), "{listed:?}");
+    let replaced = fixture.run(&[
+        "--agent",
+        "agent-a",
+        "issue",
+        "mark",
+        "o/r#1",
+        "--verdict",
+        "shortlist",
+        "--note",
+        "worth doing",
+    ]);
+    assert!(replaced.status.success(), "{replaced:?}");
+    for output in [&listed, &replaced] {
+        let text = format!(
+            "{}{}",
+            stdout(output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(text.contains("line one line two line three"), "{text}");
+        assert!(
+            !text.lines().any(|line| line.starts_with("line ")),
+            "{text}"
+        );
+    }
+}

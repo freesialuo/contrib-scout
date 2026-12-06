@@ -1,7 +1,7 @@
 //! `discover` (§7, §10). Step 4 owns this file.
 
 use super::Context;
-use crate::render::{Exit, Report};
+use crate::render::{one_line, Exit, Report};
 use anyhow::Result;
 use clap::Args;
 use contrib_scout_core::discover::{
@@ -45,7 +45,7 @@ pub(crate) fn candidate_line(candidate: &Candidate) -> String {
         line.push_str(&format!("  [{}]", row.labels.join(", ")));
     }
     if let Some(mark) = &candidate.mark {
-        line.push_str(&format!("  ({}: {})", mark.verdict, mark.note));
+        line.push_str(&format!("  ({}: {})", mark.verdict, one_line(&mark.note)));
         if mark.changed_since_mark {
             line.push_str(" [changed since mark]");
         }

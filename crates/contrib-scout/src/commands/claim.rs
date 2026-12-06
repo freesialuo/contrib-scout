@@ -141,7 +141,19 @@ pub fn run(ctx: &mut Context<'_>, command: &ClaimCommand) -> Result<Report> {
         (ClaimCommand::Submit { reference, pr_url }, Some(agent)) => {
             let claim = claims.submit(reference, &agent, pr_url)?;
             let human = vec![format!("Submitted: {}", claim_line(&claim))];
+            let other_repo = claim
+                .pr_url
+                .as_deref()
+                .and_then(pr_repo)
+                .filter(|repo| !repo.eq_ignore_ascii_case(&reference.repo.to_string()));
             let mut report = Report::new(json!({ "claim": claim })).human(human);
+            if let Some(repo) = other_repo {
+                // A fact, not a refusal: fixes from another repository are legitimate.
+                report.meta.warn(format!(
+                    "the PR is in {repo}, not in {}, the repository of {reference}; recorded as given (check that this is the PR you meant)",
+                    reference.repo
+                ));
+            }
             add_issue_reminders(&mut report, &store, reference, ctx)?;
             report
         }
@@ -149,6 +161,13 @@ pub fn run(ctx: &mut Context<'_>, command: &ClaimCommand) -> Result<Report> {
     };
     report.meta.as_of = Some(ctx.now);
     Ok(report)
+}
+
+/// `owner/repo` of a canonical PR URL (`https://github.com/{owner}/{repo}/pull/{N}`).
+fn pr_repo(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://github.com/")?;
+    let mut parts = rest.split('/');
+    Some(format!("{}/{}", parts.next()?, parts.next()?))
 }
 
 fn add_issue_reminders(

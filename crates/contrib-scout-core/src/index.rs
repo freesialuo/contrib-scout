@@ -1123,6 +1123,8 @@ fn parse_comment(value: &Value) -> Option<IssueComment> {
         body: value["body"].as_str().unwrap_or_default().to_owned(),
         created_at: parse_time(&value["created_at"])?,
         url: value["html_url"].as_str().unwrap_or_default().to_owned(),
+        body_truncated: false,
+        body_chars: None,
     })
 }
 

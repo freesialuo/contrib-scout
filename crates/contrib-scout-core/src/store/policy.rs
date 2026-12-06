@@ -34,6 +34,15 @@ pub struct CachedPolicyFile {
     pub fetched_at: DateTime<Utc>,
 }
 
+/// A `policy_marks` row [`Store::marks_tolerant`] skipped: its stored target
+/// key (`owner/repo` or `owner`; `None` when that column is not text) and
+/// why it could not be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadableMark {
+    pub target: Option<String>,
+    pub error: String,
+}
+
 /// `path` of the per-repository snapshot marker row in `policy_files`.
 pub const POLICY_SNAPSHOT_PATH: &str = "";
 
@@ -414,6 +423,37 @@ impl Store {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], mark_from_row)?;
         rows.map(|row| row?.into_mark()).collect()
+    }
+
+    /// [`Store::marks`] for listing: a row this version cannot read (a
+    /// damaged row, or one written by a newer version) is skipped and
+    /// reported instead of failing the whole list. Only for commands that
+    /// list marks; every decision (gates, candidates) reads with the strict
+    /// [`Store::marks`], [`Store::mark`] or [`Store::effective_mark`] and
+    /// fails closed.
+    pub fn marks_tolerant(&self) -> Result<(Vec<PolicyMark>, Vec<UnreadableMark>)> {
+        let sql = format!("SELECT {MARK_COLUMNS} FROM policy_marks ORDER BY target");
+        let mut stmt = self.conn.prepare(&sql)?;
+        // The target column on its own, so a row whose other columns cannot
+        // be read is still named.
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0), mark_from_row(row))))?;
+        let mut marks = Vec::new();
+        let mut skipped = Vec::new();
+        for row in rows {
+            let (target, read) = row?;
+            let target = target.ok();
+            match read
+                .map_err(anyhow::Error::from)
+                .and_then(MarkRow::into_mark)
+            {
+                Ok(mark) => marks.push(mark),
+                Err(error) => skipped.push(UnreadableMark {
+                    target,
+                    error: format!("{error:#}"),
+                }),
+            }
+        }
+        Ok((marks, skipped))
     }
 
     /// Effective marks for many repos at once (discovery's zero-request policy step, §7).

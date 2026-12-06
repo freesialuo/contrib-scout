@@ -744,6 +744,79 @@ fn assignment_to_the_viewer_and_comment_claims_are_reported_not_blocking() {
     assert_eq!(report.raw.issue.as_ref().unwrap().comments.len(), 2);
 }
 
+/// A gate report carries each comment body cut to 4000 characters, flagged
+/// with `body_truncated` and the whole length in `body_chars`; the claim
+/// heuristic still reads the whole body. Short comments are unchanged.
+#[test]
+fn long_comment_bodies_are_cut_in_the_report_after_every_check() {
+    use contrib_scout_core::models::MAX_GATE_COMMENT_CHARS;
+    assert_eq!(MAX_GATE_COMMENT_CHARS, 4000);
+    let h = harness();
+    put_mark(&h, |_| {});
+    // A 55 KB bot comment, with a claim phrase only past the cut.
+    let long = format!(
+        "{} I'd like to work on this, please assign me.",
+        "x".repeat(55_000)
+    );
+    let spec = Spec {
+        comments: vec![
+            comment(1, "bot", "NONE", &long),
+            comment(2, "carol", "NONE", "Same problem here."),
+        ],
+        ..Spec::default()
+    };
+    let report = start(&h, &spec, "a1");
+    assert_eq!(report.verdict, GateVerdict::Pass, "{:?}", report.blocked_by);
+    assert_eq!(kinds(&report), [ObservationKind::CommentClaim]);
+    assert_eq!(
+        report.observations[0].url.as_deref(),
+        Some("https://github.com/o/r/issues/7#issuecomment-1")
+    );
+
+    let comments = &report.raw.issue.as_ref().unwrap().comments;
+    let cut = &comments[0];
+    assert_eq!(cut.body, "x".repeat(4000));
+    assert!(cut.body_truncated);
+    assert_eq!(cut.body_chars, Some(long.chars().count() as u64));
+    let short = &comments[1];
+    assert_eq!(short.body, "Same problem here.");
+    assert!(!short.body_truncated);
+    assert_eq!(short.body_chars, None);
+
+    let json = serde_json::to_value(&report).unwrap();
+    let text = json.to_string();
+    assert!(text.len() < 10_000, "{} bytes", text.len());
+    let raw = &json["raw"]["issue"]["comments"];
+    assert_eq!(raw[0]["body_truncated"], true);
+    assert_eq!(raw[0]["body_chars"], 55_000 + 44);
+    // Omitted when nothing was cut, as `issue show` writes comments.
+    assert!(raw[1].get("body_truncated").is_none(), "{}", raw[1]);
+    assert!(raw[1].get("body_chars").is_none(), "{}", raw[1]);
+
+    // `issue show` reads the same comments (here from the cache this gate
+    // filled) verbatim: nothing is cut there.
+    use contrib_scout_core::index::GitHubIndexer;
+    let shown = GitHubIndexer::new(h.gateway.clone(), h.store.clone(), Config::default())
+        .fetch_issue(&issue_ref(), contrib_scout_core::Freshness::Offline)
+        .unwrap();
+    assert_eq!(shown.detail.comments[0].body, long);
+    assert!(!shown.detail.comments[0].body_truncated);
+
+    // The cut counts characters, not bytes, and never splits one.
+    let mut wide = cut.clone();
+    wide.body = "é".repeat(4001);
+    wide.truncate_body();
+    assert_eq!(wide.body, "é".repeat(4000));
+    assert_eq!(wide.body_chars, Some(4001));
+    let mut exact = cut.clone();
+    exact.body = "é".repeat(4000);
+    exact.body_truncated = false;
+    exact.body_chars = None;
+    exact.truncate_body();
+    assert_eq!(exact.body, "é".repeat(4000));
+    assert!(!exact.body_truncated);
+}
+
 #[test]
 fn pr_returns_full_policy_text_requirements_and_excludes_own_branch() {
     let h = harness();
