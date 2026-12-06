@@ -6,6 +6,8 @@
 //! `Live<T>` for GitHub data, so cached data cannot reach [`evaluate`].
 //!
 //! Request plan of one gate (one shared [`Gateway`]):
+//! 0. No request: a `bans` mark or another agent's live local claim blocks
+//!    at once (`policy_bans`, `claimed_by_other`), still logged.
 //! 1. `GET /user` (uncached) for the authenticated login: "assigned to me" and
 //!    "my own PR" detection. Never stored.
 //! 2. `GET /repos/{o}/{r}` (archived).
@@ -209,6 +211,31 @@ pub fn after_pr_obligations(mark: &PolicyMark) -> Vec<String> {
         _ => {}
     }
     lines
+}
+
+/// Whether `code: forbidden` blocks as `human_required` on its own: a `bans`
+/// stance already blocks with `policy_bans`, so it is not repeated.
+fn code_forbidden(mark: &PolicyMark) -> bool {
+    mark.scope.code == Restriction::Forbidden && mark.stance != Stance::Bans
+}
+
+/// Why `gate pr` blocks with `human_required` for this mark:
+/// [`PolicyMark::human_required_reasons`], without `code: forbidden` when a
+/// `bans` stance already blocks. `gate start` previews the same list as a
+/// `pr_requires_human` warning.
+pub fn pr_human_required_reasons(mark: &PolicyMark) -> Vec<&'static str> {
+    let code_forbidden = code_forbidden(mark);
+    mark.human_required_reasons()
+        .into_iter()
+        .filter(|r| *r != "code: forbidden" || code_forbidden)
+        .collect()
+}
+
+fn policy_bans(mark: &PolicyMark) -> GateFinding {
+    GateFinding {
+        reason: BlockReason::PolicyBans,
+        detail: format!("{} is marked bans: \"{}\"", mark.target, mark.note),
+    }
 }
 
 /// Mark values written by a newer version (`Unknown` stance, scope
@@ -549,10 +576,8 @@ pub fn evaluate(
         ),
         Some(mark) => {
             if mark.stance == Stance::Bans {
-                block(
-                    BlockReason::PolicyBans,
-                    format!("{} is marked bans: \"{}\"", mark.target, mark.note),
-                );
+                let finding = policy_bans(mark);
+                block(finding.reason, finding.detail);
             }
             let unknown = unknown_mark_values(mark);
             if !unknown.is_empty() {
@@ -626,15 +651,22 @@ pub fn evaluate(
             }
             // `code: forbidden` means an AI agent cannot do the work at all, so
             // it blocks `gate start` too (a `bans` stance already blocks).
-            let code_forbidden =
-                mark.scope.code == Restriction::Forbidden && mark.stance != Stance::Bans;
+            let at_pr = pr_human_required_reasons(mark);
+            if kind == GateKind::Start && !at_pr.is_empty() {
+                observations.push(observe(
+                    ObservationKind::PrRequiresHuman,
+                    ObservationSeverity::Warning,
+                    format!(
+                        "the mark on {} says {}; `gate pr` will block with human_required, so plan to hand the work to a human before the PR",
+                        mark.target,
+                        at_pr.join(", ")
+                    ),
+                    None,
+                ));
+            }
             let why: Vec<&str> = match kind {
-                GateKind::Pr => mark
-                    .human_required_reasons()
-                    .into_iter()
-                    .filter(|r| *r != "code: forbidden" || code_forbidden)
-                    .collect(),
-                GateKind::Start if code_forbidden => vec!["code: forbidden"],
+                GateKind::Pr => at_pr,
+                GateKind::Start if code_forbidden(mark) => vec!["code: forbidden"],
                 GateKind::Start => Vec::new(),
             };
             if !why.is_empty() {
@@ -748,6 +780,11 @@ fn checklist(mark: Option<&PolicyMark>, options: &PrOptions, files: &[PolicyFile
                 Some(url) => format!("Maintainer approval: {url}"),
                 None => "Maintainer approval: missing".into(),
             });
+        }
+        // The note carries the rules the scope and requirements cannot express.
+        let note = mark.note.trim();
+        if !note.is_empty() {
+            lines.push(format!("Policy note (read it): {note}"));
         }
     }
     for file in files {
@@ -1141,6 +1178,63 @@ impl LiveGatekeeper {
         Ok(())
     }
 
+    /// Blocks that local state alone decides, checked before any request: a
+    /// `bans` mark (the repository's, else its org's) and another agent's
+    /// live claim. Returns the blocked report (same shape as a live one, with
+    /// the live fields empty or null), or `None` to run the live checks.
+    /// Nothing is acquired here; a passing `gate start` still re-checks the
+    /// claim when it writes it.
+    fn preflight(
+        &self,
+        kind: GateKind,
+        issue: &IssueRef,
+        agent: &AgentId,
+        options: &PrOptions,
+        now: DateTime<Utc>,
+    ) -> Result<Option<GateReport>> {
+        let (mark, issue_mark) = {
+            let store = self.store();
+            (
+                store.effective_mark(&issue.repo)?,
+                store.issue_mark_status(issue, now)?,
+            )
+        };
+        let mut findings = Vec::new();
+        if let Some(mark) = mark.as_ref().filter(|m| m.stance == Stance::Bans) {
+            findings.push(policy_bans(mark));
+        }
+        if let Some(claim) = self.claims.active(issue)?.filter(|c| &c.agent != agent) {
+            findings.push(claimed_by_other(&claim));
+        }
+        if findings.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(GateReport {
+            kind,
+            issue: issue.clone(),
+            agent: agent.clone(),
+            verdict: GateVerdict::Blocked,
+            blocked_by: findings,
+            observations: Vec::new(),
+            requirements: mark
+                .as_ref()
+                .map(|m| m.requirements.clone())
+                .unwrap_or_default(),
+            checklist: Vec::new(),
+            after_pr: Vec::new(),
+            claim: None,
+            viewer: None,
+            approval_url: options.approval_url.clone(),
+            error: None,
+            raw: GateRaw {
+                policy_mark: mark,
+                issue_mark: issue_mark.map(|s| s.mark),
+                ..GateRaw::default()
+            },
+            as_of: now,
+        }))
+    }
+
     fn run(
         &self,
         kind: GateKind,
@@ -1150,8 +1244,12 @@ impl LiveGatekeeper {
     ) -> Result<GateReport> {
         let now = Utc::now();
         let result = self
-            .gather(kind, issue, agent, options, now)
-            .and_then(|inputs| {
+            .preflight(kind, issue, agent, options, now)
+            .and_then(|blocked| {
+                if let Some(report) = blocked {
+                    return Ok(report);
+                }
+                let inputs = self.gather(kind, issue, agent, options, now)?;
                 let recovery = RecoveryInputs {
                     lapsed: inputs.lapsed_submission.clone(),
                     not_open: inputs.not_open_prs.clone(),

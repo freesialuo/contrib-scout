@@ -712,3 +712,178 @@ fn human_output_has_the_context_lines_before_the_body() {
     assert_eq!(lines[at + 3], "", "{human}");
     assert_eq!(lines[at + 4], "Something is broken.", "{human}");
 }
+
+/// A minimal logged gate decision, as `gate start` / `gate pr` store it.
+fn log_gate(fixture: &Fixture, kind: &str, agent: &str, verdict: &str, as_of: &str, extra: Value) {
+    let mut report = json!({
+        "kind": kind,
+        "issue": ISSUE,
+        "agent": agent,
+        "verdict": verdict,
+        "raw": {},
+        "as_of": as_of,
+    });
+    report
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    let report = serde_json::from_value(report).unwrap();
+    fixture.store().log_gate(&report).unwrap();
+}
+
+#[test]
+fn last_gate_is_the_newest_decision_by_any_agent() {
+    let fixture = Fixture::new("ctx-last-gate");
+    fixture.cache_issue(ISSUE);
+    let envelope = fixture.show(Some("a1"), ISSUE);
+    assert!(envelope["data"]["last_gate"].is_null(), "{envelope}");
+
+    log_gate(
+        &fixture,
+        "start",
+        "a1",
+        "pass",
+        "2026-11-20T12:00:00Z",
+        json!({}),
+    );
+    let finding = json!({
+        "reason": "human_required",
+        "detail": "the mark on o/r says pr_text: human_written; stop and hand the work to a human",
+    });
+    log_gate(
+        &fixture,
+        "pr",
+        "a2",
+        "blocked",
+        "2026-11-20T12:05:00Z",
+        json!({ "blocked_by": [finding.clone()] }),
+    );
+
+    // a1 sees a2's newer verdict, without a request.
+    let envelope = fixture.show(Some("a1"), ISSUE);
+    assert_eq!(
+        envelope["data"]["last_gate"],
+        json!({
+            "agent": "a2",
+            "kind": "pr",
+            "verdict": "blocked",
+            "reasons": [finding],
+            "as_of": "2026-11-20T12:05:00Z",
+        }),
+        "{envelope}"
+    );
+    assert_eq!(envelope["meta"]["requests"], 0, "{envelope}");
+    let anonymous = fixture.show(None, ISSUE);
+    assert_eq!(anonymous["data"]["last_gate"]["agent"], "a2", "{anonymous}");
+
+    let human = stdout(&fixture.run(&["--offline", "issue", "show", ISSUE]));
+    assert!(
+        human
+            .lines()
+            .any(|l| l == "Last gate: pr blocked by a2 at 2026-11-20 12:05 UTC (human_required)"),
+        "{human}"
+    );
+}
+
+#[test]
+fn claim_history_keeps_an_earlier_branch_after_a_later_short_claim() {
+    let fixture = Fixture::new("ctx-claim-history");
+    fixture.cache_issue(ISSUE);
+    let envelope = fixture.show(Some("a1"), ISSUE);
+    assert_eq!(envelope["data"]["claim_history"], json!([]), "{envelope}");
+
+    // a2 works on a branch, records a PR and releases.
+    fixture.claim(ISSUE, "a2", TimeDelta::hours(1));
+    let submit = fixture.run(&[
+        "--json", "--agent", "a2", "claim", "submit", ISSUE, "--pr", PR,
+    ]);
+    assert!(submit.status.success(), "{submit:?}");
+    let release = fixture.run(&["--json", "--agent", "a2", "claim", "release", ISSUE]);
+    assert!(release.status.success(), "{release:?}");
+    // a3 takes a throwaway claim (no branch) and releases it.
+    let now = Utc::now();
+    fixture
+        .store()
+        .claim_issue(
+            &ISSUE.parse().unwrap(),
+            &"a3".parse().unwrap(),
+            now,
+            now + TimeDelta::hours(1),
+            None,
+        )
+        .unwrap();
+    let release = fixture.run(&["--json", "--agent", "a3", "claim", "release", ISSUE]);
+    assert!(release.status.success(), "{release:?}");
+
+    let envelope = fixture.show(Some("a1"), ISSUE);
+    let data = &envelope["data"];
+    // `previous_claim` is unchanged: only the latest claim.
+    assert_eq!(data["previous_claim"]["agent"], "a3", "{envelope}");
+    assert!(data["previous_claim"].get("released_at").is_none());
+    let history = data["claim_history"].as_array().unwrap();
+    assert_eq!(history.len(), 2, "{envelope}");
+    let earlier = &history[0];
+    assert_eq!(earlier["agent"], "a2", "{envelope}");
+    assert_eq!(earlier["status"], "released", "{envelope}");
+    assert_eq!(earlier["branch"], "fix-branch", "{envelope}");
+    assert_eq!(earlier["pr_url"], PR, "{envelope}");
+    assert!(earlier["claimed_at"].is_string(), "{envelope}");
+    assert!(earlier["lease_until"].is_string(), "{envelope}");
+    let released: DateTime<Utc> = earlier["released_at"].as_str().unwrap().parse().unwrap();
+    assert!(released <= Utc::now(), "{released}");
+    let later = &history[1];
+    assert_eq!(later["agent"], "a3", "{envelope}");
+    assert_eq!(later["status"], "released", "{envelope}");
+    assert!(later.get("branch").is_none(), "{envelope}");
+    assert!(later["released_at"].is_string(), "{envelope}");
+    assert_eq!(envelope["meta"]["requests"], 0, "{envelope}");
+
+    // Human output lists the earlier claim the previous-claim line hides.
+    let human = stdout(&fixture.run(&["--offline", "issue", "show", ISSUE]));
+    let lines: Vec<&str> = human.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| *l == "Earlier claims (oldest first):")
+        .unwrap_or_else(|| panic!("{human}"));
+    assert!(
+        lines[at + 1].starts_with("  a2 (released) until "),
+        "{human}"
+    );
+    assert!(
+        lines[at + 1].contains(&format!(", branch fix-branch, PR {PR}, released ")),
+        "{human}"
+    );
+    assert!(!lines[at + 2].starts_with("  a3"), "{human}");
+}
+
+#[test]
+fn claim_history_keeps_the_last_ten_claims() {
+    let fixture = Fixture::new("ctx-claim-history-cap");
+    fixture.cache_issue(ISSUE);
+    let start = Utc::now() - TimeDelta::hours(1);
+    {
+        let mut store = fixture.store();
+        for i in 0..12 {
+            let at = start + TimeDelta::minutes(i);
+            let agent = format!("a{i}");
+            store
+                .claim_issue(
+                    &ISSUE.parse().unwrap(),
+                    &agent.parse().unwrap(),
+                    at,
+                    at + TimeDelta::seconds(30),
+                    None,
+                )
+                .unwrap();
+        }
+    }
+    let envelope = fixture.show(None, ISSUE);
+    let agents: Vec<_> = envelope["data"]["claim_history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["agent"].as_str().unwrap().to_owned())
+        .collect();
+    let expected: Vec<_> = (2..12).map(|i| format!("a{i}")).collect();
+    assert_eq!(agents, expected, "{envelope}");
+}

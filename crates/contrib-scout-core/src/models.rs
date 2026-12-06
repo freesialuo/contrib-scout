@@ -1069,6 +1069,17 @@ pub struct Claim {
     pub pr_url: Option<String>,
 }
 
+/// One claim in `issue show`'s `claim_history`: the claim with its effective
+/// status (a lapsed live lease counts as `expired`) and, for a released
+/// claim, when it was released.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimRecord {
+    #[serde(flatten)]
+    pub claim: Claim,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released_at: Option<DateTime<Utc>>,
+}
+
 /// One stored gate decision, as listed by `gate log` (newest first).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GateLogEntry {
@@ -1209,6 +1220,9 @@ open_enum! {
         /// `gate pr`: a rule for after the PR is opened (review replies,
         /// comments), also listed in `after_pr`; it does not block.
         AfterPrObligation => "after_pr_obligation",
+        /// `gate start`: the mark means `gate pr` will block with
+        /// `human_required`; lists the same reasons. It does not block here.
+        PrRequiresHuman => "pr_requires_human",
     }
 }
 

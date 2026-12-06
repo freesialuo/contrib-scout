@@ -9,7 +9,8 @@
 use super::{from_unix, Store};
 use crate::error::Result;
 use crate::models::{
-    AgentId, Claim, ClaimOutcome, ClaimStatus, GateFinding, GateLogEntry, GateReport, IssueRef,
+    AgentId, Claim, ClaimOutcome, ClaimRecord, ClaimStatus, GateFinding, GateLogEntry, GateReport,
+    IssueRef,
 };
 use anyhow::Context;
 use chrono::{DateTime, Utc};
@@ -419,6 +420,41 @@ impl Store {
             .transpose()
     }
 
+    /// The newest `limit` claims on `issue`, oldest first, whoever held them,
+    /// with their effective status at `now` (as [`Store::latest_claim`]).
+    /// `released_at` is the release write (`updated_at`, which nothing
+    /// rewrites once a claim is released); other claims have none. Read-only.
+    pub fn claim_history(
+        &self,
+        issue: &IssueRef,
+        now: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<ClaimRecord>> {
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT issue_ref, agent_id, claimed_at, lease_until,
+                    CASE WHEN status IN {LIVE} AND lease_until <= ?2 THEN 'expired'
+                         ELSE status END,
+                    branch, pr_url,
+                    CASE WHEN status = 'released' THEN updated_at END
+             FROM claims WHERE issue_ref = ?1 ORDER BY id DESC LIMIT ?3"
+        ))?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = statement
+            .query_map(params![issue.to_string(), now.timestamp(), limit], |row| {
+                Ok((claim_from_row(row)?, row.get::<_, Option<i64>>(7)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .rev()
+            .map(|(row, released_at)| {
+                Ok(ClaimRecord {
+                    claim: row.into_claim()?,
+                    released_at: released_at.map(from_unix).transpose()?,
+                })
+            })
+            .collect()
+    }
+
     /// Marks live leases past `lease_until` as expired; returns how many.
     pub fn expire_claims(&mut self, now: DateTime<Utc>) -> Result<usize> {
         let tx = self
@@ -512,15 +548,29 @@ impl Store {
     /// lists it without `full` (`report` is `None`; only the snapshot's
     /// `error` is extracted). Other agents' rows are never read.
     pub fn last_gate(&self, issue: &IssueRef, agent: &AgentId) -> Result<Option<GateLogEntry>> {
+        self.newest_gate(issue, Some(agent))
+    }
+
+    /// `issue show`: the newest gate decision on `issue` by any agent, as
+    /// [`Store::last_gate`] reads it (no snapshot). Read-only.
+    pub fn latest_gate(&self, issue: &IssueRef) -> Result<Option<GateLogEntry>> {
+        self.newest_gate(issue, None)
+    }
+
+    fn newest_gate(
+        &self,
+        issue: &IssueRef,
+        agent: Option<&AgentId>,
+    ) -> Result<Option<GateLogEntry>> {
         self.conn
             .query_row(
                 "SELECT id, kind, issue_ref, agent_id, verdict, reasons_json, as_of,
                         CASE WHEN json_valid(snapshot_json)
                              THEN CAST(json_extract(snapshot_json, '$.error') AS TEXT) END
                  FROM gate_log
-                 WHERE issue_ref = ?1 AND agent_id = ?2
+                 WHERE issue_ref = ?1 AND (?2 IS NULL OR agent_id = ?2)
                  ORDER BY id DESC LIMIT 1",
-                params![issue.to_string(), agent.as_str()],
+                params![issue.to_string(), agent.map(AgentId::as_str)],
                 |row| {
                     Ok(GateLogRow {
                         id: row.get(0)?,

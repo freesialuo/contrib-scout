@@ -14,7 +14,7 @@ use contrib_scout_core::issue_marks::{
     issue_reminders, mark_issue, prepare_mark, IssueMark, IssueMarkAction, IssueMarkEvent,
     IssueMarkFilter, IssueMarkStatus, IssueVerdict, NewIssueMark, SkipReason,
 };
-use contrib_scout_core::models::{AgentId, Claim, IssueDetail};
+use contrib_scout_core::models::{AgentId, Claim, ClaimRecord, GateLogEntry, IssueDetail};
 use contrib_scout_core::policy::reminder_for;
 use contrib_scout_core::store::Store;
 use contrib_scout_core::{IssueRef, RepoName, ScoutError};
@@ -196,6 +196,8 @@ fn show(ctx: &mut Context<'_>, reference: &IssueRef) -> Result<Report> {
         "issue_mark": status,
         "claim": local.claim,
         "previous_claim": local.previous_claim,
+        "claim_history": local.claim_history,
+        "last_gate": local.last_gate.as_ref().map(gate_json),
         "issue_mark_history": local.history,
     }));
     add_reminders(&mut report, &store, reference, ctx.now)?;
@@ -216,6 +218,24 @@ fn show(ctx: &mut Context<'_>, reference: &IssueRef) -> Result<Report> {
 /// The most `issue_mark_history` events `issue show` returns (the newest ones).
 const SHOWN_HISTORY: usize = 20;
 
+/// The most `claim_history` entries `issue show` returns (the newest ones).
+const SHOWN_CLAIMS: usize = 10;
+
+/// `data.last_gate`: `{agent, kind, verdict, reasons, as_of, error?}`.
+fn gate_json(entry: &GateLogEntry) -> serde_json::Value {
+    let mut gate = json!({
+        "agent": entry.agent,
+        "kind": entry.kind,
+        "verdict": entry.verdict,
+        "reasons": entry.reasons,
+        "as_of": entry.as_of,
+    });
+    if let Some(error) = &entry.error {
+        gate["error"] = json!(error);
+    }
+    gate
+}
+
 /// A live claim as `issue show` reports it.
 #[derive(Serialize)]
 struct ShownClaim {
@@ -231,6 +251,10 @@ struct LocalContext {
     claim: Option<ShownClaim>,
     /// The latest non-live (normally released or expired) claim, when none is live.
     previous_claim: Option<Claim>,
+    /// The last [`SHOWN_CLAIMS`] claims on the issue (live or not), oldest first.
+    claim_history: Vec<ClaimRecord>,
+    /// The newest `gate_log` row on the issue, by any agent.
+    last_gate: Option<GateLogEntry>,
     /// The last [`SHOWN_HISTORY`] issue-mark events, oldest first.
     history: Vec<IssueMarkEvent>,
     /// Every readable stored event, shown or not (human output only).
@@ -257,12 +281,13 @@ impl LocalContext {
         } else {
             None
         };
+        let claim_history = store.claim_history(issue, now, SHOWN_CLAIMS)?;
         // Extra context: a row this version cannot read (say, a verdict
         // written by a newer one) is left out with a warning, never an error.
         let (mut history, skipped) = store.issue_mark_history_tolerant(issue)?;
         let history_total = history.len();
         history.drain(..history_total.saturating_sub(SHOWN_HISTORY));
-        let warnings = skipped
+        let mut warnings: Vec<String> = skipped
             .into_iter()
             .map(|error| {
                 format!(
@@ -271,9 +296,17 @@ impl LocalContext {
                 )
             })
             .collect();
+        let last_gate = store.latest_gate(issue).unwrap_or_else(|error| {
+            warnings.push(format!(
+                "the last gate on {issue} is unreadable ({error:#}); shown as null, see gate log"
+            ));
+            None
+        });
         Ok(Self {
             claim,
             previous_claim,
+            claim_history,
+            last_gate,
             history,
             history_total,
             warnings,
@@ -294,6 +327,34 @@ impl LocalContext {
         });
         if let Some(previous) = &self.previous_claim {
             lines.push(format!("Previous claim: {}", claim_summary(previous)));
+        }
+        // The newest claim is the one shown above (live or previous).
+        if let Some((_, earlier)) = self.claim_history.split_last() {
+            if !earlier.is_empty() {
+                lines.push("Earlier claims (oldest first):".into());
+                for record in earlier {
+                    let mut line = format!("  {}", claim_summary(&record.claim));
+                    if let Some(at) = record.released_at {
+                        line.push_str(&format!(", released {}", at.format("%Y-%m-%d %H:%M UTC")));
+                    }
+                    lines.push(line);
+                }
+            }
+        }
+        if let Some(gate) = &self.last_gate {
+            let mut line = format!(
+                "Last gate: {} {} by {} at {}",
+                gate.kind,
+                gate.verdict,
+                gate.agent,
+                gate.as_of.format("%Y-%m-%d %H:%M UTC")
+            );
+            if !gate.reasons.is_empty() {
+                let reasons: Vec<String> =
+                    gate.reasons.iter().map(|f| f.reason.to_string()).collect();
+                line.push_str(&format!(" ({})", reasons.join(", ")));
+            }
+            lines.push(line);
         }
         if let Some(last) = self.history.last() {
             let mut line = format!(

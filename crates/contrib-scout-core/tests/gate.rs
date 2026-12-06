@@ -348,6 +348,20 @@ fn pr(h: &Harness, spec: &Spec, who: &str, options: &PrOptions) -> GateReport {
     report
 }
 
+/// `gate start` that local state blocks before any request: nothing is scripted.
+fn start_local(h: &Harness, who: &str) -> GateReport {
+    let report = h.gate.start(&issue_ref(), &agent(who)).unwrap();
+    h.fixture.assert_drained();
+    report
+}
+
+/// `gate pr` that local state blocks before any request: nothing is scripted.
+fn pr_local(h: &Harness, who: &str, options: &PrOptions) -> GateReport {
+    let report = h.gate.pr(&issue_ref(), &agent(who), options).unwrap();
+    h.fixture.assert_drained();
+    report
+}
+
 fn reasons(report: &GateReport) -> Vec<BlockReason> {
     report.blocked_by.iter().map(|f| f.reason.clone()).collect()
 }
@@ -406,16 +420,189 @@ fn second_agent_is_blocked_and_pr_needs_the_claim() {
     put_mark(&h, |_| {});
     assert_eq!(start(&h, &Spec::default(), "a1").verdict, GateVerdict::Pass);
 
-    let other = start(&h, &Spec::default(), "a2");
+    let other = start_local(&h, "a2");
     assert_eq!(reasons(&other), [BlockReason::ClaimedByOther]);
     assert!(other.claim.is_none());
 
-    let other_pr = pr(&h, &Spec::default(), "a2", &PrOptions::default());
+    let other_pr = pr_local(&h, "a2", &PrOptions::default());
     assert_eq!(reasons(&other_pr), [BlockReason::ClaimedByOther]);
 
     h.gate.claims().release(&issue_ref(), &agent("a1")).unwrap();
     let nobody = pr(&h, &Spec::default(), "a1", &PrOptions::default());
     assert_eq!(reasons(&nobody), [BlockReason::ClaimNotHeld]);
+}
+
+/// Another agent's live local claim is known before any network call: both
+/// gates block with `claimed_by_other` without a request, and still log it.
+#[test]
+fn another_agents_live_claim_blocks_before_any_request_and_is_logged() {
+    let h = harness();
+    put_mark(&h, |_| {});
+    assert_eq!(start(&h, &Spec::default(), "a1").verdict, GateVerdict::Pass);
+    let requests = h.fixture.request_count();
+    let metered = h.gateway.metrics().requests;
+
+    // Nothing is scripted: any request would fail the gate.
+    let other = h.gate.start(&issue_ref(), &agent("a2")).unwrap();
+    let other_pr = h
+        .gate
+        .pr(&issue_ref(), &agent("a2"), &branch("fix-7"))
+        .unwrap();
+    h.fixture.assert_drained();
+    assert_eq!(h.fixture.request_count(), requests);
+    assert_eq!(h.gateway.metrics().requests, metered);
+
+    for (report, kind) in [(&other, GateKind::Start), (&other_pr, GateKind::Pr)] {
+        assert_eq!(report.kind, kind);
+        assert_eq!(report.agent, agent("a2"));
+        assert_eq!(report.verdict, GateVerdict::Blocked);
+        assert_eq!(reasons(report), [BlockReason::ClaimedByOther]);
+        assert!(
+            report.blocked_by[0]
+                .detail
+                .starts_with("claimed locally by a1 until "),
+            "{:?}",
+            report.blocked_by
+        );
+        assert!(report.claim.is_none());
+        // No live data was read.
+        assert!(report.viewer.is_none());
+        assert!(report.raw.issue.is_none());
+        assert!(report.raw.repo.is_none());
+        assert!(report.raw.policy_files.is_empty());
+        assert!(report.checklist.is_empty());
+        assert!(report.after_pr.is_empty());
+        assert!(report.error.is_none());
+        // Local data is still reported.
+        assert_eq!(
+            report.raw.policy_mark.as_ref().unwrap().note,
+            "AI allowed if disclosed"
+        );
+        assert_eq!(
+            report.requirements,
+            [Requirement::DiscloseInPr, Requirement::AssistedByTrailer]
+        );
+    }
+
+    let log = store(&h).gate_log(Some(&issue_ref()), 20, true).unwrap();
+    let summary: Vec<_> = log
+        .iter()
+        .map(|e| (e.kind.as_str(), e.agent.as_str(), e.verdict.as_str()))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("pr", "a2", "blocked"),
+            ("start", "a2", "blocked"),
+            ("start", "a1", "pass"),
+        ]
+    );
+    for entry in &log[..2] {
+        assert_eq!(entry.reasons[0].reason, BlockReason::ClaimedByOther);
+        assert!(entry.report.is_some());
+    }
+
+    // a1's claim is untouched and nothing was taken.
+    let live = h.gate.claims().list(None).unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].agent, agent("a1"));
+}
+
+/// A `bans` mark (the repository's, else its org's) is known before any
+/// network call: both gates block with `policy_bans` without a request, and log it.
+#[test]
+fn a_bans_mark_blocks_before_any_request_and_is_logged() {
+    let org = MarkTarget::Org("o".parse().unwrap());
+    for target in [MarkTarget::Repo(repo()), org] {
+        let h = harness();
+        put_mark(&h, |m| {
+            m.target = target.clone();
+            m.stance = Stance::Bans;
+            m.note = "No AI contributions".into();
+        });
+        let start_report = h.gate.start(&issue_ref(), &agent("a1")).unwrap();
+        let pr_report = h
+            .gate
+            .pr(&issue_ref(), &agent("a1"), &PrOptions::default())
+            .unwrap();
+        h.fixture.assert_drained();
+        assert_eq!(h.fixture.request_count(), 0, "{target}");
+        assert_eq!(h.gateway.metrics().requests, 0, "{target}");
+
+        for report in [&start_report, &pr_report] {
+            assert_eq!(report.verdict, GateVerdict::Blocked, "{target}");
+            assert_eq!(reasons(report), [BlockReason::PolicyBans], "{target}");
+            assert_eq!(
+                report.blocked_by[0].detail,
+                format!("{target} is marked bans: \"No AI contributions\"")
+            );
+            assert!(report.claim.is_none());
+            assert!(report.viewer.is_none());
+            assert!(report.raw.issue.is_none());
+            assert!(report.raw.repo.is_none());
+            assert!(report.checklist.is_empty());
+            assert_eq!(report.raw.policy_mark.as_ref().unwrap().target, target);
+        }
+        assert!(h.gate.claims().list(None).unwrap().is_empty());
+        let logged = store(&h).gate_reports(None).unwrap();
+        assert_eq!(logged, [start_report, pr_report], "{target}");
+    }
+}
+
+/// Both local blocks at once are reported together, in `evaluate`'s order.
+#[test]
+fn a_bans_mark_and_another_agents_claim_both_block_before_any_request() {
+    let h = harness();
+    put_mark(&h, |_| {});
+    assert_eq!(start(&h, &Spec::default(), "a1").verdict, GateVerdict::Pass);
+    put_mark(&h, |m| m.stance = Stance::Bans);
+    let requests = h.fixture.request_count();
+    let report = h.gate.start(&issue_ref(), &agent("a2")).unwrap();
+    assert_eq!(h.fixture.request_count(), requests);
+    assert_eq!(
+        reasons(&report),
+        [BlockReason::PolicyBans, BlockReason::ClaimedByOther]
+    );
+}
+
+/// A report blocked before any request still carries the issue's mark and the
+/// `--approval-url` given, exactly as the live path reports them.
+#[test]
+fn local_block_reports_the_issue_mark_and_approval_url_like_a_live_run() {
+    let h = harness();
+    put_mark(&h, |_| {});
+    assert_eq!(start(&h, &Spec::default(), "a1").verdict, GateVerdict::Pass);
+    let new = NewIssueMark {
+        issue: issue_ref(),
+        verdict: IssueVerdict::Shortlist,
+        reason: None,
+        note: "Small, well scoped".into(),
+        expires_at: None,
+    };
+    mark_issue(&mut store(&h), new, &agent("a3"), Utc::now()).unwrap();
+    let options = PrOptions {
+        branch: None,
+        approval_url: Some("https://github.com/o/r/issues/7#issuecomment-4".into()),
+    };
+
+    // a2 is blocked by a1's claim before any request.
+    let blocked = pr_local(&h, "a2", &options);
+    assert_eq!(reasons(&blocked), [BlockReason::ClaimedByOther]);
+    let mark = blocked
+        .raw
+        .issue_mark
+        .as_ref()
+        .expect("issue mark reported");
+    assert_eq!(mark.verdict, IssueVerdict::Shortlist);
+    assert_eq!(mark.note, "Small, well scoped");
+    assert_eq!(mark.marked_by, agent("a3"));
+    assert_eq!(blocked.approval_url, options.approval_url);
+
+    // The holder's live run reports the same mark and approval URL.
+    let live = pr(&h, &Spec::default(), "a1", &options);
+    assert_eq!(live.verdict, GateVerdict::Pass, "{:?}", live.blocked_by);
+    assert_eq!(blocked.raw.issue_mark, live.raw.issue_mark);
+    assert_eq!(blocked.approval_url, live.approval_url);
 }
 
 #[test]
@@ -440,9 +627,8 @@ fn each_block_reason() {
             s.timeline = vec![linked_pr(8, "someone", "open")]
         }),
         (BlockReason::RepoArchived, |_, s| s.archived = true),
-        (BlockReason::PolicyBans, |h, _| {
-            put_mark(h, |m| m.stance = Stance::Bans)
-        }),
+        // `policy_bans` blocks before any request; see
+        // `a_bans_mark_blocks_before_any_request_and_is_logged`.
         (BlockReason::ForbiddenLabel, |h, s| {
             s.labels = vec!["Good First Issue"];
             put_mark(h, |m| {
@@ -814,6 +1000,94 @@ fn pr_reports_reply_and_comment_rules_as_after_pr_obligations() {
     assert_eq!(report.after_pr.len(), 1, "{:?}", report.after_pr);
 }
 
+/// `gate start` passes but warns when the mark means `gate pr` will block
+/// with `human_required`, listing the same reasons.
+#[test]
+fn start_warns_when_gate_pr_will_require_a_human() {
+    let h = harness();
+    put_mark(&h, |m| {
+        m.scope.pr_text = Restriction::HumanWritten;
+        m.scope.autonomous_agents = Restriction::Forbidden;
+    });
+    let report = start(&h, &Spec::default(), "a1");
+    assert_eq!(report.verdict, GateVerdict::Pass, "{:?}", report.blocked_by);
+    assert!(report.claim.is_some());
+    let warnings: Vec<_> = report
+        .observations
+        .iter()
+        .filter(|o| o.kind == ObservationKind::PrRequiresHuman)
+        .collect();
+    assert_eq!(warnings.len(), 1, "{:?}", report.observations);
+    let warning = warnings[0];
+    assert_eq!(warning.severity, ObservationSeverity::Warning);
+    assert!(
+        warning
+            .detail
+            .contains("pr_text: human_written, autonomous_agents: forbidden"),
+        "{}",
+        warning.detail
+    );
+    assert!(
+        warning.detail.contains("human_required"),
+        "{}",
+        warning.detail
+    );
+
+    // `gate pr` blocks for exactly those reasons, and does not repeat the warning.
+    let blocked = pr(&h, &Spec::default(), "a1", &PrOptions::default());
+    assert_eq!(reasons(&blocked), [BlockReason::HumanRequired]);
+    assert!(blocked.blocked_by[0]
+        .detail
+        .contains("pr_text: human_written, autonomous_agents: forbidden"));
+    assert!(!kinds(&blocked).contains(&ObservationKind::PrRequiresHuman));
+}
+
+/// The mark's note carries rules the vocabulary cannot express; `gate pr`
+/// lists it in the checklist, `gate start` has no checklist.
+#[test]
+fn pr_checklist_carries_the_policy_note() {
+    let h = harness();
+    let note = "Add an `AI-used-for:` trailer; open an issue first";
+    put_mark(&h, |m| m.note = note.into());
+    let report = start(&h, &Spec::default(), "a1");
+    assert!(report.checklist.is_empty());
+    let report = pr(&h, &Spec::default(), "a1", &PrOptions::default());
+    assert_eq!(report.verdict, GateVerdict::Pass, "{:?}", report.blocked_by);
+    let line = format!("Policy note (read it): {note}");
+    assert_eq!(
+        report.checklist.iter().filter(|l| **l == line).count(),
+        1,
+        "{:?}",
+        report.checklist
+    );
+
+    // An empty note adds no line.
+    put_mark(&h, |m| m.note = "  ".into());
+    let report = pr(&h, &Spec::default(), "a1", &PrOptions::default());
+    assert!(
+        !report
+            .checklist
+            .iter()
+            .any(|l| l.starts_with("Policy note")),
+        "{:?}",
+        report.checklist
+    );
+}
+
+#[test]
+fn start_does_not_warn_for_a_replies_only_mark() {
+    let h = harness();
+    put_mark(&h, |m| {
+        m.requirements = vec![Requirement::HumanWrittenReplies];
+        m.scope.comments = Restriction::HumanWritten;
+    });
+    let report = start(&h, &Spec::default(), "a1");
+    assert_eq!(report.verdict, GateVerdict::Pass, "{:?}", report.blocked_by);
+    assert!(!kinds(&report).contains(&ObservationKind::PrRequiresHuman));
+    let report = pr(&h, &Spec::default(), "a1", &PrOptions::default());
+    assert_eq!(report.verdict, GateVerdict::Pass, "{:?}", report.blocked_by);
+}
+
 #[test]
 fn code_forbidden_blocks_start_and_pr_with_human_required() {
     let h = harness();
@@ -822,12 +1096,13 @@ fn code_forbidden_blocks_start_and_pr_with_human_required() {
     assert_eq!(reasons(&report), [BlockReason::HumanRequired]);
     assert!(report.blocked_by[0].detail.contains("code: forbidden"));
 
-    // A bans stance already says it; no second reason.
+    // A bans stance already says it (before any request); no second reason.
     put_mark(&h, |m| {
         m.stance = Stance::Bans;
         m.scope.code = Restriction::Forbidden;
     });
-    let report = start(&h, &Spec::default(), "a1");
+    let report = h.gate.start(&issue_ref(), &agent("a1")).unwrap();
+    h.fixture.assert_drained();
     assert_eq!(reasons(&report), [BlockReason::PolicyBans]);
 }
 
@@ -1401,10 +1676,10 @@ fn submitted_claim_blocks_other_agents_and_gate_pr_keeps_working() {
         .unwrap();
 
     // Another agent still gets the existing claimed-by-other reason.
-    let other = start(&h, &Spec::default(), "a2");
+    let other = start_local(&h, "a2");
     assert_eq!(reasons(&other), [BlockReason::ClaimedByOther]);
     assert!(other.claim.is_none());
-    let other_pr = pr(&h, &Spec::default(), "a2", &PrOptions::default());
+    let other_pr = pr_local(&h, "a2", &PrOptions::default());
     assert_eq!(reasons(&other_pr), [BlockReason::ClaimedByOther]);
 
     // The holder's `gate pr` still finds the held claim, and keeps it submitted.
@@ -1481,10 +1756,10 @@ fn start_recovers_a_lapsed_claim_on_your_own_submitted_pr() {
     let log = store(&h).gate_reports(Some(&issue_ref())).unwrap();
     assert_eq!(log.last().unwrap().claim, report.claim);
 
-    // It holds against others again, and the holder's `gate pr` works.
-    let other = start(&h, &spec, "a2");
-    assert!(reasons(&other).contains(&BlockReason::ClaimedByOther));
-    assert!(reasons(&other).contains(&BlockReason::PrExists));
+    // It holds against others again (before any request), and the holder's
+    // `gate pr` works.
+    let other = start_local(&h, "a2");
+    assert_eq!(reasons(&other), [BlockReason::ClaimedByOther]);
     let spec_pr = Spec {
         pulls: vec![pull(8, "me", "fix-7")],
         ..spec.clone()
@@ -1734,7 +2009,8 @@ fn recovery_fails_closed_unless_it_is_demonstrably_your_own_pr() {
                     "a1",
                 )
             },
-            vec![BlockReason::PrExists, BlockReason::ClaimedByOther],
+            // Blocked before any request: the PR is never read.
+            vec![BlockReason::ClaimedByOther],
         ),
         (
             "another agent claimed after the lapse (and lapsed too)",
@@ -1838,7 +2114,11 @@ fn recovery_fails_closed_unless_it_is_demonstrably_your_own_pr() {
         put_mark(&h, |_| {});
         let (spec, who) = setup(&h);
         let before = h.gate.claims().list(None).unwrap();
-        let report = start(&h, &spec, who);
+        let report = if expected == [BlockReason::ClaimedByOther] {
+            start_local(&h, who)
+        } else {
+            start(&h, &spec, who)
+        };
         let mut got = reasons(&report);
         got.sort_by_key(ToString::to_string);
         let mut want = expected.clone();
@@ -1860,8 +2140,10 @@ fn gate_log_lists_newest_first_with_filter_limit_and_full() {
     let h = harness();
     put_mark(&h, |_| {});
     start(&h, &Spec::default(), "a1");
-    start(&h, &Spec::default(), "a2");
+    start_local(&h, "a2");
     pr(&h, &Spec::default(), "a1", &PrOptions::default());
+    // Released, so a3's gate goes live (a held claim would block it first).
+    assert!(h.gate.claims().release(&issue_ref(), &agent("a1")).unwrap());
     h.fixture.expect_network_down("/user");
     assert!(h.gate.start(&issue_ref(), &agent("a3")).is_err());
     h.fixture.assert_drained();
@@ -1983,4 +2265,11 @@ fn last_gate_is_the_newest_decision_by_that_agent_on_that_issue() {
     // Issue refs match case-insensitively, as in `gate log`.
     let upper: IssueRef = "O/R#7".parse().unwrap();
     assert_eq!(store.last_gate(&upper, &agent("a1")).unwrap(), Some(last));
+
+    // `issue show`: the newest decision on the issue by any agent.
+    let latest = store.latest_gate(&issue).unwrap().unwrap();
+    assert_eq!(latest, other);
+    assert_eq!(store.latest_gate(&upper).unwrap(), Some(other));
+    let unseen: IssueRef = "o/r#9".parse().unwrap();
+    assert_eq!(store.latest_gate(&unseen).unwrap(), None);
 }

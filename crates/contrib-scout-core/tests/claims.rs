@@ -604,6 +604,85 @@ fn ended_claims_are_ordered_by_when_they_ended() {
 }
 
 #[test]
+fn claim_history_lists_the_newest_claims_oldest_first_with_release_times() {
+    let mut store = Store::memory().unwrap();
+    let t0 = chrono::Utc::now() - chrono::TimeDelta::hours(1);
+    let at = |s: i64| t0 + chrono::TimeDelta::seconds(s);
+    let now = at(300);
+    assert!(store.claim_history(&issue(1), now, 10).unwrap().is_empty());
+
+    // a1 records a branch and a PR, then releases.
+    store
+        .claim_issue(&issue(1), &agent("a1"), at(0), at(1000), Some("fix-1"))
+        .unwrap();
+    store
+        .submit_claim(&issue(1), &agent("a1"), at(5), at(1000), PR)
+        .unwrap()
+        .unwrap();
+    assert!(store
+        .release_claim(&issue(1), &agent("a1"), at(10))
+        .unwrap());
+    // a2 takes a short claim that lapses.
+    store
+        .claim_issue(&issue(1), &agent("a2"), at(20), at(30), None)
+        .unwrap();
+    // a3 holds it now; another issue is not listed.
+    store
+        .claim_issue(&issue(1), &agent("a3"), at(40), at(4000), None)
+        .unwrap();
+    store
+        .claim_issue(&issue(2), &agent("a1"), at(40), at(4000), None)
+        .unwrap();
+
+    let history = store.claim_history(&issue(1), now, 10).unwrap();
+    let summary: Vec<_> = history
+        .iter()
+        .map(|r| (r.claim.agent.as_str(), r.claim.status.clone()))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("a1", ClaimStatus::Released),
+            ("a2", ClaimStatus::Expired),
+            ("a3", ClaimStatus::Active),
+        ]
+    );
+    let first = &history[0];
+    assert_eq!(first.claim.branch.as_deref(), Some("fix-1"));
+    assert_eq!(first.claim.pr_url.as_deref(), Some(PR));
+    assert_eq!(first.claim.claimed_at.timestamp(), at(0).timestamp());
+    assert_eq!(first.released_at.unwrap().timestamp(), at(10).timestamp());
+    // Only a release records when the claim ended.
+    assert!(history[1].released_at.is_none());
+    assert!(history[2].released_at.is_none());
+
+    // The limit keeps the newest claims, still oldest first.
+    let newest = store.claim_history(&issue(1), now, 2).unwrap();
+    assert_eq!(newest, history[1..]);
+}
+
+#[test]
+fn claim_history_reports_a_lapsed_lease_as_expired_before_any_sweep() {
+    let mut store = Store::memory().unwrap();
+    let t0 = chrono::Utc::now() - chrono::TimeDelta::hours(1);
+    let at = |s: i64| t0 + chrono::TimeDelta::seconds(s);
+    store
+        .claim_issue(&issue(1), &agent("a1"), at(0), at(30), Some("fix-1"))
+        .unwrap();
+
+    // Nothing has swept the claim: it is still stored as active.
+    let before = store.claim_history(&issue(1), at(10), 10).unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].claim.status, ClaimStatus::Active);
+
+    // Past the lease, with no sweep in between, it reads as expired.
+    let after = store.claim_history(&issue(1), at(60), 10).unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].claim.status, ClaimStatus::Expired);
+    assert!(after[0].released_at.is_none());
+}
+
+#[test]
 fn gate_log_tolerates_a_non_text_error_in_a_snapshot() {
     let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!(
