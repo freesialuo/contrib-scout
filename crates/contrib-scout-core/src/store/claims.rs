@@ -507,6 +507,38 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter().map(GateLogRow::into_entry).collect()
     }
+
+    /// `status`: `agent`'s newest gate decision on `issue`, as [`Store::gate_log`]
+    /// lists it without `full` (`report` is `None`; only the snapshot's
+    /// `error` is extracted). Other agents' rows are never read.
+    pub fn last_gate(&self, issue: &IssueRef, agent: &AgentId) -> Result<Option<GateLogEntry>> {
+        self.conn
+            .query_row(
+                "SELECT id, kind, issue_ref, agent_id, verdict, reasons_json, as_of,
+                        CASE WHEN json_valid(snapshot_json)
+                             THEN CAST(json_extract(snapshot_json, '$.error') AS TEXT) END
+                 FROM gate_log
+                 WHERE issue_ref = ?1 AND agent_id = ?2
+                 ORDER BY id DESC LIMIT 1",
+                params![issue.to_string(), agent.as_str()],
+                |row| {
+                    Ok(GateLogRow {
+                        id: row.get(0)?,
+                        kind: row.get(1)?,
+                        issue: row.get(2)?,
+                        agent: row.get(3)?,
+                        verdict: row.get(4)?,
+                        reasons: row.get(5)?,
+                        as_of: row.get(6)?,
+                        error: row.get(7)?,
+                        snapshot: None,
+                    })
+                },
+            )
+            .optional()?
+            .map(GateLogRow::into_entry)
+            .transpose()
+    }
 }
 
 /// Raw `gate_log` columns; converted outside rusqlite so errors keep context.

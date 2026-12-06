@@ -15,6 +15,7 @@ pub mod issue;
 pub mod policy;
 pub mod quota;
 pub mod repo;
+pub mod status;
 pub mod sync;
 pub mod track;
 
@@ -157,6 +158,7 @@ pub fn run(cli: &Cli) -> Result<Report> {
         Command::Issue(command) => issue::run(&mut ctx, command),
         Command::Gate(command) => gate::run(&mut ctx, command),
         Command::Claim(command) => claim::run(&mut ctx, command),
+        Command::Status(args) => status::run(&mut ctx, args),
         Command::Track(command) => track::run(&mut ctx, command),
         Command::Sync(args) => sync::run(&mut ctx, args),
         Command::Quota => quota::run(&mut ctx),

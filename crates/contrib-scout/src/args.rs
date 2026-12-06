@@ -5,7 +5,8 @@
 use crate::commands::{
     cache::CacheCommand, candidates::CandidatesArgs, claim::ClaimCommand, config::ConfigCommand,
     discover::DiscoverArgs, doctor::DoctorArgs, gate::GateCommand, issue::IssueCommand,
-    policy::PolicyCommand, repo::RepoCommand, sync::SyncArgs, track::TrackCommand,
+    policy::PolicyCommand, repo::RepoCommand, status::StatusArgs, sync::SyncArgs,
+    track::TrackCommand,
 };
 use clap::{ArgAction, Parser, Subcommand};
 use contrib_scout_core::{config, AgentId, Freshness};
@@ -98,6 +99,9 @@ pub enum Command {
     /// Local claim leases on issues.
     #[command(subcommand)]
     Claim(ClaimCommand),
+    /// Where you stand: your claims with lease time and last gate, due policy
+    /// marks, shortlisted issues, tracked repos, and next steps (zero requests).
+    Status(StatusArgs),
     /// Repositories refreshed by scheduled sync.
     #[command(subcommand)]
     Track(TrackCommand),

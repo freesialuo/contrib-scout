@@ -15,6 +15,7 @@ Use this skill when asked to find open-source issues to work on, to check whethe
 - Run `contrib-scout --json doctor` once at the start. Exit `0` means the setup is fine; exit `1` lists what is wrong in `data.problems` (gh missing, invalid config, unusable database) in a normal envelope, not an `error` one. It sends no requests. To confirm authentication, run `contrib-scout --json doctor --live` (one request); if `data.auth.ok` is false, read `data.auth.detail`: ask the user to run `gh auth login` only when it reports an authentication failure; a network or quota failure needs a later retry instead. Do not handle tokens yourself.
 - Use a stable agent id for the whole task: `--agent <ID>` on every call, or `CONTRIB_SCOUT_AGENT`. Claims and mark history are recorded under it.
 - **Always pass `--json`** and read the `contrib-scout/v1` envelope: `data`, `meta.reminders`, `meta.partial`, `meta.warnings`, `meta.quota`, and `error` on failure. Use `contrib-scout <command> --help` if a flag is unclear.
+- **Resuming a task** (new session, lost context): run `contrib-scout --json --agent ID status` first. It sends no requests and lists your live claims with `expires_in_secs`, `expiring_soon` and `last_gate`, plus due policy marks, shortlisted issues and tracked repositories. `data.next_steps` restates lease times, gate verdicts and review flags with the command to run (`claim renew`, `gate log`, `policy files`); it never reads policy for you.
 
 ## Reminders come first
 

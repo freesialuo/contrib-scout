@@ -560,7 +560,7 @@ fn unset(ctx: &mut Context<'_>, target: &MarkTarget) -> Result<Report> {
 
 /// One mark as `policy due` and `policy list` print it: the stored mark plus
 /// its `kind` (`repo` / `org`) and `review_due` ([`PolicyMark::review_due`]).
-fn mark_entry(mark: &PolicyMark, now: DateTime<Utc>) -> Result<Value> {
+pub(crate) fn mark_entry(mark: &PolicyMark, now: DateTime<Utc>) -> Result<Value> {
     let mut entry = serde_json::to_value(mark)?;
     if let Value::Object(fields) = &mut entry {
         fields.insert("kind".into(), json!(mark.target.kind()));

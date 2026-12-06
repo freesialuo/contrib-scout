@@ -63,6 +63,7 @@ const COMMANDS: &[&[&str]] = &[
     &["claim", "list"],
     &["claim", "renew"],
     &["claim", "release"],
+    &["status"],
     &["track"],
     &["track", "add"],
     &["track", "rm"],

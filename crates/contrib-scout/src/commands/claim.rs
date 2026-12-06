@@ -57,7 +57,7 @@ fn parse_status(input: &str) -> std::result::Result<ClaimStatus, String> {
     input.parse().map_err(|e: ParseError| e.to_string())
 }
 
-fn claim_line(claim: &Claim) -> String {
+pub(crate) fn claim_line(claim: &Claim) -> String {
     let mut line = format!(
         "{}  {}  until {}",
         claim.issue,

@@ -1541,3 +1541,71 @@ fn gate_log_lists_newest_first_with_filter_limit_and_full() {
     // Reading the log sends nothing.
     assert_eq!(h.fixture.request_count(), requests);
 }
+
+#[test]
+fn last_gate_is_the_newest_decision_by_that_agent_on_that_issue() {
+    let mut store = Store::memory().unwrap();
+    let issue = issue_ref();
+    assert_eq!(store.last_gate(&issue, &agent("a1")).unwrap(), None);
+
+    let logged = |kind: &str, who: &str, issue: &str, verdict: &str, extra: Value| {
+        let mut report = json!({
+            "kind": kind,
+            "issue": issue,
+            "agent": who,
+            "verdict": verdict,
+            "raw": {},
+            "as_of": "2026-11-20T12:00:00Z",
+        });
+        report
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value::<GateReport>(report).unwrap()
+    };
+    store
+        .log_gate(&logged("start", "a1", "o/r#7", "pass", json!({})))
+        .unwrap();
+    let blocked = json!({
+        "blocked_by": [{ "reason": "approval_missing", "detail": "no approval" }],
+    });
+    store
+        .log_gate(&logged("pr", "a1", "o/r#7", "blocked", blocked))
+        .unwrap();
+    // Newer rows by another agent, or on another issue, do not count.
+    store
+        .log_gate(&logged(
+            "start",
+            "a2",
+            "o/r#7",
+            "error",
+            json!({ "error": "network unavailable" }),
+        ))
+        .unwrap();
+    store
+        .log_gate(&logged("start", "a1", "o/r#8", "pass", json!({})))
+        .unwrap();
+
+    let last = store.last_gate(&issue, &agent("a1")).unwrap().unwrap();
+    assert_eq!(last.kind, "pr");
+    assert_eq!(last.agent, agent("a1"));
+    assert_eq!(last.issue, issue);
+    assert_eq!(last.verdict, "blocked");
+    assert_eq!(last.reasons.len(), 1);
+    assert_eq!(last.reasons[0].reason, BlockReason::ApprovalMissing);
+    assert_eq!(last.error, None);
+    assert_eq!(last.as_of.to_rfc3339(), "2026-11-20T12:00:00+00:00");
+    // The evidence snapshot is never attached.
+    assert_eq!(last.report, None);
+    // The same entry `gate log` lists for that row.
+    let listed = store.gate_log(Some(&issue), 20, false).unwrap();
+    assert_eq!(listed.iter().find(|e| e.agent == agent("a1")), Some(&last));
+
+    let other = store.last_gate(&issue, &agent("a2")).unwrap().unwrap();
+    assert_eq!(other.verdict, "error");
+    assert_eq!(other.error.as_deref(), Some("network unavailable"));
+    assert_eq!(store.last_gate(&issue, &agent("a3")).unwrap(), None);
+    // Issue refs match case-insensitively, as in `gate log`.
+    let upper: IssueRef = "O/R#7".parse().unwrap();
+    assert_eq!(store.last_gate(&upper, &agent("a1")).unwrap(), Some(last));
+}
