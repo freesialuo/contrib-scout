@@ -868,6 +868,9 @@ open_enum! {
     MarkAction, "mark action" {
         Set => "set",
         Unset => "unset",
+        /// `policy confirm`: the mark re-stamped after its evidence was
+        /// re-read unchanged.
+        Confirm => "confirm",
     }
 }
 
@@ -877,7 +880,7 @@ pub struct PolicyMarkEvent {
     pub id: i64,
     pub target: MarkTarget,
     pub action: MarkAction,
-    /// The mark written (set) or the mark removed (unset).
+    /// The mark written (set, confirm) or the mark removed (unset).
     pub mark: Option<PolicyMark>,
     pub agent: AgentId,
     pub at: DateTime<Utc>,

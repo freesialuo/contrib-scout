@@ -200,6 +200,34 @@ impl MarkRow {
     }
 }
 
+/// Inserts or overwrites the `policy_marks` row of `mark.target`.
+fn upsert_mark(tx: &rusqlite::Transaction<'_>, mark: &PolicyMark) -> Result<()> {
+    tx.execute(
+        "INSERT INTO policy_marks (target, target_kind, stance, scope_json, requirements_json,
+             evidence_json, note, marked_by, marked_at, expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(target) DO UPDATE SET target_kind = excluded.target_kind,
+             stance = excluded.stance, scope_json = excluded.scope_json,
+             requirements_json = excluded.requirements_json,
+             evidence_json = excluded.evidence_json, note = excluded.note,
+             marked_by = excluded.marked_by, marked_at = excluded.marked_at,
+             expires_at = excluded.expires_at",
+        params![
+            mark.target.key(),
+            mark.target.kind(),
+            mark.stance.as_str(),
+            serde_json::to_string(&mark.scope)?,
+            serde_json::to_string(&mark.requirements)?,
+            serde_json::to_string(&mark.evidence)?,
+            mark.note,
+            mark.marked_by.as_str(),
+            mark.marked_at.timestamp(),
+            mark.expires_at.timestamp(),
+        ],
+    )?;
+    Ok(())
+}
+
 fn history_row(
     tx: &rusqlite::Transaction<'_>,
     target: &MarkTarget,
@@ -250,29 +278,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO policy_marks (target, target_kind, stance, scope_json, requirements_json,
-                 evidence_json, note, marked_by, marked_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(target) DO UPDATE SET target_kind = excluded.target_kind,
-                 stance = excluded.stance, scope_json = excluded.scope_json,
-                 requirements_json = excluded.requirements_json,
-                 evidence_json = excluded.evidence_json, note = excluded.note,
-                 marked_by = excluded.marked_by, marked_at = excluded.marked_at,
-                 expires_at = excluded.expires_at",
-            params![
-                mark.target.key(),
-                mark.target.kind(),
-                mark.stance.as_str(),
-                serde_json::to_string(&mark.scope)?,
-                serde_json::to_string(&mark.requirements)?,
-                serde_json::to_string(&mark.evidence)?,
-                mark.note,
-                mark.marked_by.as_str(),
-                mark.marked_at.timestamp(),
-                mark.expires_at.timestamp(),
-            ],
-        )?;
+        upsert_mark(&tx, mark)?;
         history_row(
             &tx,
             &mark.target,
@@ -283,6 +289,38 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// `policy confirm`: replaces `expected` with `mark` (the same judgment,
+    /// re-stamped) and appends a `confirm` history row, in one transaction.
+    /// Writes nothing and returns `false` when the stored mark is no longer
+    /// `expected` (set again or removed since it was verified). Callers
+    /// validate first ([`PolicyMark::validate`]).
+    pub fn confirm_mark(&mut self, expected: &PolicyMark, mark: &PolicyMark) -> Result<bool> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Read under the write lock, so no other write slips in between.
+        let sql = format!("SELECT {MARK_COLUMNS} FROM policy_marks WHERE target = ?1");
+        let current = tx
+            .query_row(&sql, params![expected.target.key()], mark_from_row)
+            .optional()?
+            .map(MarkRow::into_mark)
+            .transpose()?;
+        if current.as_ref() != Some(expected) {
+            return Ok(false);
+        }
+        upsert_mark(&tx, mark)?;
+        history_row(
+            &tx,
+            &mark.target,
+            &MarkAction::Confirm,
+            Some(mark),
+            &mark.marked_by,
+            mark.marked_at,
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Deletes the mark and, if one existed, appends an `unset` history row

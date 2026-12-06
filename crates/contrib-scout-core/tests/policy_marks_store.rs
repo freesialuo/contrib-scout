@@ -152,3 +152,42 @@ fn marks_lists_every_repo_and_org_mark_sorted_by_target() {
     store.delete_mark(&target, &agent, at(5)).unwrap();
     assert_eq!(store.marks().unwrap().len(), 3);
 }
+
+#[test]
+fn confirm_mark_restamps_only_the_mark_it_verified() {
+    let mut store = Store::memory().unwrap();
+    let target: MarkTarget = "acme/widget".parse().unwrap();
+    let original = mark("acme/widget", Stance::Restricts, at(1), 30);
+    store.put_mark(&original).unwrap();
+
+    let mut confirmed = original.clone();
+    confirmed.marked_by = "agent-b".parse().unwrap();
+    confirmed.marked_at = at(20);
+    confirmed.expires_at = at(20) + TimeDelta::days(30);
+    confirmed.evidence[0].url = "https://github.com/acme/widget/blob/def/CONTRIBUTING.md".into();
+    assert!(store.confirm_mark(&original, &confirmed).unwrap());
+    assert_eq!(store.mark(&target).unwrap(), Some(confirmed.clone()));
+
+    let history = store.mark_history(&target).unwrap();
+    let actions: Vec<_> = history.iter().map(|e| e.action.clone()).collect();
+    assert_eq!(actions, [MarkAction::Set, MarkAction::Confirm]);
+    let last = history.last().unwrap();
+    assert_eq!(last.action.as_str(), "confirm");
+    assert_eq!(last.agent.as_str(), "agent-b");
+    assert_eq!(last.at, at(20));
+    assert_eq!(last.mark.as_ref(), Some(&confirmed));
+
+    // The mark changed after it was verified (another agent set it again):
+    // nothing is written.
+    let mut later = confirmed.clone();
+    later.marked_at = at(25);
+    assert!(!store.confirm_mark(&original, &later).unwrap());
+    assert_eq!(store.mark(&target).unwrap(), Some(confirmed.clone()));
+    // Removed meanwhile: nothing is written either.
+    store
+        .delete_mark(&target, &"agent-c".parse().unwrap(), at(26))
+        .unwrap();
+    assert!(!store.confirm_mark(&confirmed, &later).unwrap());
+    assert_eq!(store.mark(&target).unwrap(), None);
+    assert_eq!(store.mark_history(&target).unwrap().len(), 3);
+}

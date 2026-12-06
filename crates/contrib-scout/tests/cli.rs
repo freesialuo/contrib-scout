@@ -49,6 +49,7 @@ const COMMANDS: &[&[&str]] = &[
     &["policy", "show"],
     &["policy", "set"],
     &["policy", "unset"],
+    &["policy", "confirm"],
     &["policy", "due"],
     &["candidates"],
     &["issue"],
@@ -140,6 +141,45 @@ fn gates_require_an_agent_and_refuse_offline() {
     assert!(hint.contains("--offline"), "{hint}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains(&format!("hint: {hint}")), "{stderr}");
+}
+
+#[test]
+fn policy_confirm_needs_an_agent_live_data_and_a_mark() {
+    let fixture = Fixture::new("policy-confirm");
+    let envelope = |output: &Output| -> Value {
+        serde_json::from_str(stdout(output).trim()).unwrap_or_else(|_| panic!("{output:?}"))
+    };
+
+    let output = fixture.run(&["--json", "policy", "confirm", "a/b"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(envelope(&output)["error"]["code"], "usage");
+
+    let output = fixture.run(&[
+        "--json",
+        "--agent",
+        "a1",
+        "--offline",
+        "policy",
+        "confirm",
+        "a/b",
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(envelope(&output)["error"]["code"], "live_required");
+
+    // No mark: not_found before any request is sent.
+    for target in ["a/b", "a"] {
+        let output = fixture.run(&["--json", "--agent", "a1", "policy", "confirm", target]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let failure = envelope(&output);
+        assert_eq!(failure["error"]["code"], "not_found", "{failure}");
+        assert!(
+            failure["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("policy mark on {target}")),
+            "{failure}"
+        );
+    }
 }
 
 #[test]

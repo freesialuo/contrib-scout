@@ -133,6 +133,28 @@ pub fn pinned_url(source: &RepoName, commit: &str, path: &str) -> String {
     format!("https://github.com/{source}/blob/{commit}/{path}")
 }
 
+/// The `(source, commit, path)` of a [`pinned_url`]; `None` for any other URL.
+pub fn parse_pinned_url(url: &str) -> Option<(RepoName, String, String)> {
+    let rest = url.strip_prefix("https://github.com/")?;
+    let mut parts = rest.splitn(5, '/');
+    let (owner, name, blob, commit, path) = (
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+    );
+    let is_sha = (40..=64).contains(&commit.len()) && commit.bytes().all(|b| b.is_ascii_hexdigit());
+    if blob != "blob" || !is_sha || path.is_empty() {
+        return None;
+    }
+    Some((
+        RepoName::new(owner, name).ok()?,
+        commit.to_owned(),
+        path.to_owned(),
+    ))
+}
+
 /// Truncates to at most `max` bytes on a character boundary.
 pub fn truncate_text(text: &str, max: usize) -> (String, bool) {
     if text.len() <= max {
@@ -258,6 +280,18 @@ pub struct PolicyFetch {
     pub warnings: Vec<String>,
 }
 
+/// One candidate policy file in a [`Listing`]: its git blob id and whether
+/// it is a symbolic link (mode 120000).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedFile {
+    pub oid: String,
+    pub symlink: bool,
+}
+
+/// The candidate policy files of one source at one commit, by path
+/// ([`GitHubPolicyFiles::listing_at`]).
+pub type Listing = BTreeMap<String, ListedFile>;
+
 pub struct GitHubPolicyFiles {
     pub gateway: Arc<Gateway>,
     pub store: SharedStore,
@@ -316,6 +350,87 @@ impl GitHubPolicyFiles {
             store,
             config,
         }
+    }
+
+    /// The candidate policy files of each `(source, commit)`, found by the
+    /// same discovery listing as [`GitHubPolicyFiles::fetch_report`] but at
+    /// that commit and without text: one GraphQL query for all of them (none
+    /// when `sources` is empty). `None` when the repository or the commit
+    /// cannot be read (deleted, private, rewritten history, or any error
+    /// reported for it), so the listing is unknown, never empty by mistake.
+    pub fn listing_at(&self, sources: &[(RepoName, String)]) -> Result<Vec<Option<Listing>>> {
+        if sources.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut decls = Vec::new();
+        let mut body = String::new();
+        let mut vars = Map::new();
+        for (slot, (repo, commit)) in sources.iter().enumerate() {
+            listing_fields(slot, repo, commit, &mut decls, &mut vars, &mut body);
+            decls.push(format!("$c{slot}: String!"));
+            vars.insert(format!("c{slot}"), json!(commit));
+            body.push_str(&format!(
+                "    commit: object(expression: $c{slot}) {{ __typename }}\n  }}\n"
+            ));
+        }
+        let mut query = format!("query({}) {{\n{body}}}\n", decls.join(", "));
+        query.push_str(TREE_FRAGMENT);
+        let response = self.gateway.graphql(&query, &Value::Object(vars))?;
+        // A repository that is gone comes back as a null field plus an
+        // `errors` entry: unknown for that source, not a failed query.
+        let body: Value = response.json_body().context("parse GraphQL response")?;
+        let data = match body.get("data").filter(|data| !data.is_null()) {
+            Some(data) => data.clone(),
+            None => graphql_data(&response)?,
+        };
+        // A null field next to an error is not an answer: any error under
+        // `s{i}` makes source `i` unknown, and an error without a path makes
+        // every source unknown (a failed tree must never read as empty).
+        let errors: Vec<&Value> = body
+            .get("errors")
+            .and_then(Value::as_array)
+            .map(|errors| errors.iter().collect())
+            .unwrap_or_default();
+        let failed = |alias: &str| {
+            errors.iter().any(|error| {
+                match error
+                    .get("path")
+                    .and_then(Value::as_array)
+                    .and_then(|path| path.first())
+                {
+                    Some(first) => first.as_str() == Some(alias),
+                    None => true,
+                }
+            })
+        };
+        Ok((0..sources.len())
+            .map(|i| {
+                let alias = format!("s{i}");
+                if failed(&alias) {
+                    return None;
+                }
+                let repo = data.get(&alias).filter(|v| !v.is_null())?;
+                repo.get("commit").filter(|v| !v.is_null())?;
+                // Every readable commit has a root tree: a null one is a
+                // partial answer, not an empty repository.
+                repo.get("d0").filter(|v| !v.is_null())?;
+                let mut listing = Listing::new();
+                for found in listing_matches(repo) {
+                    // A blob without its id cannot be compared.
+                    if found.oid.is_empty() {
+                        return None;
+                    }
+                    listing.insert(
+                        found.path,
+                        ListedFile {
+                            oid: found.oid,
+                            symlink: found.symlink,
+                        },
+                    );
+                }
+                Some(listing)
+            })
+            .collect())
     }
 
     /// [`PolicyFiles::fetch`] with source details, absent paths and warnings.
@@ -616,29 +731,7 @@ impl GitHubPolicyFiles {
         for (slot, &i) in indices.iter().enumerate() {
             let state = &states[i];
             let commit = state.commit.as_deref().unwrap_or("HEAD");
-            decls.push(format!("$o{slot}: String!, $n{slot}: String!"));
-            vars.insert(format!("o{slot}"), json!(state.repo.owner()));
-            vars.insert(format!("n{slot}"), json!(state.repo.name()));
-            body.push_str(&format!(
-                "  s{slot}: repository(owner: $o{slot}, name: $n{slot}) {{\n"
-            ));
-            for (k, dir) in PROBE_DIRS.iter().enumerate() {
-                decls.push(format!("$d{slot}_{k}: String!"));
-                vars.insert(format!("d{slot}_{k}"), json!(format!("{commit}:{dir}")));
-                body.push_str(&format!(
-                    "    d{k}: object(expression: $d{slot}_{k}) {{ ...tree }}\n"
-                ));
-                for (c, name) in TEMPLATE_DIRS.iter().enumerate() {
-                    decls.push(format!("$t{slot}_{k}_{c}: String!"));
-                    vars.insert(
-                        format!("t{slot}_{k}_{c}"),
-                        json!(format!("{commit}:{}", join_path(dir, name))),
-                    );
-                    body.push_str(&format!(
-                        "    t{k}_{c}: object(expression: $t{slot}_{k}_{c}) {{ ...tree }}\n"
-                    ));
-                }
-            }
+            listing_fields(slot, &state.repo, commit, &mut decls, &mut vars, &mut body);
             if want_text {
                 for (j, path) in CANDIDATE_PATHS.iter().enumerate() {
                     decls.push(format!("$f{slot}_{j}: String!"));
@@ -665,49 +758,7 @@ impl GitHubPolicyFiles {
                 .get(format!("s{slot}"))
                 .filter(|v| !v.is_null())
                 .ok_or_else(|| anyhow!("GraphQL returned no repository {}", state.repo))?;
-            // Every listed tree with its path: each probed directory, then
-            // its template directories.
-            let entries_of = |alias: String| {
-                repo_data
-                    .get(alias)
-                    .and_then(|tree| tree.get("entries"))
-                    .and_then(Value::as_array)
-            };
-            let mut listed = Vec::new();
-            for (k, dir) in PROBE_DIRS.iter().enumerate() {
-                listed.push((dir.to_string(), entries_of(format!("d{k}"))));
-                for (c, name) in TEMPLATE_DIRS.iter().enumerate() {
-                    listed.push((join_path(dir, name), entries_of(format!("t{k}_{c}"))));
-                }
-            }
-            let mut matches = Vec::new();
-            for (dir, entries) in listed {
-                for entry in entries.into_iter().flatten() {
-                    if entry.get("type").and_then(Value::as_str) != Some("blob") {
-                        continue;
-                    }
-                    let Some(name) = entry.get("name").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let path = join_path(&dir, name);
-                    if candidate_rank(&path).is_none() {
-                        continue;
-                    }
-                    matches.push(Match {
-                        symlink: entry.get("mode").and_then(Value::as_u64) == Some(SYMLINK_MODE),
-                        path,
-                        oid: entry
-                            .get("oid")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned(),
-                        size: entry
-                            .pointer("/object/byteSize")
-                            .and_then(Value::as_u64)
-                            .unwrap_or_default(),
-                    });
-                }
-            }
+            let matches = listing_matches(repo_data);
             let exact_text = |path: &str, oid: &str| -> Option<(String, bool, u64)> {
                 let j = CANDIDATE_PATHS.iter().position(|c| *c == path)?;
                 let blob = repo_data.get(format!("f{j}")).filter(|v| !v.is_null())?;
@@ -847,6 +898,90 @@ impl GitHubPolicyFiles {
         }
         Ok(())
     }
+}
+
+/// The listing fields of one repository at `commit` for slot `s{slot}`:
+/// opens `s{slot}: repository(...) {` and lists every [`PROBE_DIRS`] entry
+/// (`d{k}`) and its [`TEMPLATE_DIRS`] (`t{k}_{c}`). The caller closes it.
+fn listing_fields(
+    slot: usize,
+    repo: &RepoName,
+    commit: &str,
+    decls: &mut Vec<String>,
+    vars: &mut Map<String, Value>,
+    body: &mut String,
+) {
+    decls.push(format!("$o{slot}: String!, $n{slot}: String!"));
+    vars.insert(format!("o{slot}"), json!(repo.owner()));
+    vars.insert(format!("n{slot}"), json!(repo.name()));
+    body.push_str(&format!(
+        "  s{slot}: repository(owner: $o{slot}, name: $n{slot}) {{\n"
+    ));
+    for (k, dir) in PROBE_DIRS.iter().enumerate() {
+        decls.push(format!("$d{slot}_{k}: String!"));
+        vars.insert(format!("d{slot}_{k}"), json!(format!("{commit}:{dir}")));
+        body.push_str(&format!(
+            "    d{k}: object(expression: $d{slot}_{k}) {{ ...tree }}\n"
+        ));
+        for (c, name) in TEMPLATE_DIRS.iter().enumerate() {
+            decls.push(format!("$t{slot}_{k}_{c}: String!"));
+            vars.insert(
+                format!("t{slot}_{k}_{c}"),
+                json!(format!("{commit}:{}", join_path(dir, name))),
+            );
+            body.push_str(&format!(
+                "    t{k}_{c}: object(expression: $t{slot}_{k}_{c}) {{ ...tree }}\n"
+            ));
+        }
+    }
+}
+
+/// Every candidate blob in one repository's listing ([`listing_fields`]).
+fn listing_matches(repo_data: &Value) -> Vec<Match> {
+    // Every listed tree with its path: each probed directory, then its
+    // template directories.
+    let entries_of = |alias: String| {
+        repo_data
+            .get(alias)
+            .and_then(|tree| tree.get("entries"))
+            .and_then(Value::as_array)
+    };
+    let mut listed = Vec::new();
+    for (k, dir) in PROBE_DIRS.iter().enumerate() {
+        listed.push((dir.to_string(), entries_of(format!("d{k}"))));
+        for (c, name) in TEMPLATE_DIRS.iter().enumerate() {
+            listed.push((join_path(dir, name), entries_of(format!("t{k}_{c}"))));
+        }
+    }
+    let mut matches = Vec::new();
+    for (dir, entries) in listed {
+        for entry in entries.into_iter().flatten() {
+            if entry.get("type").and_then(Value::as_str) != Some("blob") {
+                continue;
+            }
+            let Some(name) = entry.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let path = join_path(&dir, name);
+            if candidate_rank(&path).is_none() {
+                continue;
+            }
+            matches.push(Match {
+                symlink: entry.get("mode").and_then(Value::as_u64) == Some(SYMLINK_MODE),
+                path,
+                oid: entry
+                    .get("oid")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                size: entry
+                    .pointer("/object/byteSize")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default(),
+            });
+        }
+    }
+    matches
 }
 
 const TREE_FRAGMENT: &str =

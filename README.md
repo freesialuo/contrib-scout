@@ -90,7 +90,7 @@ The [CLI reference](https://github.com/freesialuo/contrib-scout/blob/main/docs/c
 | Group | Commands | Purpose |
 |---|---|---|
 | Discovery | `discover`, `candidates`, `repo show` | Find and rank repositories and issues |
-| AI policy | `policy files`, `policy set`, `policy show`, `policy unset`, `policy due`, `policy list` | Read raw policy text and record marks |
+| AI policy | `policy files`, `policy set`, `policy show`, `policy unset`, `policy confirm`, `policy due`, `policy list` | Read raw policy text, record marks, and re-stamp a due mark whose policy files are unchanged |
 | Issues | `issue show`, `issue mark`, `issue unmark`, `issue marks` | Read issues and record skip or shortlist marks |
 | Gates | `gate start`, `gate pr`, `gate log`, `claim list`, `claim renew`, `claim submit`, `claim release` | Live checks before starting work and before opening a PR, and the local claim on the issue |
 | Resume | `status [--all]` | Zero-request summary for a resuming agent: your claims with time left and last gate, due policy marks, shortlisted issues, tracked repos, and next steps |

@@ -3,7 +3,7 @@
 use contrib_scout_core::config::Config;
 use contrib_scout_core::freshness::Origin;
 use contrib_scout_core::gateway::{Budget, Gateway, HostPolicy};
-use contrib_scout_core::policy::files::{pinned_url, SHA_MEDIA_TYPE};
+use contrib_scout_core::policy::files::{parse_pinned_url, pinned_url, SHA_MEDIA_TYPE};
 use contrib_scout_core::policy::{GitHubPolicyFiles, PolicyFiles, CANDIDATE_PATHS};
 use contrib_scout_core::store::{CachedPolicyFile, SharedStore, Store, POLICY_SNAPSHOT_PATH};
 use contrib_scout_core::transport::fixture::Recorded;
@@ -1033,4 +1033,119 @@ fn marker_without_rows_is_a_cache_miss() {
             ("acme/widget".into(), "README.md".into()),
         ]
     );
+}
+
+#[test]
+fn pinned_urls_parse_back_and_others_do_not() {
+    let url = pinned_url(&repo(), REPO_SHA, ".github/PULL_REQUEST_TEMPLATE/bug.md");
+    assert_eq!(
+        parse_pinned_url(&url),
+        Some((
+            repo(),
+            REPO_SHA.to_owned(),
+            ".github/PULL_REQUEST_TEMPLATE/bug.md".to_owned()
+        ))
+    );
+    for other in [
+        "https://github.com/acme/widget",
+        "https://github.com/acme/widget/blob/main/README.md",
+        &format!("https://github.com/acme/widget/tree/{REPO_SHA}/docs"),
+        &format!("https://github.com/acme/widget/blob/{REPO_SHA}/"),
+        "https://widget.example/ai",
+    ] {
+        assert_eq!(parse_pinned_url(other), None, "{other}");
+    }
+}
+
+#[test]
+fn listing_at_lists_candidates_once_and_fails_closed() {
+    let h = harness(Config::default());
+    assert!(h.service.listing_at(&[]).unwrap().is_empty());
+    assert_eq!(h.fixture.request_count(), 0);
+
+    let commit = json!({"__typename": "Commit"});
+    let root = json!({"entries": [
+        blob_entry("CONTRIBUTING.md", "r-contrib", 10),
+        blob_entry("LICENSE", "r-license", 1000),
+        {"name": "AGENTS.md", "type": "blob", "mode": 0o120000, "oid": "r-link",
+         "object": {"byteSize": 9}},
+    ]});
+    let gone: RepoName = "acme/gone".parse().unwrap();
+    h.fixture.expect_graphql(ApiResponse::json(
+        200,
+        &json!({
+            "data": {
+                "s0": {"commit": commit, "d0": root},
+                // An empty root tree at a readable commit: nothing found.
+                "s1": {"commit": commit, "d0": {"entries": []}},
+                // The commit itself is unreadable (rewritten history).
+                "s2": {"commit": null},
+                "s3": null,
+                // A tree failed: its null must not read as empty.
+                "s4": {"commit": commit, "d0": null},
+            },
+            "errors": [
+                {"type": "NOT_FOUND", "path": ["s3"], "message": "Could not resolve to a Repository"},
+                {"type": "SERVICE_UNAVAILABLE", "path": ["s4", "d0"], "message": "Timeout"},
+            ],
+        }),
+    ));
+    let sources = [
+        (repo(), REPO_SHA.to_owned()),
+        (repo(), REPO_SHA_2.to_owned()),
+        (repo(), ORG_SHA.to_owned()),
+        (gone, REPO_SHA.to_owned()),
+        (repo(), REPO_SHA.to_owned()),
+    ];
+    let listings = h.service.listing_at(&sources).unwrap();
+    h.fixture.assert_drained();
+    assert_eq!(h.fixture.request_count(), 1);
+    let found = listings[0].as_ref().unwrap();
+    assert_eq!(
+        found.keys().collect::<Vec<_>>(),
+        ["AGENTS.md", "CONTRIBUTING.md"]
+    );
+    assert_eq!(found["CONTRIBUTING.md"].oid, "r-contrib");
+    assert!(!found["CONTRIBUTING.md"].symlink);
+    assert!(found["AGENTS.md"].symlink);
+    assert_eq!(listings[1].as_ref().map(|l| l.len()), Some(0));
+    assert_eq!(listings[2..], [None, None, None]);
+    // Each source is listed at its commit, which is also checked.
+    let Recorded::Graphql { variables, .. } = &h.fixture.requests()[0] else {
+        panic!("expected the listing query")
+    };
+    assert_eq!(variables["c1"], json!(REPO_SHA_2));
+    assert_eq!(variables["d1_1"], json!(format!("{REPO_SHA_2}:.github")));
+    assert_eq!(variables["n3"], json!("gone"));
+
+    // An error without a path could be about any source: all unknown.
+    h.fixture.expect_graphql(ApiResponse::json(
+        200,
+        &json!({
+            "data": {"s0": {"commit": commit, "d0": root}},
+            "errors": [{"message": "Something went wrong"}],
+        }),
+    ));
+    assert_eq!(h.service.listing_at(&sources[..1]).unwrap(), [None]);
+    h.fixture.assert_drained();
+
+    // Partial answers without an error are unknown too: a null root tree,
+    // or a candidate blob without its id.
+    h.fixture.expect_graphql(ApiResponse::json(
+        200,
+        &json!({"data": {
+            "s0": {"commit": commit, "d0": null},
+            "s1": {"commit": commit, "d0": {"entries": [
+                {"name": "CONTRIBUTING.md", "type": "blob", "mode": 0o100644},
+            ]}},
+            "s2": {"commit": commit, "d0": {"entries": [
+                {"name": "LICENSE", "type": "blob", "mode": 0o100644},
+            ]}},
+        }}),
+    ));
+    let listings = h.service.listing_at(&sources[..3]).unwrap();
+    // A non-candidate without an id does not matter.
+    assert_eq!(listings[..2], [None, None]);
+    assert_eq!(listings[2].as_ref().map(|l| l.len()), Some(0));
+    h.fixture.assert_drained();
 }

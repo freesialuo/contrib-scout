@@ -33,6 +33,15 @@ impl StoreMarks {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+
+    /// `policy confirm`: validates `mark`, then replaces `expected` with it
+    /// and appends a `confirm` history row ([`Store::confirm_mark`]).
+    /// `false` when the stored mark is no longer `expected`.
+    pub fn confirm(&self, expected: &PolicyMark, mark: &PolicyMark) -> Result<bool> {
+        mark.validate()
+            .map_err(|error| ScoutError::Usage(error.to_string()))?;
+        self.store().confirm_mark(expected, mark)
+    }
 }
 
 impl PolicyMarks for StoreMarks {

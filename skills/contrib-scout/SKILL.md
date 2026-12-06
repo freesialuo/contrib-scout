@@ -21,7 +21,7 @@ Use this skill when asked to find open-source issues to work on, to check whethe
 
 Every command that touches a repository returns `meta.reminders`. Read them before anything else:
 
-- `kind: "marked"` — another agent already read the policy. Respect `stance` and `note`. If `review_due: true` and you are about to invest in this repository, re-read the policy (`policy files`) and mark it again.
+- `kind: "marked"` — another agent already read the policy. Respect `stance` and `note`. If `review_due: true` and you are about to invest in this repository, run `policy confirm <target>`: it re-stamps the mark only if no candidate policy file (cited or not) changed since the mark's pinned commit and every quoted excerpt is identical. If it refuses (exit 2, naming what changed), re-read the policy (`policy files`) and mark it again with `policy set`.
 - `kind: "unmarked"` — nobody has read this repository's policy yet. If the repository interests you, read and mark it (below) before doing anything else with it. `gate start` will block with `policy_unmarked` until you do.
 - `kind: "issue_marked"` — an agent left a `skip` or `shortlist` mark on this issue; read its note. `changed_since_mark: true` means the issue changed after it was marked.
 - Repositories marked `bans`, issues marked `skip`, and issues carrying a label the policy mark forbids for AI (`--forbid-label`) are excluded from `discover` and `candidates` by default; the result says how many. Do not pass `--include-marked` to work around a ban or a forbidden label.
@@ -52,6 +52,7 @@ Every command that touches a repository returns `meta.reminders`. Read them befo
    ```
    - `--stance`: `bans`, `restricts`, `disclose`, `allows`, `welcomes`, `none_found`. Choose from the text, not from keywords alone; prohibitive words that are not about AI do not make a ban.
    - Evidence is mandatory: the file path (or external URL, e.g. a project website) with lines. A range covers at most 3 lines (`PATH:40-42`); longer ranges are rejected, so quote the decisive lines and repeat `--evidence` for separate passages. For `none_found`, list the paths you checked.
+   - When `policy files` lists an `owner/.github` source that exists, also cite one of its paths, present or absent (`--evidence owner/.github/AI_POLICY.md`), so a later `policy confirm` can compare it; `policy set` warns when you did not.
    - Capture scope: `--forbid-label L` for "no AI on these issues"; `--scope needs_prior_approval=true` when maintainer approval on the issue is required first; `--scope pr_text=human_written`, `--scope comments=human_written`, `--scope autonomous_agents=forbidden` as stated.
    - Capture PR requirements with `--require`: `disclose_in_pr`, `assisted_by_trailer`, `human_written_description`, `human_written_replies`, `maintainer_approval_on_issue`, `label_pr=LABEL`.
    - If the policy lives in the organization's `.github` repository and covers all its projects, mark the org (`policy set owner ...`). A repository mark overrides an org mark.
