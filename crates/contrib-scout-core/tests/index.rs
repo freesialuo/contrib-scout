@@ -536,6 +536,30 @@ fn a_capped_pass_stopped_early_keeps_the_pin() {
     assert_eq!(state.since, Some(at(10, 0)));
 }
 
+#[test]
+fn an_overlap_reaching_before_1970_lists_from_the_epoch() {
+    // Both are accepted by config validation: the first overflows chrono's
+    // date range, the second reaches back to the year 109.
+    for overlap in ["1000000000d", "100000w"] {
+        let config = Config {
+            index_overlap: overlap.into(),
+            ..Config::default()
+        };
+        config.validate().unwrap();
+        let h = harness_on(Store::memory().unwrap().shared(), 10, config);
+        seed_incremental(&h);
+        h.fixture.expect_get(
+            format!("{ALL_SINCE}1970-01-01T00:00:00Z"),
+            page(vec![issue(1, at(1, 0), "open", 0)], None),
+        );
+        let report = h.indexer.sync(&repo(), Freshness::Default).unwrap();
+        h.fixture.assert_drained();
+        assert!(!report.partial, "{overlap}");
+        assert_eq!(report.since, Some(DateTime::UNIX_EPOCH), "{overlap}");
+        assert_eq!(report.new_issues, 1, "{overlap}");
+    }
+}
+
 fn temp_db(name: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!(

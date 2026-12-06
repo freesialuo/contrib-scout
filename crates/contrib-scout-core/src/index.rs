@@ -165,6 +165,12 @@ impl SyncReport {
     pub fn has_changes(&self) -> bool {
         self.updated > 0
     }
+
+    /// The index may be stale: the sync stopped early, or was skipped because
+    /// another agent was syncing the repository. Callers set `meta.partial`.
+    pub fn stale(&self) -> bool {
+        self.partial || self.skipped == Some(SyncSkip::Locked)
+    }
 }
 
 pub trait IssueIndexer {
@@ -483,8 +489,16 @@ impl GitHubIndexer {
         }
 
         let first_pass = state.last_full_at.is_none();
+        // An overlap reaching before 1970 (or out of chrono's range) lists
+        // from the epoch: nothing on GitHub is older, and it formats as a
+        // valid `since`.
         let since = state.since.map(|since| {
-            since - chrono::TimeDelta::from_std(ttls.index_overlap).unwrap_or_default()
+            chrono::TimeDelta::from_std(ttls.index_overlap)
+                .ok()
+                .and_then(|overlap| since.checked_sub_signed(overlap))
+                .map_or(DateTime::UNIX_EPOCH, |since| {
+                    since.max(DateTime::UNIX_EPOCH)
+                })
         });
         report.first_pass = first_pass;
         report.since = since;

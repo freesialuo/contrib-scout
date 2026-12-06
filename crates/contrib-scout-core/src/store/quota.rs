@@ -309,15 +309,17 @@ impl Store {
             }
         }
 
+        // Inclusive, as in `requests_since` (what `quota` shows): with
+        // whole-second timestamps a row at the edge may be under a minute old.
         let count = |since: DateTime<Utc>, only: Option<Resource>| -> rusqlite::Result<u32> {
             match only {
                 Some(resource) => tx.query_row(
-                    "SELECT COUNT(*) FROM request_log WHERE resource = ?1 AND at > ?2",
+                    "SELECT COUNT(*) FROM request_log WHERE resource = ?1 AND at >= ?2",
                     params![resource.as_str(), since.timestamp()],
                     |row| row.get(0),
                 ),
                 None => tx.query_row(
-                    "SELECT COUNT(*) FROM request_log WHERE at > ?1",
+                    "SELECT COUNT(*) FROM request_log WHERE at >= ?1",
                     params![since.timestamp()],
                     |row| row.get(0),
                 ),

@@ -344,7 +344,7 @@ pub fn run(ctx: &mut Context<'_>, args: &SyncArgs) -> Result<Report> {
     report.meta.requests = metrics.requests;
     report.meta.served_304 = metrics.served_304;
     for sync in &run.reports {
-        report.meta.partial |= sync.partial;
+        report.meta.partial |= sync.stale();
         for warning in &sync.warnings {
             report.meta.warn(warning.clone());
         }

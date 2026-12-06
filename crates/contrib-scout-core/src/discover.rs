@@ -817,10 +817,22 @@ impl Discovery for Pipeline {
                 }
             }
 
-            // Stage 5: issue index.
-            if let Err(error) = self.indexer.sync(repo, mode) {
-                if run.failed(repo, Stage::Index, &error) {
-                    break;
+            // Stage 5: issue index. A sync stopped early (budget, quota,
+            // network) or skipped for another agent's sync leaves the index
+            // possibly stale: candidates are still listed, flagged partial.
+            match self.indexer.sync(repo, mode) {
+                Ok(sync) => {
+                    if sync.stale() && sync.warnings.is_empty() {
+                        run.warn(format!("issue index of {repo} was not fully refreshed"));
+                    }
+                    for warning in sync.warnings {
+                        run.warn(warning);
+                    }
+                }
+                Err(error) => {
+                    if run.failed(repo, Stage::Index, &error) {
+                        break;
+                    }
                 }
             }
             let rows = lock(&self.store).open_unassigned_issues(std::slice::from_ref(repo))?;

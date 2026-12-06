@@ -7,7 +7,7 @@ use contrib_scout_core::discover::{
     search_path, search_query, CandidateQuery, DiscoverQuery, Discovery, Pipeline, Stage,
 };
 use contrib_scout_core::gateway::{Budget, Gateway, HostPolicy};
-use contrib_scout_core::index::{IssueIndexer, SyncReport};
+use contrib_scout_core::index::{IssueIndexer, SyncReport, SyncSkip};
 use contrib_scout_core::models::{
     ClaimStatus, Evidence, IssueDetail, IssueRef, PolicyMark, PolicyScope, ReminderKind, Stance,
 };
@@ -1273,4 +1273,123 @@ fn discover_says_why_a_repo_lost_every_matching_issue_to_marks() {
             ),
         ]
     );
+}
+
+/// Returns a fixed sync report, as a sync stopped early or skipped would.
+struct ScriptedIndexer(SyncReport);
+
+impl IssueIndexer for ScriptedIndexer {
+    fn sync(&self, repo: &RepoName, _mode: Freshness) -> anyhow::Result<SyncReport> {
+        Ok(SyncReport {
+            repo: repo.clone(),
+            ..self.0.clone()
+        })
+    }
+
+    fn issue(&self, _issue: &IssueRef, _mode: Freshness) -> anyhow::Result<IssueDetail> {
+        Err(anyhow!("not used"))
+    }
+
+    fn issue_live(&self, _issue: &IssueRef, _live: LiveRead) -> anyhow::Result<Live<IssueDetail>> {
+        Err(anyhow!("not used"))
+    }
+}
+
+/// Runs discover over one repository with an indexed candidate issue, the
+/// index sync answering with `sync`.
+fn discover_with_sync(
+    name: &str,
+    sync: SyncReport,
+) -> contrib_scout_core::discover::DiscoverReport {
+    let h = harness(name, 50);
+    let gateway = Gateway::new(h.fixture.clone(), HostPolicy::default(), Budget::new(50))
+        .with_cache(h.store.clone())
+        .with_sleep(Arc::new(|_| {}));
+    let pipeline = Pipeline::new(Arc::new(gateway), h.store.clone(), Config::default())
+        .with_indexer(Arc::new(ScriptedIndexer(sync)));
+    insert_issue(
+        &h.db,
+        "a/one",
+        1,
+        "open",
+        &["good first issue"],
+        &[],
+        0,
+        json!({}),
+    );
+    h.fixture.expect_get(
+        search_path(&search_query(&query())),
+        ApiResponse::json(200, &search_json(&["a/one"])),
+    );
+    h.fixture.expect_get(
+        "/repos/a/one",
+        ApiResponse::json(200, &repo_json("a/one", false)),
+    );
+    h.fixture
+        .expect_graphql(ApiResponse::json(200, &activity_json()));
+    let report = pipeline.discover(&query(), Freshness::Default).unwrap();
+    h.fixture.assert_drained();
+    report
+}
+
+fn sync_report() -> SyncReport {
+    SyncReport::new(&"a/one".parse().unwrap())
+}
+
+#[test]
+fn a_partial_index_sync_marks_discover_partial_with_its_warnings() {
+    let mut sync = sync_report();
+    sync.partial = true;
+    sync.warnings
+        .push("sync of a/one stopped early: request budget exhausted".into());
+    let report = discover_with_sync("sync-partial", sync);
+    // Candidates from the half-synced index are still listed, flagged.
+    assert_eq!(report.repos.len(), 1);
+    assert!(report.partial);
+    assert_eq!(
+        report.warnings,
+        ["sync of a/one stopped early: request budget exhausted"]
+    );
+}
+
+#[test]
+fn a_partial_index_sync_without_warnings_still_explains_itself() {
+    let mut sync = sync_report();
+    sync.partial = true;
+    let report = discover_with_sync("sync-partial-silent", sync);
+    assert_eq!(report.repos.len(), 1);
+    assert!(report.partial);
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert!(
+        report.warnings[0].contains("a/one"),
+        "{:?}",
+        report.warnings
+    );
+}
+
+#[test]
+fn a_locked_index_sync_marks_discover_partial() {
+    let mut sync = sync_report();
+    sync.skipped = Some(SyncSkip::Locked);
+    sync.warnings
+        .push("another agent is syncing a/one; skipped".into());
+    let report = discover_with_sync("sync-locked", sync);
+    assert_eq!(report.repos.len(), 1);
+    assert!(report.partial);
+    assert_eq!(report.warnings, ["another agent is syncing a/one; skipped"]);
+}
+
+#[test]
+fn a_fresh_or_offline_index_skip_is_not_partial() {
+    for (name, skip) in [
+        ("sync-fresh", SyncSkip::Fresh),
+        ("sync-offline", SyncSkip::Offline),
+    ] {
+        let mut sync = sync_report();
+        sync.skipped = Some(skip);
+        let report = discover_with_sync(name, sync);
+        assert_eq!(report.repos.len(), 1);
+        assert!(!report.partial, "{skip:?}: {:?}", report.warnings);
+        assert!(report.warnings.is_empty(), "{skip:?}");
+    }
 }

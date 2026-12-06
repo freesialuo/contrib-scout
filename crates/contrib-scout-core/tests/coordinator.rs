@@ -95,6 +95,56 @@ fn search_has_its_own_minute_window() {
     assert!(b.reserve(Resource::Core, 1).is_ok());
 }
 
+/// `quota` (`requests_since`) and the reservation agree on which logged
+/// requests are inside a window, including one logged exactly at its edge.
+#[test]
+fn quota_and_reservation_share_the_window_boundary() {
+    let now = Utc::now();
+    let full = |window: &str| match window {
+        "minute" => WindowLimits {
+            per_minute: 1,
+            per_hour: 100,
+            search_per_minute: 100,
+        },
+        "hour" => WindowLimits {
+            per_minute: 100,
+            per_hour: 1,
+            search_per_minute: 100,
+        },
+        _ => WindowLimits {
+            per_minute: 100,
+            per_hour: 100,
+            search_per_minute: 1,
+        },
+    };
+    let cases = [
+        ("minute", Resource::Core, TimeDelta::minutes(1)),
+        ("hour", Resource::Core, TimeDelta::hours(1)),
+        ("search", Resource::Search, TimeDelta::minutes(1)),
+    ];
+    for (window, resource, span) in cases {
+        for age in [
+            span - TimeDelta::seconds(1),
+            span,
+            span + TimeDelta::seconds(1),
+        ] {
+            let mut store = Store::memory().unwrap();
+            store
+                .log_request(resource, None, Some(200), now - age)
+                .unwrap();
+            let shown = store.requests_since(Some(resource), now - span).unwrap();
+            let refused = store
+                .reserve_requests(resource, 1, None, 0, full(window), now)
+                .is_err();
+            assert_eq!(
+                refused,
+                shown == 1,
+                "{window} window, request {age} old: quota shows {shown} used"
+            );
+        }
+    }
+}
+
 #[test]
 fn gateway_waits_once_for_a_full_minute_window_then_fails() {
     let path = temp_db("window-wait");
