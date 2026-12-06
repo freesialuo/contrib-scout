@@ -226,13 +226,13 @@ fn status_summarizes_own_claims_gates_marks_and_tracking_with_zero_requests() {
     assert_eq!(due[0]["review_due"], true);
     assert_eq!(due[0]["note"], "AI only if disclosed");
 
-    // Active shortlist marks only, the same object as `issue marks`.
-    let shortlisted = data["shortlisted"].as_array().unwrap();
-    assert_eq!(shortlisted.len(), 1, "{shortlisted:?}");
-    assert_eq!(shortlisted[0]["mark"]["issue"], "o/r#5");
-    assert_eq!(shortlisted[0]["mark"]["verdict"], "shortlist");
-    // Not in the local index: unknown.
-    assert_eq!(shortlisted[0]["changed_since_mark"], Value::Null);
+    // Shortlist marks `candidates` would list; o/r#5 is not in the local
+    // index, so it is only counted.
+    assert_eq!(data["shortlisted"], json!([]));
+    assert_eq!(
+        data["shortlisted_hidden"],
+        json!({"closed": 0, "claimed": 0, "not_indexed": 1, "excluded": 0})
+    );
 
     let tracked = data["tracked"].as_array().unwrap();
     assert_eq!(tracked.len(), 1, "{tracked:?}");
@@ -302,6 +302,7 @@ fn status_on_an_empty_database_needs_no_gh_and_sends_nothing() {
             "other_claims": 0,
             "policy_due": [],
             "shortlisted": [],
+            "shortlisted_hidden": {"closed": 0, "claimed": 0, "not_indexed": 0, "excluded": 0},
             "tracked": [],
             "next_steps": [],
         })

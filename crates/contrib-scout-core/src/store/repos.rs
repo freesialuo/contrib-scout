@@ -35,21 +35,28 @@ impl StoredIssueMark {
         self.verdict.eq_ignore_ascii_case("shortlist")
     }
 
-    /// The issue's `updated_at` or comment count differ from the snapshot
-    /// taken when it was marked (§5b; computed locally, zero requests).
+    /// The issue changed since it was marked (§5b; computed locally, zero
+    /// requests), by the same rule as `issue marks`
+    /// ([`changed_since_snapshot`](crate::issue_marks::changed_since_snapshot)).
     pub fn changed_since(&self, row: &IssueRow) -> bool {
-        self.seen_updated_at
-            .is_some_and(|seen| seen.timestamp() != row.updated_at.timestamp())
-            || self.seen_comments.is_some_and(|seen| seen != row.comments)
+        crate::issue_marks::changed_since_snapshot(
+            self.seen_updated_at,
+            self.seen_comments,
+            self.marked_at,
+            row,
+        )
     }
 }
 
-/// An indexed issue plus whether its raw JSON says it is a pull request.
+/// An indexed issue plus what its raw JSON says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexedIssue {
     pub row: IssueRow,
     /// GitHub's issues API also lists PRs (`pull_request` key); they are never candidates.
     pub is_pull_request: bool,
+    /// The start of the body as indexed
+    /// ([`body_excerpt`](super::issues::body_excerpt)); `None` without a body.
+    pub body_excerpt: Option<String>,
 }
 
 const REPO_COLUMNS: &str = "repo, archived, fork, license, default_branch, language, description, \
@@ -327,10 +334,13 @@ impl Store {
                 continue;
             }
             let assignees: Vec<String> = serde_json::from_str(&assignees).unwrap_or_default();
-            let is_pull_request = raw
+            let raw = raw
                 .as_deref()
-                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+            let is_pull_request = raw
+                .as_ref()
                 .is_some_and(|raw| raw.get("pull_request").is_some_and(|v| !v.is_null()));
+            let body_excerpt = raw.as_ref().and_then(super::issues::indexed_body_excerpt);
             out.push(IndexedIssue {
                 row: IssueRow {
                     issue: IssueRef::new(repo, u64::try_from(number).unwrap_or_default()),
@@ -344,6 +354,7 @@ impl Store {
                     fetched_at: from_unix(fetched)?,
                 },
                 is_pull_request,
+                body_excerpt,
             });
         }
         Ok(out)

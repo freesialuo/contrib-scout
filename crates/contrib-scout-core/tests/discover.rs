@@ -295,6 +295,7 @@ fn discover_cold_then_warm_within_ttl_makes_zero_requests() {
     assert_eq!(kept.candidates.len(), 1, "only the labelled issue");
     assert_eq!(kept.candidates[0].issue.issue.number, 1);
     assert_eq!(report.excluded_marked, 1);
+    assert!(report.unchecked.is_empty(), "{:?}", report.unchecked);
     let stages: Vec<(String, Stage)> = report
         .excluded
         .iter()
@@ -470,6 +471,35 @@ fn budget_exhaustion_stops_the_run_with_partial_results() {
         .iter()
         .any(|w| w.contains("stopped at a/one")));
     assert_eq!(report.reminders.len(), 1, "c/two was never touched");
+    // Stopped at a/one's activity stage: neither repository was evaluated.
+    let unchecked: Vec<String> = report.unchecked.iter().map(ToString::to_string).collect();
+    assert_eq!(unchecked, ["a/one", "c/two"]);
+    assert!(report.excluded.is_empty(), "{:?}", report.excluded);
+}
+
+#[test]
+fn a_run_stopped_at_metadata_lists_every_repository_it_did_not_evaluate() {
+    let h = harness("unchecked", 1);
+    h.store
+        .lock()
+        .unwrap()
+        .put_mark(&mark("x/banned", Stance::Bans))
+        .unwrap();
+    h.fixture.expect_get(
+        search_path(&search_query(&query())),
+        ApiResponse::json(200, &search_json(&["x/banned", "a/one", "c/two"])),
+    );
+    let report = h.pipeline.discover(&query(), Freshness::Default).unwrap();
+    h.fixture.assert_drained();
+    assert!(report.partial);
+    // The Bans repository was evaluated (zero requests) and excluded; the
+    // budget ran out on a/one's metadata, so a/one and c/two went unchecked.
+    let excluded: Vec<String> = report.excluded.iter().map(|e| e.repo.to_string()).collect();
+    assert_eq!(excluded, ["x/banned"]);
+    let unchecked: Vec<String> = report.unchecked.iter().map(ToString::to_string).collect();
+    assert_eq!(unchecked, ["a/one", "c/two"]);
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["unchecked"], json!(["a/one", "c/two"]));
 }
 
 #[test]
@@ -1334,6 +1364,127 @@ fn discover_with_sync(
 
 fn sync_report() -> SyncReport {
     SyncReport::new(&"a/one".parse().unwrap())
+}
+
+/// Discover over a/one then c/two with every index sync cut short by a
+/// request limit; a/one has a qualifying indexed issue when `indexed`. The
+/// budget (3) covers the search and a/one's metadata and activity, so c/two
+/// stops the run at its metadata stage.
+fn discover_with_limited_sync(
+    name: &str,
+    indexed: bool,
+) -> contrib_scout_core::discover::DiscoverReport {
+    let h = harness(name, 3);
+    let gateway = Gateway::new(h.fixture.clone(), HostPolicy::default(), Budget::new(3))
+        .with_cache(h.store.clone())
+        .with_sleep(Arc::new(|_| {}));
+    let pipeline = Pipeline::new(Arc::new(gateway), h.store.clone(), Config::default())
+        .with_indexer(Arc::new(ScriptedIndexer(limited_sync())));
+    if indexed {
+        insert_issue(
+            &h.db,
+            "a/one",
+            1,
+            "open",
+            &["good first issue"],
+            &[],
+            0,
+            json!({}),
+        );
+    }
+    h.fixture.expect_get(
+        search_path(&search_query(&query())),
+        ApiResponse::json(200, &search_json(&["a/one", "c/two"])),
+    );
+    h.fixture.expect_get(
+        "/repos/a/one",
+        ApiResponse::json(200, &repo_json("a/one", false)),
+    );
+    h.fixture
+        .expect_graphql(ApiResponse::json(200, &activity_json()));
+    let report = pipeline.discover(&query(), Freshness::Default).unwrap();
+    h.fixture.assert_drained();
+    report
+}
+
+/// A sync report as the indexer returns it when a request limit cut it short.
+fn limited_sync() -> SyncReport {
+    let mut sync = sync_report();
+    sync.partial = true;
+    sync.limit_reached = true;
+    sync.warnings
+        .push("sync stopped early: request budget exhausted".into());
+    sync
+}
+
+#[test]
+fn a_sync_cut_short_by_a_request_limit_leaves_an_empty_repository_unchecked() {
+    // Already-indexed issues still qualify: a/one is listed, flagged partial.
+    let report = discover_with_limited_sync("sync-limit-kept", true);
+    assert!(report.partial);
+    assert_eq!(report.repos.len(), 1);
+    assert!(report.excluded.is_empty(), "{:?}", report.excluded);
+    let unchecked: Vec<String> = report.unchecked.iter().map(ToString::to_string).collect();
+    assert_eq!(unchecked, ["c/two"]);
+
+    // Nothing indexed yet: a/one is unchecked, not excluded as empty.
+    let report = discover_with_limited_sync("sync-limit-empty", false);
+    assert!(report.partial);
+    assert!(report.repos.is_empty());
+    assert!(report.excluded.is_empty(), "{:?}", report.excluded);
+    let unchecked: Vec<String> = report.unchecked.iter().map(ToString::to_string).collect();
+    assert_eq!(unchecked, ["a/one", "c/two"]);
+}
+
+#[test]
+fn a_limited_sync_does_not_stop_a_run_over_cached_repositories() {
+    let h = harness("warm-limit", 50);
+    for repo in ["a/one", "c/two"] {
+        insert_issue(
+            &h.db,
+            repo,
+            1,
+            "open",
+            &["good first issue"],
+            &[],
+            0,
+            json!({}),
+        );
+    }
+    let pipeline = |sync: SyncReport| {
+        let gateway = Gateway::new(h.fixture.clone(), HostPolicy::default(), Budget::new(50))
+            .with_cache(h.store.clone())
+            .with_sleep(Arc::new(|_| {}));
+        Pipeline::new(Arc::new(gateway), h.store.clone(), Config::default())
+            .with_indexer(Arc::new(ScriptedIndexer(sync)))
+    };
+    h.fixture.expect_get(
+        search_path(&search_query(&query())),
+        ApiResponse::json(200, &search_json(&["a/one", "c/two"])),
+    );
+    for repo in ["a/one", "c/two"] {
+        h.fixture.expect_get(
+            format!("/repos/{repo}"),
+            ApiResponse::json(200, &repo_json(repo, false)),
+        );
+        h.fixture
+            .expect_graphql(ApiResponse::json(200, &activity_json()));
+    }
+    let first = pipeline(sync_report())
+        .discover(&query(), Freshness::Default)
+        .unwrap();
+    h.fixture.assert_drained();
+    assert_eq!(first.repos.len(), 2);
+
+    // Second run: search, profiles and activity cached; every index sync is
+    // cut short by a limit. Both repositories are still listed from the index.
+    let second = pipeline(limited_sync())
+        .discover(&query(), Freshness::Default)
+        .unwrap();
+    assert_eq!(h.fixture.request_count(), 5, "nothing new was fetched");
+    assert_eq!(second.repos.len(), 2, "cached repositories still listed");
+    assert!(second.partial);
+    assert!(second.unchecked.is_empty(), "{:?}", second.unchecked);
 }
 
 #[test]

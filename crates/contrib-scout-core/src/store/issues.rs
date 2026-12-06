@@ -136,13 +136,49 @@ fn same_index_fields(a: &IssueRow, b: &IssueRow) -> bool {
         && a.updated_at == b.updated_at
 }
 
-/// `raw_json` for the index: GitHub's JSON without the `body`, which is
-/// fetched on demand (§6) and would only grow every row `candidates` reads.
+/// Characters of the body kept in the index as [`body_excerpt`].
+pub const BODY_EXCERPT_CHARS: usize = 600;
+/// `raw_json` key holding the excerpt written by [`index_json`].
+const BODY_EXCERPT_KEY: &str = "body_excerpt";
+
+/// The first [`BODY_EXCERPT_CHARS`] characters of `body` with every run of
+/// whitespace collapsed to one space, plus `…` when cut; `None` when blank.
+pub fn body_excerpt(body: &str) -> Option<String> {
+    let collapsed = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    Some(match collapsed.char_indices().nth(BODY_EXCERPT_CHARS) {
+        Some((cut, _)) => format!("{}…", collapsed[..cut].trim_end()),
+        None => collapsed,
+    })
+}
+
+/// The excerpt stored in an index row's `raw_json`; rows written before the
+/// excerpt existed may still carry the whole `body`.
+pub(crate) fn indexed_body_excerpt(raw: &Value) -> Option<String> {
+    match raw.get(BODY_EXCERPT_KEY).and_then(Value::as_str) {
+        Some(excerpt) => Some(excerpt.to_owned()),
+        None => raw
+            .get("body")
+            .and_then(Value::as_str)
+            .and_then(body_excerpt),
+    }
+}
+
+/// `raw_json` for the index: GitHub's JSON with the `body`, which is fetched
+/// on demand (§6) and would only grow every row `candidates` reads, replaced
+/// by its [`body_excerpt`] under `body_excerpt`.
 fn index_json(raw: &Value) -> String {
     match raw {
         Value::Object(map) if map.contains_key("body") => {
             let mut map = map.clone();
-            map.remove("body");
+            let excerpt = map
+                .remove("body")
+                .and_then(|body| body.as_str().and_then(body_excerpt));
+            if let Some(excerpt) = excerpt {
+                map.insert(BODY_EXCERPT_KEY.to_owned(), Value::String(excerpt));
+            }
             Value::Object(map).to_string()
         }
         _ => raw.to_string(),

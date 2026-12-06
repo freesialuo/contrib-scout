@@ -404,3 +404,252 @@ fn candidates_carry_triage_and_filter_on_it() {
     let bad = fixture.run(&["candidates", "--triage", "bogus"]);
     assert_eq!(bad.status.code(), Some(2), "{bad:?}");
 }
+
+/// A mark with no snapshot, as `issue mark` writes before the issue is indexed.
+fn unindexed_mark(store: &mut Store, issue: &str, verdict: IssueVerdict, marked_days_ago: i64) {
+    store
+        .put_issue_mark(&IssueMark {
+            issue: issue.parse().unwrap(),
+            verdict,
+            reason: (verdict == IssueVerdict::Skip).then_some(SkipReason::TooLarge),
+            note: "marked before indexing".into(),
+            seen_updated_at: None,
+            seen_comments: None,
+            marked_by: "agent-m".parse().unwrap(),
+            marked_at: Utc::now() - TimeDelta::days(marked_days_ago),
+            expires_at: None,
+        })
+        .unwrap();
+}
+
+/// The entries of `list` keyed by the string at `path` (an issue ref).
+fn by_ref<'a>(list: &'a Value, path: &[&str]) -> Vec<(String, &'a Value)> {
+    list.as_array()
+        .unwrap_or_else(|| panic!("{list}"))
+        .iter()
+        .map(|entry| {
+            let mut at = entry;
+            for key in path {
+                at = &at[*key];
+            }
+            (at.as_str().unwrap().to_owned(), entry)
+        })
+        .collect()
+}
+
+fn changed_of(list: &[(String, &Value)], issue: &str) -> Value {
+    list.iter()
+        .find(|(r, _)| r == issue)
+        .unwrap_or_else(|| panic!("{issue} not listed"))
+        .1["changed_since_mark"]
+        .clone()
+}
+
+#[test]
+fn a_mark_made_before_indexing_is_changed_everywhere_once_the_issue_is_updated() {
+    let fixture = Fixture::new("pre-index-mark");
+    // The mark is written first, so it has no snapshot.
+    let marked = envelope(&fixture.run(&[
+        "--json",
+        "--agent",
+        "agent-m",
+        "issue",
+        "mark",
+        "o/r#1",
+        "--verdict",
+        "shortlist",
+        "--note",
+        "marked before indexing",
+    ]));
+    assert_eq!(marked["data"]["mark"]["seen_updated_at"], Value::Null);
+    let mut store = fixture.store();
+    // Moved five days back, then indexed as updated two days ago.
+    unindexed_mark(&mut store, "o/r#1", IssueVerdict::Shortlist, 5);
+    // Control: indexed as last updated before it was marked.
+    unindexed_mark(&mut store, "o/r#2", IssueVerdict::Shortlist, 5);
+    store
+        .save_issues(&[row("o/r#1", 9, 2), row("o/r#2", 9, 7)])
+        .unwrap();
+
+    let inbox = envelope(&fixture.run(&["--json", "--agent", "agent-a", "issue", "inbox"]));
+    assert_eq!(refs(&inbox["data"], "changed"), ["o/r#1"], "{inbox}");
+    assert_eq!(
+        inbox["data"]["counts"],
+        json!({"new": 0, "changed": 1, "shortlisted": 1, "skipped": 0})
+    );
+    assert_eq!(
+        inbox["data"]["changed"][0]["mark"]["changed_since_mark"],
+        true
+    );
+
+    let changed = envelope(&fixture.run(&[
+        "--json",
+        "--agent",
+        "agent-a",
+        "candidates",
+        "--triage",
+        "changed",
+    ]));
+    assert_eq!(refs(&changed["data"], "candidates"), ["o/r#1"]);
+    let pool = envelope(&fixture.run(&[
+        "--json",
+        "--agent",
+        "agent-a",
+        "candidates",
+        "--triage",
+        "shortlisted",
+    ]));
+    assert_eq!(refs(&pool["data"], "candidates"), ["o/r#2"]);
+
+    let marks = envelope(&fixture.run(&["--json", "issue", "marks"]));
+    let marks = by_ref(&marks["data"], &["mark", "issue"]);
+    assert_eq!(changed_of(&marks, "o/r#1"), true);
+    assert_eq!(changed_of(&marks, "o/r#2"), false);
+
+    let status = envelope(&fixture.run(&["--json", "--agent", "agent-a", "status"]));
+    let shortlisted = by_ref(&status["data"]["shortlisted"], &["mark", "issue"]);
+    assert_eq!(changed_of(&shortlisted, "o/r#1"), true, "{status}");
+    assert_eq!(changed_of(&shortlisted, "o/r#2"), false, "{status}");
+}
+
+/// Shortlist marks on: o/r#1 open; o/r#2 closed; o/r#3 open, claimed by
+/// agent-b; o/r#4 not indexed; o/r#5 open, assigned; o/r#6 open, claimed by
+/// agent-a.
+fn shortlist_states(name: &str) -> Fixture {
+    let fixture = Fixture::new(name);
+    let mut store = fixture.store();
+    let mut closed = row("o/r#2", 9, 9);
+    closed.0.state = IssueState::Closed;
+    let mut assigned = row("o/r#5", 9, 9);
+    assigned.0.assignees = vec!["someone".into()];
+    let rows = vec![
+        row("o/r#1", 9, 9),
+        closed,
+        row("o/r#3", 9, 9),
+        assigned,
+        row("o/r#6", 9, 9),
+    ];
+    store.save_issues(&rows).unwrap();
+    for (issue, _) in &rows {
+        mark(&mut store, issue, IssueVerdict::Shortlist, false, None);
+    }
+    unindexed_mark(&mut store, "o/r#4", IssueVerdict::Shortlist, 1);
+    let now = Utc::now();
+    for (issue, agent) in [("o/r#3", "agent-b"), ("o/r#6", "agent-a")] {
+        store
+            .claim_issue(
+                &issue.parse().unwrap(),
+                &agent.parse().unwrap(),
+                now,
+                now + TimeDelta::hours(1),
+                None,
+            )
+            .unwrap();
+    }
+    fixture
+}
+
+#[test]
+fn issue_marks_carry_the_indexed_issue_state() {
+    let fixture = shortlist_states("mark-state");
+    let marks = envelope(&fixture.run(&["--json", "issue", "marks"]));
+    let mut states: Vec<(String, String)> = by_ref(&marks["data"], &["mark", "issue"])
+        .into_iter()
+        .map(|(issue, entry)| (issue, entry["issue_state"].as_str().unwrap().to_owned()))
+        .collect();
+    states.sort();
+    let expected: Vec<(String, String)> = [
+        ("o/r#1", "open"),
+        ("o/r#2", "closed"),
+        ("o/r#3", "open"),
+        ("o/r#4", "unknown"),
+        ("o/r#5", "open"),
+        ("o/r#6", "open"),
+    ]
+    .iter()
+    .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+    .collect();
+    assert_eq!(states, expected);
+}
+
+#[test]
+fn status_shortlisted_lists_what_candidates_lists_and_counts_the_rest() {
+    let fixture = shortlist_states("status-shortlist");
+    let status = envelope(&fixture.run(&["--json", "--agent", "agent-a", "status"]));
+    let data = &status["data"];
+    let listed: Vec<String> = by_ref(&data["shortlisted"], &["mark", "issue"])
+        .into_iter()
+        .map(|(issue, _)| issue)
+        .collect();
+    let pool = envelope(&fixture.run(&[
+        "--json",
+        "--agent",
+        "agent-a",
+        "candidates",
+        "--triage",
+        "shortlisted",
+    ]));
+    assert_eq!(sorted(listed.clone()), ["o/r#1", "o/r#6"], "{data}");
+    assert_eq!(sorted(listed), sorted(refs(&pool["data"], "candidates")));
+    for entry in data["shortlisted"].as_array().unwrap() {
+        assert_eq!(entry["issue_state"], "open", "{entry}");
+    }
+    assert_eq!(
+        data["shortlisted_hidden"],
+        json!({"closed": 1, "claimed": 1, "not_indexed": 1, "excluded": 1}),
+        "{data}"
+    );
+    let steps = data["next_steps"].as_array().unwrap();
+    assert!(
+        steps.iter().any(|s| s
+            .as_str()
+            .unwrap()
+            .starts_with("1 shortlisted issue(s) closed")),
+        "{steps:?}"
+    );
+
+    // Without an agent id every claim hides its issue, as in `candidates`.
+    let anonymous = envelope(&fixture.run(&["--json", "status"]));
+    let listed: Vec<String> = by_ref(&anonymous["data"]["shortlisted"], &["mark", "issue"])
+        .into_iter()
+        .map(|(issue, _)| issue)
+        .collect();
+    assert_eq!(listed, ["o/r#1"]);
+    assert_eq!(anonymous["data"]["shortlisted_hidden"]["claimed"], 2);
+}
+
+#[test]
+fn inbox_and_candidates_entries_carry_a_body_excerpt_from_the_index() {
+    let fixture = Fixture::new("body-excerpt");
+    let mut store = fixture.store();
+    let long = format!("  First line\n\n\tsecond   line {}", "é".repeat(700));
+    let (with_body, _) = row("o/r#1", 2, 2);
+    let (no_body, _) = row("o/r#2", 3, 3);
+    let (null_body, _) = row("o/r#3", 4, 4);
+    store
+        .save_issues(&[
+            (with_body, json!({ "body": long })),
+            (no_body, json!({})),
+            (null_body, json!({ "body": null })),
+        ])
+        .unwrap();
+
+    let inbox = envelope(&fixture.run(&["--json", "issue", "inbox"]));
+    let new = by_ref(&inbox["data"]["new"], &["issue", "issue"]);
+    assert_eq!(new[0].0, "o/r#1");
+    let excerpt = new[0].1["body_excerpt"].as_str().unwrap();
+    assert!(
+        excerpt.starts_with("First line second line éé"),
+        "{excerpt}"
+    );
+    assert!(excerpt.ends_with('…'), "{excerpt}");
+    assert_eq!(excerpt.chars().count(), 601, "{excerpt}");
+    assert_eq!(new[0].1["issue"]["comments"], 1);
+    assert_eq!(new[1].1["body_excerpt"], Value::Null, "{}", new[1].1);
+    assert_eq!(new[2].1["body_excerpt"], Value::Null, "{}", new[2].1);
+
+    let candidates = envelope(&fixture.run(&["--json", "candidates"]));
+    let listed = by_ref(&candidates["data"]["candidates"], &["issue", "issue"]);
+    let first = listed.iter().find(|(r, _)| r == "o/r#1").unwrap().1;
+    assert_eq!(first["body_excerpt"].as_str(), Some(excerpt));
+}

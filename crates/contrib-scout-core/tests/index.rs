@@ -303,6 +303,7 @@ fn budget_exhaustion_is_partial_and_the_next_run_resumes() {
     );
     let report = h.indexer.sync(&repo(), Freshness::Default).unwrap();
     assert!(report.partial);
+    assert!(report.limit_reached, "the budget is a request limit");
     assert_eq!(report.new_issues, 2);
     assert_eq!(report.watermark, Some(at(2, 0)));
     assert!(
@@ -328,6 +329,7 @@ fn budget_exhaustion_is_partial_and_the_next_run_resumes() {
     let report = h.indexer.sync(&repo(), Freshness::Default).unwrap();
     h.fixture.assert_drained();
     assert!(!report.partial && report.first_pass);
+    assert!(!report.limit_reached);
     assert_eq!((report.new_issues, report.unchanged), (1, 1));
     let state = store.lock().unwrap().sync_state(&repo()).unwrap();
     assert!(!state.partial);
@@ -349,6 +351,10 @@ fn unsafe_listing_link_is_refused() {
     );
     let report = h.indexer.sync(&repo(), Freshness::Default).unwrap();
     assert!(report.partial);
+    assert!(
+        !report.limit_reached,
+        "a refused link is not a request limit"
+    );
     assert_eq!(h.fixture.request_count(), 2);
 }
 
@@ -742,11 +748,13 @@ fn a_sync_still_holds_the_shared_slot_for_older_binaries() {
 }
 
 #[test]
-fn stored_index_json_drops_the_body() {
+fn stored_index_json_keeps_a_body_excerpt_not_the_body() {
     let db = temp_db("index-body");
     let h = harness_on(Store::open(&db).unwrap().shared(), 10, Config::default());
+    let mut long = issue(2, at(1, 0), "open", 0);
+    long["body"] = json!(format!("Steps:\r\n\r\n1. run   it\n{}", "x".repeat(2000)));
     h.fixture
-        .expect_get(FIRST, page(vec![issue(1, at(1, 0), "open", 0)], None));
+        .expect_get(FIRST, page(vec![issue(1, at(1, 0), "open", 0), long], None));
     h.indexer.sync(&repo(), Freshness::Default).unwrap();
     let conn = rusqlite::Connection::open(&db).unwrap();
     let raw: String = conn
@@ -758,6 +766,21 @@ fn stored_index_json_drops_the_body() {
     assert!(raw.get("body").is_none(), "{raw}");
     assert_eq!(raw["number"], 1);
     assert_eq!(raw["title"], "Issue 1");
+
+    // The excerpt is whitespace-collapsed and cut at 600 characters.
+    let rows = h.store.lock().unwrap().open_issues(&[]).unwrap();
+    let excerpt = |number: u64| {
+        rows.iter()
+            .find(|r| r.row.issue.number == number)
+            .unwrap()
+            .body_excerpt
+            .clone()
+    };
+    assert_eq!(excerpt(1).as_deref(), Some("Body of 1"));
+    let long = excerpt(2).unwrap();
+    assert!(long.starts_with("Steps: 1. run it xxx"), "{long}");
+    assert_eq!(long.chars().count(), 601, "{long}");
+    assert!(long.ends_with('…'), "{long}");
 }
 
 // ---------------------------------------------------------------------------

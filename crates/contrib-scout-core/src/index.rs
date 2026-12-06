@@ -152,6 +152,24 @@ pub struct SyncReport {
     pub watermark: Option<DateTime<Utc>>,
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Set with `partial` when the request budget, the quota reserve or the
+    /// shared window stopped the sync ([`is_request_limit`]); internal, so
+    /// `discover` can stop its run too. Not serialized.
+    #[serde(skip)]
+    pub limit_reached: bool,
+}
+
+/// Request-limit errors: the budget, the quota reserve, the shared window.
+/// Every later request of the invocation would fail the same way.
+pub fn is_request_limit(error: &anyhow::Error) -> bool {
+    matches!(
+        ScoutError::find(error),
+        Some(
+            ScoutError::BudgetExhausted { .. }
+                | ScoutError::QuotaReserved { .. }
+                | ScoutError::WindowLimit { .. }
+        )
+    )
 }
 
 impl SyncReport {
@@ -173,6 +191,7 @@ impl SyncReport {
             skipped: None,
             watermark: None,
             warnings: Vec::new(),
+            limit_reached: false,
         }
     }
 
@@ -569,6 +588,7 @@ impl GitHubIndexer {
                 Ok(response) => response,
                 Err(error) if resumable(&error) => {
                     report.partial = true;
+                    report.limit_reached = is_request_limit(&error);
                     report
                         .warnings
                         .push(format!("sync of {repo} stopped early: {error:#}"));

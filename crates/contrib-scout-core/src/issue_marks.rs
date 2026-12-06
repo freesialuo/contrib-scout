@@ -13,7 +13,7 @@
 //! was not indexed at mark time).
 
 use crate::error::{Result, ScoutError};
-use crate::models::{AgentId, IssueRef, IssueRow, ParseError, Reminder, ReminderKind};
+use crate::models::{AgentId, IssueRef, IssueRow, IssueState, ParseError, Reminder, ReminderKind};
 use crate::policy::reminders::reminder_for;
 use crate::store::Store;
 use chrono::{DateTime, Utc};
@@ -261,6 +261,13 @@ pub struct IssueMarkFilter {
     pub active_at: Option<DateTime<Utc>>,
 }
 
+/// `issue_state` of a mark whose issue is not in the local index.
+pub const STATE_NOT_INDEXED: &str = "unknown";
+
+fn not_indexed_state() -> IssueState {
+    IssueState::Unknown(STATE_NOT_INDEXED.to_owned())
+}
+
 /// A mark compared with the current index row.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssueMarkStatus {
@@ -272,6 +279,10 @@ pub struct IssueMarkStatus {
     pub current_updated_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub current_comments: Option<u32>,
+    /// The index's state of the issue (`open`, `closed`, or `gone` once
+    /// GitHub stopped serving it), or [`STATE_NOT_INDEXED`].
+    #[serde(default = "not_indexed_state")]
+    pub issue_state: IssueState,
 }
 
 impl IssueMarkStatus {
@@ -281,6 +292,7 @@ impl IssueMarkStatus {
             changed_since_mark: changed_since_mark(&mark, row),
             current_updated_at: row.map(|row| row.updated_at),
             current_comments: row.map(|row| row.comments),
+            issue_state: row.map_or_else(not_indexed_state, |row| row.state.clone()),
             mark,
         }
     }
@@ -291,13 +303,29 @@ impl IssueMarkStatus {
 /// - no snapshot (not indexed at mark time): the issue was updated after `marked_at`;
 /// - not indexed now: `None` (unknown).
 pub fn changed_since_mark(mark: &IssueMark, row: Option<&IssueRow>) -> Option<bool> {
-    let row = row?;
-    Some(match (mark.seen_updated_at, mark.seen_comments) {
-        (Some(updated_at), comments) => {
-            row.updated_at != updated_at || comments.is_some_and(|c| c != row.comments)
+    Some(changed_since_snapshot(
+        mark.seen_updated_at,
+        mark.seen_comments,
+        mark.marked_at,
+        row?,
+    ))
+}
+
+/// The one "changed since mark" rule every reader uses (`issue marks`,
+/// `status`, `candidates`, `issue inbox`), compared at whole seconds as stored.
+pub fn changed_since_snapshot(
+    seen_updated_at: Option<DateTime<Utc>>,
+    seen_comments: Option<u32>,
+    marked_at: DateTime<Utc>,
+    row: &IssueRow,
+) -> bool {
+    match seen_updated_at {
+        Some(seen) => {
+            seen.timestamp() != row.updated_at.timestamp()
+                || seen_comments.is_some_and(|seen| seen != row.comments)
         }
-        (None, _) => row.updated_at > mark.marked_at,
-    })
+        None => row.updated_at.timestamp() > marked_at.timestamp(),
+    }
 }
 
 /// Validates, snapshots the issue from the local index, and stores the mark

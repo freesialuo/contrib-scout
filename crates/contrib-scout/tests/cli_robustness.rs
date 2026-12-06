@@ -342,9 +342,19 @@ fn notes_over_2000_characters_are_refused_on_write_only() {
         })
         .unwrap();
     drop(store);
-    for args in [&["--json", "issue", "marks"][..], &["--json", "status"]] {
-        let output = fixture.run(args);
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        assert!(stdout(&output).contains(&long), "{args:?}");
-    }
+    let output = fixture.run(&["--json", "issue", "marks"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(stdout(&output).contains(&long));
+    // `status` lists only shortlist marks that `candidates` would list; this
+    // issue is not indexed, so the mark is read (no error) and counted as hidden
+    // along with the shortlist marks written above.
+    let output = fixture.run(&["--json", "status"]);
+    assert!(output.status.success(), "{output:?}");
+    let envelope: Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert!(
+        envelope["data"]["shortlisted_hidden"]["not_indexed"]
+            .as_u64()
+            .is_some_and(|n| n >= 1),
+        "{envelope}"
+    );
 }

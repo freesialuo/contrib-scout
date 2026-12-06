@@ -1,6 +1,6 @@
 //! `status`: where a resuming agent stands, from local data only (zero
 //! requests; never builds the gateway). Reuses the readers behind `claim
-//! list`, `gate log`, `policy due`, `issue marks` and `track list`.
+//! list`, `gate log`, `policy due`, `issue marks`, `candidates` and `track list`.
 //! `next_steps` only restate lease times, gate verdicts and review flags and
 //! point to the command to run; they never interpret policy text.
 
@@ -11,12 +11,15 @@ use crate::render::Report;
 use anyhow::Result;
 use clap::Args;
 use contrib_scout_core::config::Config;
-use contrib_scout_core::issue_marks::{IssueMarkFilter, IssueVerdict};
-use contrib_scout_core::models::{Claim, GateLogEntry};
+use contrib_scout_core::discover::{local_candidates, CandidateMark, CandidateQuery, Triage};
+use contrib_scout_core::issue_marks::{
+    IssueMarkFilter, IssueMarkStatus, IssueVerdict, STATE_NOT_INDEXED,
+};
+use contrib_scout_core::models::{AgentId, Claim, GateLogEntry, IssueState};
 use contrib_scout_core::policy::repo_reminder;
 use contrib_scout_core::store::Store;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 #[derive(Args, Debug)]
 pub struct StatusArgs {
@@ -88,6 +91,87 @@ fn gate_step(claim: &Claim, gate: &GateLogEntry) -> Option<String> {
     }
 }
 
+/// Active shortlist marks `status` does not list, by why.
+#[derive(Default)]
+struct HiddenShortlist {
+    /// Indexed, not open (closed, or gone from GitHub).
+    closed: u32,
+    /// Listable, but claimed by another agent (anyone, without `--agent`).
+    claimed: u32,
+    /// Not in the local index.
+    not_indexed: u32,
+    /// Open but hidden by another `candidates` exclusion (assigned, `bans`
+    /// repository, forbidden label, archived or forked repository).
+    excluded: u32,
+}
+
+/// The active shortlist marks `candidates --triage shortlisted --triage
+/// changed` lists for `agent` (same source, same exclusions, so the two
+/// agree), and a count of the others by why.
+fn shortlisted_marks(
+    store: &Store,
+    agent: Option<&AgentId>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(Vec<IssueMarkStatus>, HiddenShortlist)> {
+    let marks = store.issue_mark_statuses(
+        &IssueMarkFilter {
+            verdict: Some(IssueVerdict::Shortlist),
+            repo: None,
+            active_at: Some(now),
+        },
+        now,
+    )?;
+    // One pass with claimed issues kept: each carries the live claim that
+    // `candidates` would hide it for (held by another agent, or by anyone
+    // without an agent id), so listed and claimed split without a second pass.
+    let query = CandidateQuery {
+        limit: u32::MAX,
+        agent: agent.cloned(),
+        include_claimed: true,
+        triage: vec![Triage::Shortlisted, Triage::Changed],
+        ..CandidateQuery::default()
+    };
+    let (mut listed, mut claimed) = (HashSet::new(), HashSet::new());
+    for candidate in local_candidates(store, &query, now)?.candidates {
+        if !candidate
+            .mark
+            .as_ref()
+            .is_some_and(CandidateMark::is_shortlist)
+        {
+            continue;
+        }
+        let key = candidate.issue.issue.to_string().to_ascii_lowercase();
+        if candidate
+            .claim
+            .as_ref()
+            .is_some_and(|claim| agent != Some(&claim.agent))
+        {
+            claimed.insert(key);
+        } else {
+            listed.insert(key);
+        }
+    }
+    let mut hidden = HiddenShortlist::default();
+    let mut kept = Vec::new();
+    for status in marks {
+        let key = status.mark.issue.to_string().to_ascii_lowercase();
+        if listed.contains(&key) {
+            kept.push(status);
+        } else if claimed.contains(&key) {
+            hidden.claimed += 1;
+        } else {
+            match &status.issue_state {
+                IssueState::Open => hidden.excluded += 1,
+                IssueState::Unknown(state) if state == STATE_NOT_INDEXED => {
+                    hidden.not_indexed += 1;
+                }
+                _ => hidden.closed += 1,
+            }
+        }
+    }
+    Ok((kept, hidden))
+}
+
 fn entry_line(entry: &Entry<'_>) -> String {
     let mut line = format!(
         "{}  ends in {}",
@@ -136,14 +220,7 @@ pub fn run(ctx: &mut Context<'_>, args: &StatusArgs) -> Result<Report> {
     }
 
     let due = store.due_marks(now)?;
-    let shortlisted = store.issue_mark_statuses(
-        &IssueMarkFilter {
-            verdict: Some(IssueVerdict::Shortlist),
-            repo: None,
-            active_at: Some(now),
-        },
-        now,
-    )?;
+    let (shortlisted, hidden) = shortlisted_marks(&store, agent, now)?;
     let tracked = store.tracked_status(now, config.ttls().issue_index)?;
 
     let mut report = Report::new(Value::Null);
@@ -193,6 +270,12 @@ pub fn run(ctx: &mut Context<'_>, args: &StatusArgs) -> Result<Report> {
                 next_steps.push(step);
             }
         }
+        if hidden.closed > 0 {
+            next_steps.push(format!(
+                "{} shortlisted issue(s) closed: unmark or re-mark them (issue marks --verdict shortlist shows issue_state)",
+                hidden.closed
+            ));
+        }
     }
 
     let claims = entries
@@ -231,6 +314,22 @@ pub fn run(ctx: &mut Context<'_>, args: &StatusArgs) -> Result<Report> {
         shortlisted.len(),
         tracked.len()
     ));
+    let not_listed = [
+        (hidden.closed, "closed"),
+        (hidden.claimed, "claimed by other agents"),
+        (hidden.not_indexed, "not indexed"),
+        (hidden.excluded, "excluded as in candidates"),
+    ]
+    .iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, why)| format!("{n} {why}"))
+    .collect::<Vec<_>>();
+    if !not_listed.is_empty() {
+        human.push(format!(
+            "Shortlist marks not listed: {}",
+            not_listed.join(", ")
+        ));
+    }
     if !next_steps.is_empty() {
         human.push("Next steps:".into());
         human.extend(next_steps.iter().map(|step| format!("- {step}")));
@@ -242,6 +341,12 @@ pub fn run(ctx: &mut Context<'_>, args: &StatusArgs) -> Result<Report> {
         "other_claims": other_claims,
         "policy_due": policy_due,
         "shortlisted": shortlisted,
+        "shortlisted_hidden": {
+            "closed": hidden.closed,
+            "claimed": hidden.claimed,
+            "not_indexed": hidden.not_indexed,
+            "excluded": hidden.excluded,
+        },
         "tracked": tracked,
         "next_steps": next_steps,
     });
