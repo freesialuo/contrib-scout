@@ -41,7 +41,11 @@ pub trait RepoProfiler {
     /// repositories that passed the policy check (§7).
     fn activity(&self, repo: &RepoName, mode: Freshness) -> Result<RepoActivity>;
 
-    /// Gate variant: live metadata (archived check, §8).
+    /// Gate variant: live metadata (archived check, §8). Fails with
+    /// [`ScoutError::NotFound`] when GitHub answers for another repository
+    /// (renamed or moved to another owner): a gate must not decide under the
+    /// old name, whose marks and policy files are another repository's. An
+    /// answer without a `full_name` string fails too (fail closed).
     fn profile_live(&self, repo: &RepoName, live: LiveRead) -> Result<Live<RepoProfile>>;
 }
 
@@ -230,6 +234,23 @@ impl RepoProfiler for GitHubProfiler {
             .get()
             .json_body()
             .with_context(|| format!("parse repository {repo}"))?;
+        // `gh` follows the redirect of a renamed or moved repository; only
+        // `full_name` shows which repository answered. Names are
+        // case-insensitive, so a case-only difference is the same one.
+        let full_name = raw
+            .get("full_name")
+            .and_then(Value::as_str)
+            .with_context(|| {
+                format!("repository {repo}: the answer has no full_name, so it cannot be confirmed as {repo}")
+            })?;
+        if !full_name.eq_ignore_ascii_case(&repo.to_string()) {
+            return Err(anyhow::Error::new(ScoutError::NotFound {
+                what: format!("repository {repo}"),
+            })
+            .context(format!(
+                "repository {repo} is now {full_name} (moved or renamed); re-run the gate on {full_name}"
+            )));
+        }
         let profile = parse_profile(repo, &raw, response.as_of())?;
         lock(&self.store).save_repo(&profile, &raw, response.get().etag())?;
         let profile = self.with_activity(profile)?;

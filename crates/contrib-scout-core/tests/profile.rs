@@ -247,3 +247,31 @@ fn activity_with_no_external_prs_has_no_merge_rate() {
     assert_eq!(activity.maintainer_last_active, None);
     assert_eq!(activity.sample_size, 0);
 }
+
+#[test]
+fn profile_live_needs_a_full_name_but_cached_reads_do_not() {
+    let (fixture, profiler) = setup();
+    let repo: RepoName = "acme/widget".parse().unwrap();
+    let live = Freshness::Live.live().unwrap();
+    // Absent or not a string: the gate cannot tell which repository answered.
+    for full_name in [None, Some(Value::Null), Some(json!(42))] {
+        let mut raw = repo_json();
+        match full_name {
+            None => {
+                raw.as_object_mut().unwrap().remove("full_name");
+            }
+            Some(value) => raw["full_name"] = value,
+        }
+        fixture.expect_get("/repos/acme/widget", ApiResponse::json(200, &raw));
+        let error = profiler.profile_live(&repo, live).unwrap_err();
+        assert!(format!("{error:#}").contains("no full_name"), "{error:#}");
+    }
+
+    // Non-gate reads are unchanged.
+    let mut raw = repo_json();
+    raw.as_object_mut().unwrap().remove("full_name");
+    fixture.expect_get("/repos/acme/widget", ApiResponse::json(200, &raw));
+    let profile = profiler.profile(&repo, Freshness::Fresh).unwrap();
+    assert_eq!(profile.repo, repo);
+    fixture.assert_drained();
+}

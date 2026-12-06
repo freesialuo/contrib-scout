@@ -116,6 +116,14 @@ struct Spec {
     closing: Vec<Value>,
     files: bool,
     pulls: Vec<(u64, Value)>,
+    /// `full_name` of the repository answer, when set.
+    full_name: Option<&'static str>,
+    /// `repository_url` of the issue answer, when set.
+    repository_url: Option<&'static str>,
+    /// `html_url` of the issue answer, when set.
+    html_url: Option<&'static str>,
+    /// `pageInfo.hasNextPage` of the closing references.
+    closing_has_next: bool,
 }
 
 impl Default for Spec {
@@ -131,6 +139,10 @@ impl Default for Spec {
             closing: Vec::new(),
             files: false,
             pulls: Vec::new(),
+            full_name: Some("o/r"),
+            repository_url: None,
+            html_url: Some("https://github.com/o/r/issues/7"),
+            closing_has_next: false,
         }
     }
 }
@@ -163,9 +175,22 @@ fn linked_pr(number: u64, author: &str, state: &str) -> Value {
 
 /// A GraphQL answer listing `nodes` as the issue's closing references.
 fn closing_answer(nodes: &[Value]) -> ApiResponse {
+    closing_page(nodes, false)
+}
+
+/// [`closing_answer`] with `pageInfo.hasNextPage` set to `has_next`.
+fn closing_page(nodes: &[Value], has_next: bool) -> ApiResponse {
+    let end_cursor = if has_next {
+        json!("Y3Vyc29y")
+    } else {
+        Value::Null
+    };
     ApiResponse::json(
         200,
-        &json!({"data": {"repository": {"issue": {"closedByPullRequestsReferences": {"nodes": nodes}}}}}),
+        &json!({"data": {"repository": {"issue": {"closedByPullRequestsReferences": {
+            "nodes": nodes,
+            "pageInfo": {"hasNextPage": has_next, "endCursor": end_cursor},
+        }}}}}),
     )
 }
 
@@ -211,7 +236,7 @@ fn pull(number: u64, author: &str, head: &str) -> (u64, Value) {
 }
 
 fn issue_json(spec: &Spec) -> Value {
-    json!({
+    let mut body = json!({
         "number": 7,
         "title": "Widget crashes",
         "state": spec.state,
@@ -222,8 +247,23 @@ fn issue_json(spec: &Spec) -> Value {
         "updated_at": "2026-11-20T00:00:00Z",
         "user": {"login": "reporter"},
         "body": "Steps to reproduce: run it.",
-        "html_url": "https://github.com/o/r/issues/7",
-    })
+    });
+    if let Some(url) = spec.html_url {
+        body["html_url"] = json!(url);
+    }
+    if let Some(url) = spec.repository_url {
+        body["repository_url"] = json!(url);
+    }
+    body
+}
+
+/// The repository answer; `full_name` is left out when unset.
+fn repo_json(spec: &Spec) -> Value {
+    let mut body = json!({"archived": spec.archived, "fork": false, "default_branch": "main"});
+    if let Some(name) = spec.full_name {
+        body["full_name"] = json!(name);
+    }
+    body
 }
 
 fn listing() -> Value {
@@ -262,11 +302,7 @@ fn script(fixture: &FixtureTransport, spec: &Spec) {
     );
     fixture.expect_get(
         "/repos/o/r",
-        ApiResponse::json(
-            200,
-            &json!({"full_name": "o/r", "archived": spec.archived, "fork": false, "default_branch": "main"}),
-        )
-        .with_etag("\"repo\""),
+        ApiResponse::json(200, &repo_json(spec)).with_etag("\"repo\""),
     );
     fixture.expect_get(
         ISSUE,
@@ -282,7 +318,7 @@ fn script(fixture: &FixtureTransport, spec: &Spec) {
         TIMELINE,
         ApiResponse::json(200, &Value::Array(spec.timeline.clone())).with_etag("\"timeline\""),
     );
-    fixture.expect_graphql(closing_answer(&spec.closing));
+    fixture.expect_graphql(closing_page(&spec.closing, spec.closing_has_next));
     fixture.expect_get(ORG_HEAD, not_found());
     if spec.files {
         fixture.expect_get(REPO_HEAD, ApiResponse::new(200, SHA).with_etag("\"head\""));
@@ -931,6 +967,257 @@ fn a_pull_request_ref_is_a_usage_error() {
     // Not a gate run: no claim, nothing logged.
     assert!(h.gate.claims().list(None).unwrap().is_empty());
     assert!(store(&h).gate_reports(None).unwrap().is_empty());
+}
+
+/// Scripts the full pass path for `spec`, runs `gate start` (or `gate pr`
+/// when `pr` is set) as `a1`, and returns its error: a gate that ignored
+/// the problem would pass. Checks that the failure was logged as `error`.
+fn fails_closed(h: &Harness, spec: &Spec, pr: bool) -> anyhow::Error {
+    script(&h.fixture, spec);
+    let result = if pr {
+        h.gate.pr(&issue_ref(), &agent("a1"), &PrOptions::default())
+    } else {
+        h.gate.start(&issue_ref(), &agent("a1"))
+    };
+    let error = match result {
+        Ok(report) => panic!(
+            "gate did not fail closed: {:?} {:?}",
+            report.verdict, report.blocked_by
+        ),
+        Err(error) => error,
+    };
+    assert!(format!("{error:#}").contains("failed closed"), "{error:#}");
+    let log = store(h).gate_reports(Some(&issue_ref())).unwrap();
+    assert_eq!(log.last().unwrap().verdict, GateVerdict::Error);
+    error
+}
+
+/// `what` (`repository o/r` or `issue o/r#7`) is reported as now `to`.
+fn assert_moved(error: &anyhow::Error, what: &str, to: &str) {
+    assert!(
+        matches!(ScoutError::find(error), Some(ScoutError::NotFound { .. })),
+        "{error:#}"
+    );
+    assert_eq!(ScoutError::find(error).unwrap().exit_code(), 1);
+    let message = format!("{error:#}");
+    assert!(
+        message.contains(&format!("{what} is now {to}")),
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!("re-run the gate on {to}")),
+        "{message}"
+    );
+}
+
+#[test]
+fn repository_moved_to_another_owner_fails_closed_on_gate_start() {
+    let h = harness();
+    // The old owner allows AI work; the new one bans it. The mark of the old
+    // name must not decide for the moved repository.
+    put_mark(&h, |_| {});
+    put_mark(&h, |mark| {
+        mark.target = MarkTarget::Repo("neworg/r".parse().unwrap());
+        mark.stance = Stance::Bans;
+    });
+    // `gh` follows the 301 of `GET /repos/o/r`: the answer names the new home.
+    let spec = Spec {
+        full_name: Some("neworg/r"),
+        repository_url: Some("https://api.github.com/repos/neworg/r"),
+        ..Spec::default()
+    };
+    let error = fails_closed(&h, &spec, false);
+    assert_moved(&error, "repository o/r", "neworg/r");
+    assert!(h.gate.claims().list(None).unwrap().is_empty());
+}
+
+#[test]
+fn issue_answered_from_another_repository_fails_closed() {
+    // The repository answer still names o/r, but the issue's own
+    // `repository_url` says it lives elsewhere now (same number).
+    let h = harness();
+    put_mark(&h, |_| {});
+    let spec = Spec {
+        repository_url: Some("https://api.github.com/repos/neworg/r"),
+        ..Spec::default()
+    };
+    let error = fails_closed(&h, &spec, false);
+    assert_moved(&error, "issue o/r#7", "neworg/r#7");
+    assert!(h.gate.claims().list(None).unwrap().is_empty());
+}
+
+#[test]
+fn repository_moved_to_another_owner_fails_closed_on_gate_pr() {
+    let h = harness();
+    put_mark(&h, |_| {});
+    // The claim is held: without the move, `gate pr` would pass.
+    assert_eq!(start(&h, &Spec::default(), "a1").verdict, GateVerdict::Pass);
+    // Only the repository answer names the new home (the issue's `html_url`
+    // still says o/r).
+    let spec = Spec {
+        full_name: Some("neworg/r"),
+        ..Spec::default()
+    };
+    let error = fails_closed(&h, &spec, true);
+    assert_moved(&error, "repository o/r", "neworg/r");
+
+    // Only the issue answer names the new home.
+    let h = harness();
+    put_mark(&h, |_| {});
+    assert_eq!(start(&h, &Spec::default(), "a1").verdict, GateVerdict::Pass);
+    let spec = Spec {
+        repository_url: Some("https://api.github.com/repos/neworg/r"),
+        ..Spec::default()
+    };
+    let error = fails_closed(&h, &spec, true);
+    assert_moved(&error, "issue o/r#7", "neworg/r#7");
+}
+
+#[test]
+fn case_only_repository_name_difference_still_passes() {
+    let h = harness();
+    put_mark(&h, |_| {});
+    let spec = Spec {
+        full_name: Some("O/R"),
+        repository_url: Some("https://api.github.com/repos/O/R"),
+        ..Spec::default()
+    };
+    let report = start(&h, &spec, "a1");
+    assert_eq!(report.verdict, GateVerdict::Pass, "{:?}", report.blocked_by);
+    let report = pr(&h, &spec, "a1", &PrOptions::default());
+    assert_eq!(report.verdict, GateVerdict::Pass, "{:?}", report.blocked_by);
+}
+
+#[test]
+fn repository_answer_without_full_name_fails_closed() {
+    // Without `full_name` the gate cannot tell whether `gh` followed a
+    // redirect to another repository.
+    let h = harness();
+    put_mark(&h, |_| {});
+    let spec = Spec {
+        full_name: None,
+        ..Spec::default()
+    };
+    let error = fails_closed(&h, &spec, false);
+    assert!(format!("{error:#}").contains("no full_name"), "{error:#}");
+    assert!(h.gate.claims().list(None).unwrap().is_empty());
+
+    let h = harness();
+    put_mark(&h, |_| {});
+    assert_eq!(start(&h, &Spec::default(), "a1").verdict, GateVerdict::Pass);
+    let error = fails_closed(&h, &spec, true);
+    assert!(format!("{error:#}").contains("no full_name"), "{error:#}");
+}
+
+#[test]
+fn issue_answer_naming_no_repository_fails_closed() {
+    // Neither `repository_url` nor a usable `html_url`: the gate cannot tell
+    // which repository answered.
+    for html_url in [None, Some("not a url")] {
+        let h = harness();
+        put_mark(&h, |_| {});
+        let spec = Spec {
+            repository_url: None,
+            html_url,
+            ..Spec::default()
+        };
+        let error = fails_closed(&h, &spec, false);
+        assert!(
+            format!("{error:#}").contains("names no repository"),
+            "{html_url:?}: {error:#}"
+        );
+        assert!(h.gate.claims().list(None).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn issue_urls_naming_different_repositories_fail_closed() {
+    // `repository_url` still says o/r but `html_url` names another
+    // repository: either may be the stale one, so neither is preferred.
+    let h = harness();
+    put_mark(&h, |_| {});
+    let spec = Spec {
+        repository_url: Some("https://api.github.com/repos/o/r"),
+        html_url: Some("https://github.com/neworg/r/issues/7"),
+        ..Spec::default()
+    };
+    let error = fails_closed(&h, &spec, false);
+    assert_moved(&error, "issue o/r#7", "neworg/r#7");
+    assert!(h.gate.claims().list(None).unwrap().is_empty());
+}
+
+#[test]
+fn more_closing_references_than_one_page_fail_closed() {
+    // An open PR from someone else may sit on the unread page.
+    let h = harness();
+    put_mark(&h, |_| {});
+    let spec = Spec {
+        closing: vec![closing_pr(12, "someone", "CLOSED", "fix-widget")],
+        closing_has_next: true,
+        ..Spec::default()
+    };
+    let error = fails_closed(&h, &spec, false);
+    assert!(
+        format!("{error:#}").contains("closing references"),
+        "{error:#}"
+    );
+    assert!(h.gate.claims().list(None).unwrap().is_empty());
+
+    // The query asks whether more pages remain.
+    let query = h
+        .fixture
+        .requests()
+        .into_iter()
+        .find_map(|r| match r {
+            Recorded::Graphql { query, .. } if query.contains("closedByPullRequestsReferences") => {
+                Some(query)
+            }
+            _ => None,
+        })
+        .expect("closing references query");
+    assert!(query.contains("pageInfo"), "{query}");
+    assert!(query.contains("hasNextPage"), "{query}");
+
+    // `gate pr` too, with the claim held.
+    let h = harness();
+    put_mark(&h, |_| {});
+    assert_eq!(start(&h, &Spec::default(), "a1").verdict, GateVerdict::Pass);
+    let spec = Spec {
+        closing_has_next: true,
+        ..Spec::default()
+    };
+    fails_closed(&h, &spec, true);
+}
+
+#[test]
+fn closing_references_without_page_info_fail_closed() {
+    let h = harness();
+    put_mark(&h, |_| {});
+    h.fixture
+        .expect_get("/user", ApiResponse::json(200, &json!({"login": "me"})));
+    h.fixture.expect_get(
+        "/repos/o/r",
+        ApiResponse::json(
+            200,
+            &json!({"full_name": "o/r", "archived": false, "fork": false}),
+        ),
+    );
+    h.fixture
+        .expect_get(ISSUE, ApiResponse::json(200, &issue_json(&Spec::default())));
+    h.fixture
+        .expect_get(TIMELINE, ApiResponse::json(200, &json!([])));
+    h.fixture.expect_graphql(ApiResponse::json(
+        200,
+        &json!({"data": {"repository": {"issue": {"closedByPullRequestsReferences": {"nodes": []}}}}}),
+    ));
+    // The rest of the pass path: ignoring the missing pageInfo would pass.
+    h.fixture.expect_get(ORG_HEAD, not_found());
+    h.fixture.expect_get(REPO_HEAD, not_found());
+    let error = h.gate.start(&issue_ref(), &agent("a1")).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("failed closed"), "{message}");
+    assert!(message.contains("pageInfo"), "{message}");
+    assert!(h.gate.claims().list(None).unwrap().is_empty());
 }
 
 #[test]

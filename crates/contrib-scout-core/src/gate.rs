@@ -741,17 +741,23 @@ pub fn pull_api_path(html_url: &str) -> Option<String> {
     ))
 }
 
-/// Linked PRs of an issue as GraphQL closing references (§8).
+/// Linked PRs of an issue as GraphQL closing references (§8): one page of
+/// [`MAX_CLOSING_PRS`]. When more remain the gate fails closed: an open PR on
+/// an unread page would be missed.
 pub const CLOSING_PRS_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     issue(number: $number) {
-      closedByPullRequestsReferences(first: 20, includeClosedPrs: true) {
+      closedByPullRequestsReferences(first: 100, includeClosedPrs: true) {
         nodes { number url state author { login } headRefName merged }
+        pageInfo { hasNextPage }
       }
     }
   }
 }
 ";
+
+/// Page size of [`CLOSING_PRS_QUERY`] (GitHub's maximum).
+pub const MAX_CLOSING_PRS: usize = 100;
 
 /// `event` of a [`LinkedPr`] found through [`CLOSING_PRS_QUERY`].
 pub const CLOSING_REFERENCE_EVENT: &str = "closing_reference";
@@ -905,6 +911,8 @@ impl LiveGatekeeper {
     /// links and closing keywords), open or closed: one GraphQL query.
     /// Sidebar links may leave no usable timeline event, so gates ask for
     /// them directly. GraphQL has no ETags; this is always a network read.
+    /// More than one page ([`MAX_CLOSING_PRS`]), or no page information,
+    /// fails closed.
     fn closing_prs(&self, issue: &IssueRef) -> Result<Live<Vec<LinkedPr>>> {
         let variables = json!({
             "owner": issue.repo.owner(),
@@ -915,10 +923,23 @@ impl LiveGatekeeper {
         let at = Utc::now();
         let data =
             graphql_data(&response).with_context(|| format!("closing pull requests of {issue}"))?;
-        let nodes = data
-            .pointer("/repository/issue/closedByPullRequestsReferences/nodes")
+        let references = data.pointer("/repository/issue/closedByPullRequestsReferences");
+        let nodes = references
+            .and_then(|references| references.get("nodes"))
             .and_then(Value::as_array)
             .with_context(|| format!("GraphQL returned no closing references for {issue}"))?;
+        match references
+            .and_then(|references| references.pointer("/pageInfo/hasNextPage"))
+            .and_then(Value::as_bool)
+        {
+            Some(false) => {}
+            Some(true) => anyhow::bail!(
+                "{issue} has more than {MAX_CLOSING_PRS} closing references; the gate reads one page, so it cannot rule out an open linked PR"
+            ),
+            None => anyhow::bail!(
+                "GraphQL returned no pageInfo for the closing references of {issue}"
+            ),
+        }
         Ok(Live::new(parse_closing_prs(nodes), at, false))
     }
 

@@ -1220,6 +1220,30 @@ fn a_pull_request_detail_takes_the_number_out_of_candidates() {
 }
 
 #[test]
+fn only_live_reads_need_the_issue_to_name_its_repository() {
+    let h = harness(10);
+    let mut bare = issue(9, at(2, 0), "open", 0);
+    bare.as_object_mut().unwrap().remove("html_url");
+
+    // `issue show` and the index are unchanged.
+    h.fixture.expect_get(ISSUE, ApiResponse::json(200, &bare));
+    h.fixture
+        .expect_get(TIMELINE, ApiResponse::json(200, &json!([])));
+    h.indexer.issue(&issue_ref(9), Freshness::Fresh).unwrap();
+    h.fixture.assert_drained();
+
+    // A gate read cannot tell which repository answered: fail closed.
+    h.fixture.expect_get(ISSUE, ApiResponse::json(200, &bare));
+    let live = Freshness::Live.live().unwrap();
+    let error = h.indexer.issue_live(&issue_ref(9), live).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("names no repository"),
+        "{error:#}"
+    );
+    h.fixture.assert_drained();
+}
+
+#[test]
 fn a_tombstone_survives_stale_pages_and_yields_to_a_later_listing() {
     let h = harness(10);
     seed_indexed(&h);

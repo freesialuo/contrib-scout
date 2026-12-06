@@ -180,7 +180,9 @@ pub trait IssueIndexer {
     /// Issue with body, recent comments, and timeline PRs (TTL 30m, `issue show`).
     fn issue(&self, issue: &IssueRef, mode: Freshness) -> Result<IssueDetail>;
 
-    /// Gate variant: always live (§8).
+    /// Gate variant: always live (§8). Fails with [`ScoutError::NotFound`]
+    /// when the answer is the same issue in another repository (renamed, or
+    /// moved to another owner): a gate must not decide under the old name.
     fn issue_live(&self, issue: &IssueRef, live: LiveRead) -> Result<Live<IssueDetail>>;
 }
 
@@ -750,6 +752,35 @@ impl GitHubIndexer {
             let why = format!("now {moved}: transferred");
             return Err(self.gone(issue, why, page.fetched_at)?);
         }
+        // The same number in another repository: renamed or moved to another
+        // owner. Kept for the index and `issue show` (see `moved_to`), but a
+        // live (gate) read must not decide under the old name. Fail closed:
+        // every repository the answer names must be this one (either URL may
+        // be the stale one), and it must name at least one.
+        if let Read::Live(_) = read {
+            let named: Vec<String> = [api_repo(&body), html_repo(&body)]
+                .into_iter()
+                .flatten()
+                .collect();
+            if named.is_empty() {
+                bail!(
+                    "GitHub's answer for issue {issue} names no repository (no usable repository_url or html_url), so it cannot be confirmed as an issue of {}",
+                    issue.repo
+                );
+            }
+            if let Some(repo) = named
+                .iter()
+                .find(|repo| !repo.eq_ignore_ascii_case(&issue.repo.to_string()))
+            {
+                let now = format!("{repo}#{}", issue.number);
+                return Err(anyhow::Error::new(ScoutError::NotFound {
+                    what: format!("issue {issue}"),
+                })
+                .context(format!(
+                    "issue {issue} is now {now}: its repository moved or was renamed; re-run the gate on {now}"
+                )));
+            }
+        }
         let row = parse_issue_row(&issue.repo, &body, page.fetched_at)?;
         if let Some(at) = confirmed {
             let mut store = self.store();
@@ -900,19 +931,28 @@ fn moved_to(issue: &IssueRef, body: &Value) -> Option<String> {
     if number == issue.number {
         return None;
     }
-    let from_api = body["repository_url"]
+    let repo = answered_repo(body).unwrap_or_else(|| issue.repo.to_string());
+    Some(format!("{repo}#{number}"))
+}
+
+/// `owner/repo` of the issue in `body`: its `repository_url`, else its `html_url`.
+fn answered_repo(body: &Value) -> Option<String> {
+    api_repo(body).or_else(|| html_repo(body))
+}
+
+/// `owner/repo` from the issue's `repository_url` (`…/repos/{owner}/{repo}`).
+fn api_repo(body: &Value) -> Option<String> {
+    body["repository_url"]
         .as_str()
         .and_then(|url| url.split_once("/repos/"))
-        .map(|(_, repo)| repo.trim_end_matches('/').to_owned());
-    let from_html = || {
-        let path = body["html_url"].as_str()?.split_once("://")?.1;
-        let mut parts = path.split('/').skip(1);
-        Some(format!("{}/{}", parts.next()?, parts.next()?))
-    };
-    let repo = from_api
-        .or_else(from_html)
-        .unwrap_or_else(|| issue.repo.to_string());
-    Some(format!("{repo}#{number}"))
+        .map(|(_, repo)| repo.trim_end_matches('/').to_owned())
+}
+
+/// `owner/repo` from the issue's `html_url` (`https://{host}/{owner}/{repo}/…`).
+fn html_repo(body: &Value) -> Option<String> {
+    let path = body["html_url"].as_str()?.split_once("://")?.1;
+    let mut parts = path.split('/').skip(1);
+    Some(format!("{}/{}", parts.next()?, parts.next()?))
 }
 
 fn parse_comment(value: &Value) -> Option<IssueComment> {
