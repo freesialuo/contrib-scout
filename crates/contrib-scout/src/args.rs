@@ -82,7 +82,7 @@ impl Cli {
 pub enum Command {
     /// Search for repositories and issues, cheapest checks first.
     Discover(DiscoverArgs),
-    /// Repository metadata, activity, and policy mark.
+    /// Repository metadata, activity, and policy mark; skip or good repository marks.
     #[command(subcommand)]
     Repo(RepoCommand),
     /// Read policy text and record or inspect AI policy marks.

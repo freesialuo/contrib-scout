@@ -17,6 +17,7 @@ use contrib_scout_core::issue_marks::{
 };
 use contrib_scout_core::models::{AgentId, Claim, GateLogEntry, IssueState};
 use contrib_scout_core::policy::repo_reminder;
+use contrib_scout_core::repo_marks::{unreadable_repo_mark, RepoVerdict};
 use contrib_scout_core::store::Store;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet};
@@ -222,10 +223,15 @@ pub fn run(ctx: &mut Context<'_>, args: &StatusArgs) -> Result<Report> {
     let due = store.due_marks(now)?;
     let (shortlisted, hidden) = shortlisted_marks(&store, agent, now)?;
     let tracked = store.tracked_status(now, config.ttls().issue_index)?;
+    let (good_repos, unreadable_repo_marks) = store.repo_marks(Some(RepoVerdict::Good))?;
 
     let mut report = Report::new(Value::Null);
     for warning in warnings {
         report.meta.warn(warning);
+    }
+    for error in unreadable_repo_marks {
+        report.meta.warn(unreadable_repo_mark(error));
+        report.meta.partial = true;
     }
     // One policy reminder per repository with a listed claim (own claims,
     // unless --all or no --agent).
@@ -330,6 +336,14 @@ pub fn run(ctx: &mut Context<'_>, args: &StatusArgs) -> Result<Report> {
             not_listed.join(", ")
         ));
     }
+    if !good_repos.is_empty() {
+        human.push("Repositories marked good:".into());
+        human.extend(
+            good_repos
+                .iter()
+                .map(|mark| format!("  {}", super::repo::mark_line(mark))),
+        );
+    }
     if !next_steps.is_empty() {
         human.push("Next steps:".into());
         human.extend(next_steps.iter().map(|step| format!("- {step}")));
@@ -348,6 +362,15 @@ pub fn run(ctx: &mut Context<'_>, args: &StatusArgs) -> Result<Report> {
             "excluded": hidden.excluded,
         },
         "tracked": tracked,
+        "good_repos": good_repos
+            .iter()
+            .map(|mark| json!({
+                "repo": mark.repo,
+                "note": mark.note,
+                "marked_by": mark.marked_by,
+                "marked_at": mark.marked_at,
+            }))
+            .collect::<Vec<_>>(),
         "next_steps": next_steps,
     });
     report.human = human;

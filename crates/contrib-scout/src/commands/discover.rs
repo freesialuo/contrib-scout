@@ -27,8 +27,8 @@ pub struct DiscoverArgs {
     /// Print the plan and an estimated request count without fetching anything.
     #[arg(long)]
     pub explain: bool,
-    /// Do not exclude repositories marked as banning AI, skip-marked issues, or
-    /// issues with a label the policy mark forbids for AI.
+    /// Do not exclude repositories marked as banning AI or marked skip, skip-marked
+    /// issues, or issues with a label the policy mark forbids for AI.
     #[arg(long)]
     pub include_marked: bool,
 }
@@ -54,6 +54,9 @@ pub(crate) fn candidate_line(candidate: &Candidate) -> String {
         line.push_str(&format!(
             "  (label `{label}` forbidden for AI by the policy mark)"
         ));
+    }
+    if let Some(mark) = &candidate.repo_mark {
+        line.push_str(&format!("  (repository marked {})", mark.verdict));
     }
     line
 }
@@ -131,6 +134,12 @@ pub fn run(ctx: &mut Context<'_>, args: &DiscoverArgs) -> Result<Report> {
         human.push(format!(
             "Excluded {} repositories marked Bans (use --include-marked to show them)",
             result.excluded_marked
+        ));
+    }
+    if result.excluded_repo_skipped > 0 {
+        human.push(format!(
+            "Excluded {} repositories marked skip (use --include-marked to show them)",
+            result.excluded_repo_skipped
         ));
     }
     if result.excluded_assigned > 0 {

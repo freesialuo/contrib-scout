@@ -234,7 +234,7 @@ fn inbox_puts_each_issue_in_exactly_one_set_or_counter() {
     assert_eq!(refs(data, "changed"), ["a/one#9", "a/one#4"], "{data}");
     assert_eq!(
         data["counts"],
-        json!({"new": 3, "changed": 2, "shortlisted": 1, "skipped": 1}),
+        json!({"new": 3, "changed": 2, "shortlisted": 1, "skipped": 1, "repo_skipped": 0}),
         "{data}"
     );
     for (counter, n) in [
@@ -274,7 +274,7 @@ fn inbox_scopes_to_repos_and_limits_lists_not_counts() {
     assert_eq!(refs(&three["data"], "changed"), Vec::<String>::new());
     assert_eq!(
         three["data"]["counts"],
-        json!({"new": 1, "changed": 0, "shortlisted": 0, "skipped": 0})
+        json!({"new": 1, "changed": 0, "shortlisted": 0, "skipped": 0, "repo_skipped": 0})
     );
     assert_eq!(three["data"]["excluded_claimed"], 0);
 
@@ -477,7 +477,7 @@ fn a_mark_made_before_indexing_is_changed_everywhere_once_the_issue_is_updated()
     assert_eq!(refs(&inbox["data"], "changed"), ["o/r#1"], "{inbox}");
     assert_eq!(
         inbox["data"]["counts"],
-        json!({"new": 0, "changed": 1, "shortlisted": 1, "skipped": 0})
+        json!({"new": 0, "changed": 1, "shortlisted": 1, "skipped": 0, "repo_skipped": 0})
     );
     assert_eq!(
         inbox["data"]["changed"][0]["mark"]["changed_since_mark"],
@@ -698,7 +698,7 @@ fn spread_orders_by_a_fixed_hash_of_agent_and_issue() {
     assert_eq!(refs(&a["data"], "changed"), ["o/r#9", "o/r#8", "o/r#7"]);
     assert_eq!(
         a["data"]["counts"],
-        json!({"new": 6, "changed": 3, "shortlisted": 0, "skipped": 0})
+        json!({"new": 6, "changed": 3, "shortlisted": 0, "skipped": 0, "repo_skipped": 0})
     );
     // The same agent gets the same order again, whatever the id's case.
     assert_eq!(spread("agent-a")["data"], a["data"]);
@@ -816,7 +816,7 @@ fn inbox_lang_keeps_only_repositories_with_that_primary_language() {
         assert_eq!(refs(&rust["data"], "new"), ["a/rusty#1"], "{lang}");
         assert_eq!(
             rust["data"]["counts"],
-            json!({"new": 1, "changed": 0, "shortlisted": 0, "skipped": 0}),
+            json!({"new": 1, "changed": 0, "shortlisted": 0, "skipped": 0, "repo_skipped": 0}),
             "{lang}"
         );
     }

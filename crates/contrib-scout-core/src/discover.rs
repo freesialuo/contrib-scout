@@ -50,6 +50,16 @@
 //! unchanged). [`Pipeline::inbox`] lists the `new` and `changed` issues that
 //! pass the `candidates` exclusions (assigned, `Bans`, forbidden label, claimed
 //! by another agent), and counts the rest; zero requests.
+//!
+//! # Repository marks
+//! A repository marked `skip` ([`RepoMark`]) is set aside like a `Bans` one,
+//! with zero requests: `discover` drops it at the policy-mark stage (in
+//! `excluded`, reason `marked skip: <note>`, counted in
+//! `excluded_repo_skipped`), `candidates` counts its issues in
+//! `excluded_repo_skipped`, both unless `include_marked`, and the inbox counts
+//! them in `counts.repo_skipped`. Listed issues carry their repository's mark
+//! in `repo_mark`; `candidates` lists issues of `good` repositories right
+//! after the shortlisted ones.
 
 use crate::config::Config;
 use crate::error::{Result, ScoutError};
@@ -62,6 +72,7 @@ use crate::models::{
 };
 use crate::policy::reminders::reminder_for;
 use crate::profile::{GitHubProfiler, RepoProfiler};
+use crate::repo_marks::{unreadable_repo_mark, RepoMark};
 use crate::store::repos::{IndexedIssue, StoredIssueMark};
 use crate::store::{DiscoverRun, SharedStore, Store};
 use crate::transport::ApiRequest;
@@ -248,6 +259,9 @@ pub struct Candidate {
     /// excerpts existed, so a null `body_excerpt` means "not indexed", not "blank".
     #[serde(default)]
     pub body_indexed: bool,
+    /// The repository's `skip` or `good` mark, if it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_mark: Option<RepoMark>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -265,6 +279,9 @@ pub struct DiscoverReport {
     pub repos: Vec<DiscoveredRepo>,
     /// Repos excluded because of a `Bans` mark ("excluded N", §5 step 2).
     pub excluded_marked: u32,
+    /// Repos excluded because they are marked `skip` (`repo mark`).
+    #[serde(default)]
+    pub excluded_repo_skipped: u32,
     /// Issues of kept repositories excluded because they have assignees.
     #[serde(default)]
     pub excluded_assigned: u32,
@@ -354,6 +371,9 @@ pub struct CandidatesReport {
     pub excluded_assigned: u32,
     /// Issues excluded because their repository (or org) is marked `Bans`.
     pub excluded_marked: u32,
+    /// Issues excluded because their repository is marked `skip` (`repo mark`).
+    #[serde(default)]
+    pub excluded_repo_skipped: u32,
     /// Issues excluded because of an active `skip` mark.
     #[serde(default)]
     pub excluded_skipped: u32,
@@ -458,6 +478,9 @@ pub struct InboxCounts {
     pub changed: u32,
     pub shortlisted: u32,
     pub skipped: u32,
+    /// Issues left out because their repository is marked `skip` (`repo mark`).
+    #[serde(default)]
+    pub repo_skipped: u32,
 }
 
 /// `issue inbox`: what nobody has triaged yet, and what changed since it was.
@@ -764,8 +787,10 @@ fn activity_exclusion(activity: &RepoActivity, now: DateTime<Utc>) -> Option<Str
 fn sort_candidates(candidates: &mut [Candidate]) {
     candidates.sort_by(|a, b| {
         let shortlist = |c: &Candidate| c.mark.as_ref().is_some_and(CandidateMark::is_shortlist);
+        let good = |c: &Candidate| c.repo_mark.as_ref().is_some_and(RepoMark::is_good);
         shortlist(b)
             .cmp(&shortlist(a))
+            .then(good(b).cmp(&good(a)))
             .then(b.score.total_cmp(&a.score))
             .then(b.issue.updated_at.cmp(&a.issue.updated_at))
             .then(a.issue.issue.cmp(&b.issue.issue))
@@ -801,6 +826,7 @@ fn make_candidate(
         forbidden_label: None,
         body_excerpt,
         body_indexed,
+        repo_mark: None,
     }
 }
 
@@ -899,6 +925,8 @@ impl Pipeline {
             marks,
             unreadable,
             profiles,
+            repo_marks,
+            repo_mark_warnings,
         } = local_view(&lock(&self.store), &query.repos, caller, now)?;
         let mut report = InboxReport {
             new: Vec::new(),
@@ -948,6 +976,11 @@ impl Pipeline {
                 remind.insert(repo.key(), repo);
                 continue;
             }
+            let repo_mark = repo_marks.get(&repo.key());
+            if repo_mark.is_some_and(RepoMark::is_skip) {
+                report.counts.repo_skipped += 1;
+                continue;
+            }
             if forbidden_label(&indexed.row, policy).is_some() {
                 report.excluded_forbidden_label += 1;
                 remind.insert(repo.key(), repo);
@@ -960,6 +993,7 @@ impl Pipeline {
                 continue;
             }
             let mut candidate = make_candidate(indexed, profile, issue_marks.get(&key), now);
+            candidate.repo_mark = repo_mark.cloned();
             candidate.claim = claim.map(|claim| CandidateClaim {
                 agent: claim.agent.clone(),
                 lease_until: claim.lease_until,
@@ -1017,6 +1051,7 @@ impl Pipeline {
         }
         report.excerpts_not_indexed = not_indexed.into_values().collect();
         report.warnings = omitted.warnings;
+        report.warnings.extend(repo_mark_warnings);
         let limit = usize::try_from(query.limit.max(1)).unwrap_or(usize::MAX);
         report.new.truncate(limit);
         report.changed.truncate(limit);
@@ -1046,6 +1081,10 @@ struct LocalView {
     unreadable: HashMap<String, String>,
     /// Cached profiles (with activity) by repository key.
     profiles: HashMap<String, RepoProfile>,
+    /// Repository marks (`skip` / `good`) by repository key.
+    repo_marks: HashMap<String, RepoMark>,
+    /// One warning per repository mark that cannot be read (left out).
+    repo_mark_warnings: Vec<String>,
 }
 
 /// Everything `candidates` and `inbox` read, from the local store only.
@@ -1106,6 +1145,7 @@ fn local_view(
             profiles.insert(repo.key(), profile);
         }
     }
+    let (repo_marks, unreadable_repo_marks) = store.repo_marks_by_key()?;
     Ok(LocalView {
         rows,
         issue_marks,
@@ -1113,6 +1153,11 @@ fn local_view(
         marks,
         unreadable,
         profiles,
+        repo_marks,
+        repo_mark_warnings: unreadable_repo_marks
+            .into_iter()
+            .map(unreadable_repo_mark)
+            .collect(),
     })
 }
 
@@ -1202,6 +1247,7 @@ impl Discovery for Pipeline {
                 query: q.clone(),
                 repos: Vec::new(),
                 excluded_marked: 0,
+                excluded_repo_skipped: 0,
                 excluded_assigned: 0,
                 excluded_skipped: 0,
                 excluded_forbidden_label: 0,
@@ -1268,6 +1314,10 @@ impl Discovery for Pipeline {
             .into_iter()
             .map(|m| (m.issue.to_string().to_ascii_lowercase(), m))
             .collect();
+        let (repo_marks, unreadable_repo_marks) = lock(&self.store).repo_marks_by_key()?;
+        for error in unreadable_repo_marks {
+            run.warn(unreadable_repo_mark(error));
+        }
         let wanted_labels: Vec<String> = query
             .effective_labels()
             .iter()
@@ -1290,6 +1340,16 @@ impl Discovery for Pipeline {
                 run.report.excluded_marked += 1;
                 let note = mark.map(|m| m.note.as_str()).unwrap_or_default();
                 run.exclude(repo, Stage::PolicyMark, format!("marked Bans: {note}"));
+                continue;
+            }
+            let repo_mark = repo_marks.get(&repo.key());
+            if let Some(skip) = repo_mark.filter(|m| m.is_skip() && !query.include_marked) {
+                run.report.excluded_repo_skipped += 1;
+                run.exclude(
+                    repo,
+                    Stage::PolicyMark,
+                    format!("marked skip: {}", skip.note),
+                );
                 continue;
             }
 
@@ -1395,6 +1455,7 @@ impl Discovery for Pipeline {
                 }
                 let mut candidate = make_candidate(indexed, Some(&profile), issue_mark, now);
                 candidate.forbidden_label = forbidden;
+                candidate.repo_mark = repo_mark.cloned();
                 candidates.push(candidate);
             }
             if candidates.is_empty() && limited {
@@ -1597,12 +1658,15 @@ pub fn local_candidates(
         marks,
         unreadable,
         profiles,
+        repo_marks,
+        repo_mark_warnings,
     } = local_view(store, &query.repos, caller, now)?;
 
     let mut report = CandidatesReport {
         candidates: Vec::new(),
         excluded_assigned: 0,
         excluded_marked: 0,
+        excluded_repo_skipped: 0,
         excluded_skipped: 0,
         excluded_forbidden_label: 0,
         excluded_claimed: 0,
@@ -1639,6 +1703,11 @@ pub fn local_candidates(
             remind.insert(repo.key(), repo);
             continue;
         }
+        let repo_mark = repo_marks.get(&repo.key());
+        if repo_mark.is_some_and(RepoMark::is_skip) && !query.include_marked {
+            report.excluded_repo_skipped += 1;
+            continue;
+        }
         let forbidden = forbidden_label(&indexed.row, policy);
         if forbidden.is_some() && !query.include_marked {
             report.excluded_forbidden_label += 1;
@@ -1660,6 +1729,7 @@ pub fn local_candidates(
             continue;
         }
         candidate.forbidden_label = forbidden;
+        candidate.repo_mark = repo_mark.cloned();
         let shortlisted = candidate
             .mark
             .as_ref()
@@ -1694,5 +1764,6 @@ pub fn local_candidates(
         .map(|repo| reminder_for(repo, marks.get(&repo.key()), now))
         .collect();
     report.warnings = omitted.warnings;
+    report.warnings.extend(repo_mark_warnings);
     Ok(report)
 }

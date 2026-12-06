@@ -305,6 +305,7 @@ fn status_on_an_empty_database_needs_no_gh_and_sends_nothing() {
             "shortlisted": [],
             "shortlisted_hidden": {"closed": 0, "claimed": 0, "not_indexed": 0, "excluded": 0},
             "tracked": [],
+            "good_repos": [],
             "next_steps": [],
         })
     );

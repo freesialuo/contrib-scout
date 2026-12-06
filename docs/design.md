@@ -192,6 +192,7 @@ struct IssueMark {
 - `policy_mark_history`：每次 set、unset 都追加一行，用于审计"谁在何时依据什么改了判断"
 - `issue_marks`：即 `IssueMark`，主键为 issue_ref；`verdict` 建索引
 - `issue_mark_history`：每次 mark、unmark 追加一行
+- `repo_marks`（schema V4）：repo（主键）、verdict（`skip` 或 `good`）、note、marked_by、marked_at。Agent 对仓库的简单标记，与 AI 政策标记无关；不记历史
 - `repo_activity`：外部 PR 合并率、首次回复中位时间、维护者最近活跃时间、样本量、`computed_at`
 - `issues`：仓库、编号、状态、标签、assignee、评论数、`updated_at`、`raw_json`、`fetched_at`（只存索引字段，正文按需拉取）。状态为 `open`、`closed` 或 `gone`：`gone` 表示详情读取确认该 issue 已离开仓库（404、410、被转移），或这个编号其实是 PR。行会保留，这样先前抓到的旧列表页不会把它重新写成 open；GitHub 之后再次列出它时会恢复
 - `sync_state`：每个仓库的 `since` 水位线、上次全量同步时间

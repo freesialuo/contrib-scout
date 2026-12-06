@@ -463,6 +463,7 @@ mod tests {
                 },
             ],
             excluded_marked: 4,
+            excluded_repo_skipped: 0,
             excluded_assigned: 0,
             excluded_skipped: 1,
             excluded_forbidden_label: 0,

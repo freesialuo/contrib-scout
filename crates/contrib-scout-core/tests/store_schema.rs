@@ -340,6 +340,67 @@ fn v2_database_upgrades_in_place_and_gains_shared_pauses() {
     assert_eq!(reopened.rate_pauses(now).unwrap().len(), 1);
 }
 
+/// A database exactly as v0.3 left it: [`schema::V1`] to [`schema::V3`] applied.
+fn v3_database(path: &std::path::Path) {
+    v2_database(path);
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(schema::V3).unwrap();
+    conn.execute(
+        "UPDATE meta SET value = '3' WHERE key = 'schema_version'",
+        [],
+    )
+    .unwrap();
+    conn.pragma_update(None, "user_version", 3).unwrap();
+}
+
+#[test]
+fn v3_database_upgrades_in_place_and_gains_repo_marks() {
+    use contrib_scout_core::repo_marks::{RepoMark, RepoVerdict};
+    let path = temp_db("v3-upgrade");
+    v3_database(&path);
+    let now = chrono::Utc::now();
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO tracked_repos (repo, added_by, added_at) VALUES ('o/r', 'a1', ?1)",
+            rusqlite::params![now.timestamp()],
+        )
+        .unwrap();
+    }
+
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.schema_version().unwrap() as usize,
+        schema::MIGRATIONS.len()
+    );
+    let mut expected: Vec<String> = schema::TABLES.iter().map(|t| t.to_string()).collect();
+    expected.sort();
+    assert_eq!(store.tables().unwrap(), expected);
+    // Existing rows survive; the new table starts empty and works.
+    assert_eq!(store.tracked_repos().unwrap().len(), 1);
+    assert!(store.repo_marks(None).unwrap().0.is_empty());
+    let mark = RepoMark::new(
+        "o/r".parse().unwrap(),
+        RepoVerdict::Good,
+        "responsive maintainers",
+        &"a1".parse().unwrap(),
+        now,
+    )
+    .unwrap();
+    store.put_repo_mark(&mark).unwrap();
+    drop(store);
+
+    let reopened = Store::open(&path).unwrap();
+    assert_eq!(
+        reopened.schema_version().unwrap() as usize,
+        schema::MIGRATIONS.len()
+    );
+    assert_eq!(
+        reopened.repo_mark(&"o/r".parse().unwrap()).unwrap(),
+        Some(mark)
+    );
+}
+
 #[test]
 fn newer_schema_is_rejected() {
     let path = temp_db("newer-schema");

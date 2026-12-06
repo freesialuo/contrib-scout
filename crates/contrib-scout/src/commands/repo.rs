@@ -1,13 +1,14 @@
-//! `repo show` (§10). Step 4 owns this file.
+//! `repo show` (§10) and `repo mark|unmark|marks`. Step 4 owns this file.
 
 use super::discover::copy_metrics;
 use super::Context;
-use crate::render::Report;
+use crate::render::{one_line, Report};
 use anyhow::Result;
 use clap::Subcommand;
 use contrib_scout_core::models::Stance;
 use contrib_scout_core::policy::reminder_for;
 use contrib_scout_core::profile::{GitHubProfiler, RepoProfiler};
+use contrib_scout_core::repo_marks::{unreadable_repo_mark, RepoMark, RepoVerdict};
 use contrib_scout_core::{Freshness, RepoName, ScoutError};
 use serde_json::json;
 
@@ -18,12 +19,102 @@ pub enum RepoCommand {
         /// owner/repo
         repo: RepoName,
     },
+    /// Record that a repository is not worth considering (skip) or worth coming back
+    /// to (good); local only. Later inboxes, candidates and discover leave out skip
+    /// repositories, and status lists good ones. Replaces the repository's earlier mark.
+    Mark {
+        /// owner/repo
+        repo: RepoName,
+        /// skip (do not consider) or good (worth coming back to)
+        #[arg(long)]
+        verdict: RepoVerdict,
+        /// One sentence shown verbatim.
+        #[arg(long)]
+        note: String,
+    },
+    /// Remove a repository mark.
+    Unmark {
+        /// owner/repo
+        repo: RepoName,
+    },
+    /// List repository marks, newest first.
+    Marks {
+        /// Only this verdict.
+        #[arg(long)]
+        verdict: Option<RepoVerdict>,
+    },
 }
 
 pub fn run(ctx: &mut Context<'_>, command: &RepoCommand) -> Result<Report> {
     match command {
         RepoCommand::Show { repo } => show(ctx, repo),
+        RepoCommand::Mark {
+            repo,
+            verdict,
+            note,
+        } => mark(ctx, repo, *verdict, note),
+        RepoCommand::Unmark { repo } => unmark(ctx, repo),
+        RepoCommand::Marks { verdict } => marks(ctx, *verdict),
     }
+}
+
+fn mark(
+    ctx: &mut Context<'_>,
+    repo: &RepoName,
+    verdict: RepoVerdict,
+    note: &str,
+) -> Result<Report> {
+    let agent = ctx.agent()?;
+    let mark = RepoMark::new(repo.clone(), verdict, note, &agent, ctx.now)?;
+    let mut store = ctx.open_store()?;
+    let replaced = store.put_repo_mark(&mark)?;
+    let report = Report::new(json!({ "mark": mark, "replaced": replaced })).human(vec![format!(
+        "Marked {} {}: {}",
+        mark.repo,
+        mark.verdict,
+        one_line(&mark.note)
+    )]);
+    Ok(report)
+}
+
+fn unmark(ctx: &mut Context<'_>, repo: &RepoName) -> Result<Report> {
+    ctx.agent()?; // required, as for `issue unmark`
+    let mut store = ctx.open_store()?;
+    let removed = store.delete_repo_mark(repo)?;
+    let line = match &removed {
+        Some(mark) => format!("Removed the {} mark on {repo}", mark.verdict),
+        None => format!("{repo} had no mark"),
+    };
+    let report = Report::new(json!({ "removed": removed })).human(vec![line]);
+    Ok(report)
+}
+
+fn marks(ctx: &mut Context<'_>, verdict: Option<RepoVerdict>) -> Result<Report> {
+    let store = ctx.open_store()?;
+    let (marks, skipped) = store.repo_marks(verdict)?;
+    let mut report = Report::new(serde_json::to_value(&marks)?);
+    for error in skipped {
+        report.meta.warn(unreadable_repo_mark(error));
+        report.meta.partial = true;
+    }
+    report.human = if marks.is_empty() {
+        vec!["No repository marks.".into()]
+    } else {
+        marks.iter().map(mark_line).collect()
+    };
+    Ok(report)
+}
+
+/// `o/r skip — "<note>" (2026-12-05 by agent-a)`.
+pub(crate) fn mark_line(mark: &RepoMark) -> String {
+    format!(
+        "{} {} — \"{}\" ({} by {})",
+        mark.repo,
+        mark.verdict,
+        one_line(&mark.note),
+        mark.marked_at.format("%Y-%m-%d"),
+        mark.marked_by
+    )
 }
 
 fn show(ctx: &mut Context<'_>, repo: &RepoName) -> Result<Report> {

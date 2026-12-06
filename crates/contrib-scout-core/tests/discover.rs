@@ -12,6 +12,7 @@ use contrib_scout_core::index::{IssueIndexer, SyncReport, SyncSkip};
 use contrib_scout_core::models::{
     ClaimStatus, Evidence, IssueDetail, IssueRef, PolicyMark, PolicyScope, ReminderKind, Stance,
 };
+use contrib_scout_core::repo_marks::{RepoMark, RepoVerdict};
 use contrib_scout_core::store::{SharedStore, Store, SyncState};
 use contrib_scout_core::transport::fixture::Recorded;
 use contrib_scout_core::transport::{ApiResponse, FixtureTransport};
@@ -1866,4 +1867,94 @@ fn the_spread_key_is_pinned_and_case_insensitive() {
     assert_eq!(key("agent-a", "o/r#1"), 0xa43b_c7b4_9c32_296e);
     assert_eq!(key("AGENT-A", "O/R#1"), key("agent-a", "o/r#1"));
     assert_ne!(key("agent-b", "o/r#1"), key("agent-a", "o/r#1"));
+}
+
+fn repo_mark(repo: &str, verdict: RepoVerdict, note: &str) -> RepoMark {
+    RepoMark::new(
+        repo.parse().unwrap(),
+        verdict,
+        note,
+        &"agent-a".parse().unwrap(),
+        Utc::now(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn discover_drops_skip_marked_repositories_before_any_request() {
+    let h = harness("discover-repo-skip", 50);
+    {
+        let mut store = h.store.lock().unwrap();
+        store
+            .put_repo_mark(&repo_mark("b/skipped", RepoVerdict::Skip, "no tests"))
+            .unwrap();
+        store
+            .put_repo_mark(&repo_mark("a/one", RepoVerdict::Good, "kind reviews"))
+            .unwrap();
+    }
+    let gfi = &["good first issue"][..];
+    insert_issue(&h.db, "a/one", 1, "open", gfi, &[], 0, json!({}));
+    insert_issue(&h.db, "b/skipped", 2, "open", gfi, &[], 0, json!({}));
+    h.fixture.expect_get(
+        search_path(&search_query(&query())),
+        ApiResponse::json(200, &search_json(&["a/one", "b/skipped"])),
+    );
+    h.fixture.expect_get(
+        "/repos/a/one",
+        ApiResponse::json(200, &repo_json("a/one", false)),
+    );
+    h.fixture
+        .expect_graphql(ApiResponse::json(200, &activity_json()));
+
+    let report = h.pipeline.discover(&query(), Freshness::Default).unwrap();
+    h.fixture.assert_drained();
+    let sent = paths(&h.fixture);
+    assert!(sent.iter().all(|p| !p.contains("skipped")), "{sent:?}");
+    assert_eq!(*h.indexer.synced.lock().unwrap(), ["a/one"]);
+    assert_eq!(report.excluded_repo_skipped, 1);
+    assert_eq!(report.excluded_marked, 0);
+    let excluded: Vec<(String, Stage, String)> = report
+        .excluded
+        .iter()
+        .map(|e| (e.repo.to_string(), e.stage, e.reason.clone()))
+        .collect();
+    assert_eq!(
+        excluded,
+        [(
+            "b/skipped".to_owned(),
+            Stage::PolicyMark,
+            "marked skip: no tests".to_owned()
+        )]
+    );
+    assert_eq!(report.repos.len(), 1);
+    let candidate = &report.repos[0].candidates[0];
+    assert_eq!(
+        candidate.repo_mark.as_ref().map(|m| m.verdict),
+        Some(RepoVerdict::Good)
+    );
+
+    // With include_marked the skip repository is evaluated like any other.
+    let q = DiscoverQuery {
+        include_marked: true,
+        ..query()
+    };
+    h.fixture.expect_get(
+        "/repos/b/skipped",
+        ApiResponse::json(200, &repo_json("b/skipped", false)),
+    );
+    h.fixture
+        .expect_graphql(ApiResponse::json(200, &activity_json()));
+    let all = h.pipeline.discover(&q, Freshness::Default).unwrap();
+    h.fixture.assert_drained();
+    assert_eq!(all.excluded_repo_skipped, 0);
+    assert!(all.excluded.is_empty(), "{:?}", all.excluded);
+    let skipped = all
+        .repos
+        .iter()
+        .find(|r| r.profile.repo.to_string() == "b/skipped")
+        .unwrap();
+    assert_eq!(
+        skipped.candidates[0].repo_mark.as_ref().map(|m| m.verdict),
+        Some(RepoVerdict::Skip)
+    );
 }

@@ -9,6 +9,7 @@
 //! - [`coordinator`]: cross-process single-flight, shared quota, claim leases.
 //! - [`store`]: the single shared SQLite database (WAL).
 //! - [`policy`], [`profile`], [`discover`], [`index`], [`gate`], [`claims`]: services.
+//! - [`issue_marks`], [`repo_marks`]: agent-written marks on issues and repositories.
 
 pub mod claims;
 pub mod config;
@@ -24,6 +25,7 @@ pub mod issue_marks;
 pub mod models;
 pub mod policy;
 pub mod profile;
+pub mod repo_marks;
 pub mod store;
 pub mod transport;
 

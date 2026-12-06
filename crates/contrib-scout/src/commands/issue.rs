@@ -936,6 +936,7 @@ fn inbox(
     for (n, what) in [
         (result.excluded_assigned, "assigned issues"),
         (result.excluded_marked, "issues in repositories marked Bans"),
+        (counts.repo_skipped, "issues in repositories marked skip"),
         (
             result.excluded_forbidden_label,
             "issues with labels the policy mark forbids for AI",

@@ -241,8 +241,24 @@ CREATE TABLE rate_pauses (
 );
 ";
 
+/// Schema version 4: agent-written repository marks (`repo mark`).
+///
+/// - `repo_marks`: at most one row per repository; `verdict` is `skip` (not
+///   worth considering: its issues are left out of later reads) or `good`
+///   (worth coming back to). Separate from `policy_marks`, which record a
+///   repository's stance on AI contributions. No history table.
+pub const V4: &str = "
+CREATE TABLE repo_marks (
+    repo TEXT PRIMARY KEY NOT NULL COLLATE NOCASE,
+    verdict TEXT NOT NULL,
+    note TEXT NOT NULL,
+    marked_by TEXT NOT NULL,
+    marked_at INTEGER NOT NULL
+);
+";
+
 /// Applied in order; `PRAGMA user_version` and `meta.schema_version` record how many ran.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
 
 /// Every table created by the [`MIGRATIONS`] (V2 adds none), for tests and `cache stats`.
 pub const TABLES: &[&str] = &[
@@ -264,4 +280,5 @@ pub const TABLES: &[&str] = &[
     "issue_marks",
     "issue_mark_history",
     "rate_pauses",
+    "repo_marks",
 ];

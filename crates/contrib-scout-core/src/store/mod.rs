@@ -11,6 +11,7 @@ pub mod issue_marks;
 pub mod issues;
 pub mod policy;
 pub mod quota;
+pub mod repo_marks;
 pub mod repos;
 pub mod schema;
 pub mod tracked;
