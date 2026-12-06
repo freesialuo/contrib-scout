@@ -16,6 +16,7 @@ use clap::{Parser, Subcommand};
 use model::{Repo, Status, Target};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -55,8 +56,18 @@ enum Command {
         what: SearchKind,
     },
     /// Read a repository's contribution / AI policy files (CONTRIBUTING,
-    /// AI_POLICY, AGENTS.md, PR template, ... also from OWNER/.github).
-    Policy { repo: Repo },
+    /// AI_POLICY, AGENTS.md, PR template, ... also from OWNER/.github, and
+    /// the README's Contributing section), with the links they point to.
+    Policy {
+        repo: Repo,
+        /// Also read this repository file (repeatable), e.g. a guide the
+        /// policy links to: --path docs/contributing/README.md
+        #[arg(long = "path")]
+        paths: Vec<String>,
+        /// Print the files as plain text instead of JSON.
+        #[arg(long)]
+        text: bool,
+    },
     /// A repository's open issues, split into unmarked, changed since
     /// marked, and marked (title and mark only).
     Issues {
@@ -71,7 +82,9 @@ enum Command {
         /// owner/repo#123 or an issue URL.
         target: Target,
     },
-    /// Mark repositories or issues for every agent.
+    /// Mark repositories or issues for every agent. `--status wip` is a
+    /// claim: it never takes a target another agent has marked, and lists
+    /// those under `held_by_others`.
     Mark {
         /// owner/repo or owner/repo#123 (several allowed).
         #[arg(required = true)]
@@ -94,15 +107,22 @@ enum Command {
     },
     /// List marks, newest first (no request).
     Marks {
+        /// Only these targets (owner/repo or owner/repo#123).
+        targets: Vec<Target>,
         /// Only this repository and its issues.
         #[arg(long)]
         repo: Option<Repo>,
+        /// Only marks written by this agent.
+        #[arg(long)]
+        by: Option<String>,
         #[arg(long, value_enum)]
         status: Option<Status>,
         /// Only marks carrying this tag.
         #[arg(long)]
         tag: Option<String>,
     },
+    /// Tags in use, with counts: reuse these before inventing synonyms.
+    Tags,
 }
 
 #[derive(Subcommand)]
@@ -131,19 +151,21 @@ struct SearchArgs {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run(cli) {
-        Ok(value) => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&value).unwrap_or_default()
-            );
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            println!("{}", json!({ "error": format!("{error:#}") }));
-            ExitCode::FAILURE
-        }
-    }
+    let (text, code) = match run(cli) {
+        Ok(Value::String(text)) => (text, ExitCode::SUCCESS),
+        Ok(value) => (
+            serde_json::to_string_pretty(&value).unwrap_or_default(),
+            ExitCode::SUCCESS,
+        ),
+        Err(error) => (
+            json!({ "error": format!("{error:#}") }).to_string(),
+            ExitCode::FAILURE,
+        ),
+    };
+    // A reader that stops early (`| head`) is not an error worth a panic.
+    let mut stdout = std::io::stdout().lock();
+    let _ = writeln!(stdout, "{text}").and_then(|()| stdout.flush());
+    code
 }
 
 fn default_db() -> Result<PathBuf> {
@@ -200,7 +222,7 @@ impl App<'_> {
             Command::Search {
                 what: SearchKind::Issues(args),
             } => self.search(args, true),
-            Command::Policy { repo } => self.policy(&repo),
+            Command::Policy { repo, paths, text } => self.policy(&repo, &paths, text),
             Command::Issues { repo, limit } => self.issues(&repo, limit),
             Command::Issue { target } => self.issue(&target),
             Command::Mark {
@@ -222,19 +244,59 @@ impl App<'_> {
                     .collect::<Result<Vec<_>>>()?;
                 tags.sort();
                 tags.dedup();
-                Ok(json!({ "marked": self.store.set_marks(&targets, status, note, &tags, agent)? }))
+                let claim = status == Status::Wip;
+                let outcome = self
+                    .store
+                    .set_marks(&targets, status, note, &tags, agent, claim)?;
+                // One line per field, not per target: a batch of 10 stays short.
+                let marked: Vec<&str> = outcome.marked.iter().map(|m| m.target.as_str()).collect();
+                Ok(json!({
+                    "marked": marked,
+                    "status": status,
+                    "note": note,
+                    "tags": tags,
+                    "agent": agent,
+                    "replaced": outcome.replaced,
+                    "held_by_others": outcome.held_by_others,
+                }))
             }
             Command::Unmark { targets } => Ok(json!({ "unmarked": self.store.unmark(&targets)? })),
-            Command::Marks { repo, status, tag } => {
+            Command::Marks {
+                targets,
+                repo,
+                by,
+                status,
+                tag,
+            } => {
                 let tag = tag.map(|t| model::normalize_tag(&t)).transpose()?;
+                let wanted: Vec<String> = targets.iter().map(Target::to_string).collect();
                 let marks: Vec<Mark> = self
                     .store
                     .marks(repo.as_ref())?
                     .into_iter()
+                    .filter(|m| wanted.is_empty() || wanted.contains(&m.target))
+                    .filter(|m| by.as_ref().is_none_or(|b| &m.agent == b))
                     .filter(|m| status.is_none_or(|s| m.status == s))
                     .filter(|m| tag.as_ref().is_none_or(|t| m.tags.contains(t)))
                     .collect();
-                Ok(json!({ "marks": marks }))
+                let unmarked: Vec<&String> = wanted
+                    .iter()
+                    .filter(|w| !marks.iter().any(|m| &m.target == *w))
+                    .collect();
+                if wanted.is_empty() {
+                    Ok(json!({ "marks": marks }))
+                } else {
+                    Ok(json!({ "marks": marks, "unmarked": unmarked }))
+                }
+            }
+            Command::Tags => {
+                let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+                for mark in self.store.marks(None)? {
+                    for tag in mark.tags {
+                        *counts.entry(tag).or_default() += 1;
+                    }
+                }
+                Ok(json!({ "tags": counts }))
             }
         }
     }
@@ -304,22 +366,74 @@ impl App<'_> {
         }))
     }
 
-    fn policy(self, repo: &Repo) -> Result<Value> {
-        let fetched = self.store.fetch(
-            &format!("policy:{}", repo.key()),
-            POLICY_TTL,
-            self.refresh,
-            || github::policy_files(self.api, repo),
-        )?;
+    fn policy(self, repo: &Repo, paths: &[String], text: bool) -> Result<Value> {
+        let mut paths: Vec<String> = paths
+            .iter()
+            .map(|p| p.trim_matches('/').to_owned())
+            .collect();
+        paths.sort();
+        paths.dedup();
+        let key = format!("policy:{}:{}", repo.key(), paths.join(","));
+        let fetched = self.store.fetch(&key, POLICY_TTL, self.refresh, || {
+            github::policy_files(self.api, repo, &paths)
+        })?;
+        let mark = self.repo_mark(repo)?;
+        let files = fetched.value["files"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let next = if files.is_empty() {
+            "No policy files found in the places listed under `searched`. Check `links`, the docs site, or pass --path; then mark the repository."
+        } else {
+            "Read the files (and `links` they point to: --path for repository files), then mark the repository: skip (no outside PRs / AI banned / archived), info (accepted with conditions, e.g. ai:human-review-required), or shortlist."
+        };
+        if text {
+            let mut out = format!("# {repo}\n");
+            if let Some(mark) = &mark {
+                out += &format!(
+                    "mark: {} by {} [{}] {}\n",
+                    mark.status.as_str(),
+                    mark.agent,
+                    mark.tags.join(", "),
+                    mark.note
+                );
+            }
+            out += &format!(
+                "searched: {}\n",
+                fetched.value["searched"].as_str().unwrap_or("")
+            );
+            for file in &files {
+                out += &format!(
+                    "\n==> {}/{} <==\n",
+                    file["source"].as_str().unwrap_or(""),
+                    file["path"].as_str().unwrap_or("")
+                );
+                if file["missing"] == json!(true) {
+                    out += "(missing)\n";
+                } else {
+                    out += file["text"].as_str().unwrap_or("");
+                    out += "\n";
+                }
+            }
+            let links: Vec<&str> = fetched.value["links"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if !links.is_empty() {
+                out += &format!("\n==> links <==\n{}\n", links.join("\n"));
+            }
+            out += &format!("\nnext: {next}");
+            return Ok(Value::String(out));
+        }
         let mut out = Map::new();
         out.insert("repo".into(), json!(repo));
-        out.insert("mark".into(), json!(self.repo_mark(repo)?));
-        out.insert("archived".into(), fetched.value["archived"].clone());
-        out.insert("files".into(), fetched.value["files"].clone());
-        out.insert(
-            "next".into(),
-            json!("Read the files; if the project rejects PRs or AI-assisted PRs, `mark <repo> --status skip --note <why>`"),
-        );
+        out.insert("mark".into(), json!(mark));
+        for field in ["archived", "pushed_at", "searched", "files", "links"] {
+            out.insert(field.into(), fetched.value[field].clone());
+        }
+        out.insert("next".into(), json!(next));
         out.insert("meta".into(), meta(&fetched));
         Ok(Value::Object(out))
     }

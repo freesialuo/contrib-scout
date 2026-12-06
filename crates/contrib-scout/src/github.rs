@@ -12,7 +12,7 @@ pub const MAX_ISSUES: usize = 1000;
 /// Body excerpt kept per listed issue.
 pub const EXCERPT_CHARS: usize = 280;
 /// Text kept per policy file.
-pub const POLICY_TEXT_CHARS: usize = 30_000;
+pub const POLICY_TEXT_CHARS: usize = 100_000;
 
 fn truncate(text: &str, max: usize) -> (String, bool) {
     match text.char_indices().nth(max) {
@@ -116,9 +116,43 @@ const ISSUE_FIELDS: &str = "
     labels(first: 20) { nodes { name } }
     assignees(first: 5) { nodes { login } }
     comments { totalCount }
+    recentComments: comments(last: 5) {
+      nodes { author { login __typename } authorAssociation createdAt }
+    }
     closedByPullRequestsReferences(first: 5, includeClosedPrs: false) {
       nodes { number url state isDraft author { login } }
     }";
+
+/// Bot comments get their body cut to this length in `issue`.
+const BOT_COMMENT_CHARS: usize = 600;
+
+/// Author associations of people who speak for the project.
+const MAINTAINER_ASSOCIATIONS: &[&str] = &["OWNER", "MEMBER", "COLLABORATOR"];
+
+fn is_bot(comment: &Value) -> bool {
+    comment["author"]["__typename"] == "Bot"
+        || comment["author"]["login"]
+            .as_str()
+            .is_some_and(|login| login.ends_with("[bot]"))
+}
+
+fn is_maintainer(comment: &Value) -> bool {
+    comment["authorAssociation"]
+        .as_str()
+        .is_some_and(|a| MAINTAINER_ASSOCIATIONS.contains(&a))
+}
+
+/// From an issue's last few comments: the latest one by a human, and
+/// whether a maintainer is among their authors. Bots' comments (automatic
+/// analyses, CI reports) say nothing about whether anyone is on it.
+fn human_activity(issue: &Value) -> (Value, bool) {
+    let nodes = issue["recentComments"]["nodes"].as_array();
+    let humans: Vec<&Value> = nodes.into_iter().flatten().filter(|c| !is_bot(c)).collect();
+    let last = humans.last().map_or(Value::Null, |c| {
+        json!({ "author": c["author"]["login"], "association": c["authorAssociation"], "at": c["createdAt"] })
+    });
+    (last, humans.iter().any(|c| is_maintainer(c)))
+}
 
 fn linked_prs(issue: &Value) -> Value {
     let prs: Vec<Value> = issue["closedByPullRequestsReferences"]["nodes"]
@@ -179,6 +213,7 @@ pub fn list_issues(api: &dyn Api, repo: &Repo) -> Result<Value> {
                 issue["bodyText"].as_str().unwrap_or_default().trim(),
                 EXCERPT_CHARS,
             );
+            let (last_human, maintainer_replied) = human_activity(issue);
             issues.push(json!({
                 "number": issue["number"],
                 "title": issue["title"],
@@ -189,6 +224,8 @@ pub fn list_issues(api: &dyn Api, repo: &Repo) -> Result<Value> {
                 "labels": names(&issue["labels"]["nodes"], "name"),
                 "assignees": logins(&issue["assignees"]["nodes"]),
                 "comments": issue["comments"]["totalCount"],
+                "last_human_comment": last_human,
+                "maintainer_replied": maintainer_replied,
                 "linked_prs": linked_prs(issue),
                 "excerpt": excerpt,
             }));
@@ -214,7 +251,9 @@ pub fn issue(api: &dyn Api, repo: &Repo, number: u64) -> Result<Value> {
               __typename
               ... on Issue {{
                 {ISSUE_FIELDS} state stateReason body
-                comments(last: 100) {{ totalCount nodes {{ author {{ login }} createdAt body }} }}
+                thread: comments(last: 100) {{
+                  nodes {{ author {{ login __typename }} authorAssociation createdAt body }}
+                }}
               }}
               ... on PullRequest {{ number title url state }}
             }}
@@ -234,15 +273,31 @@ pub fn issue(api: &dyn Api, repo: &Repo, number: u64) -> Result<Value> {
             issue["url"]
         );
     }
-    let comments: Vec<Value> = issue["comments"]["nodes"]
+    let comments: Vec<Value> = issue["thread"]["nodes"]
         .as_array()
         .map(|nodes| {
             nodes
                 .iter()
-                .map(|c| json!({ "author": c["author"]["login"], "created_at": c["createdAt"], "body": c["body"] }))
+                .map(|c| {
+                    let bot = is_bot(c);
+                    let body = c["body"].as_str().unwrap_or_default();
+                    let body = if bot {
+                        truncate(body, BOT_COMMENT_CHARS).0
+                    } else {
+                        body.to_owned()
+                    };
+                    json!({
+                        "author": c["author"]["login"],
+                        "association": c["authorAssociation"],
+                        "bot": bot,
+                        "created_at": c["createdAt"],
+                        "body": body,
+                    })
+                })
                 .collect()
         })
         .unwrap_or_default();
+    let (_, maintainer_replied) = human_activity(issue);
     Ok(json!({
         "number": issue["number"],
         "title": issue["title"],
@@ -257,6 +312,7 @@ pub fn issue(api: &dyn Api, repo: &Repo, number: u64) -> Result<Value> {
         "linked_prs": linked_prs(issue),
         "body": issue["body"],
         "comments_total": issue["comments"]["totalCount"],
+        "maintainer_replied": maintainer_replied,
         "comments": comments,
     }))
 }
@@ -283,19 +339,82 @@ const POLICY_STEMS: &[&str] = &[
 /// `.github` repository (whose files apply to every repository of the owner).
 const POLICY_DIRS: &[(&str, &str)] = &[("root", ""), ("github", ".github"), ("docs", "docs")];
 
-fn is_policy_file(name: &str) -> bool {
-    let stem = name
-        .split('.')
+/// Text kept from a README's "Contributing" section.
+const README_SECTION_CHARS: usize = 8_000;
+
+/// Outbound links listed per answer.
+const MAX_LINKS: usize = 40;
+
+fn stem(name: &str) -> String {
+    name.split('.')
         .next()
         .unwrap_or(name)
         .to_ascii_lowercase()
-        .replace('-', "_");
-    POLICY_STEMS.contains(&stem.as_str())
+        .replace('-', "_")
 }
 
-/// The policy files of `repo` (and of `{owner}/.github`), in two requests:
-/// one lists the directories, one reads the matching files.
-pub fn policy_files(api: &dyn Api, repo: &Repo) -> Result<Value> {
+fn is_policy_file(name: &str) -> bool {
+    POLICY_STEMS.contains(&stem(name).as_str())
+}
+
+/// The README's first heading that mentions contributing, up to the next
+/// heading of the same or a higher level.
+fn contributing_section(readme: &str) -> Option<String> {
+    let heading_level = |line: &str| {
+        let hashes = line.len() - line.trim_start_matches('#').len();
+        (hashes > 0 && line[hashes..].starts_with(' ')).then_some(hashes)
+    };
+    let mut lines = readme.lines();
+    let (level, first) = lines.by_ref().find_map(|line| {
+        let level = heading_level(line)?;
+        line.to_ascii_lowercase()
+            .contains("contribut")
+            .then_some((level, line))
+    })?;
+    let mut section = vec![first];
+    for line in lines {
+        if heading_level(line).is_some_and(|l| l <= level) {
+            break;
+        }
+        section.push(line);
+    }
+    Some(section.join("\n"))
+}
+
+/// Targets of markdown links `[text](target)` and bare `https://` URLs,
+/// without anchors, images' duplicates or mail links.
+fn links(text: &str, out: &mut Vec<String>) {
+    let mut push = |link: &str| {
+        let link = link
+            .trim()
+            .trim_end_matches(['.', ',', ';', '>', '"', '\'']);
+        if !link.is_empty()
+            && !link.starts_with('#')
+            && !link.starts_with("mailto:")
+            && !link.contains(char::is_whitespace)
+            && !out.iter().any(|l| l == link)
+            && out.len() < MAX_LINKS
+        {
+            out.push(link.to_owned());
+        }
+    };
+    for part in text.split("](").skip(1) {
+        if let Some(end) = part.find(')') {
+            push(part[..end].split_whitespace().next().unwrap_or(""));
+        }
+    }
+    for part in text.split("https://").skip(1) {
+        let end = part
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '<' | '>' | '"' | '`'))
+            .unwrap_or(part.len());
+        push(&format!("https://{}", &part[..end]));
+    }
+}
+
+/// The policy files of `repo` and of `{owner}/.github`, the README's
+/// "Contributing" section, and any `extra` repository paths, in two
+/// requests: one lists the directories, one reads the files.
+pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Value> {
     let tree = |alias: &str, dir: &str| {
         format!(
             "{alias}: object(expression: {}) {{ ... on Tree {{ entries {{ name type }} }} }}",
@@ -309,7 +428,7 @@ pub fn policy_files(api: &dyn Api, repo: &Repo) -> Result<Value> {
         .join("\n");
     let query = format!(
         "query($owner: String!, $name: String!) {{
-          repository(owner: $owner, name: $name) {{ nameWithOwner isArchived {trees} }}
+          repository(owner: $owner, name: $name) {{ nameWithOwner isArchived pushedAt {trees} }}
           org: repository(owner: $owner, name: \".github\") {{ {trees} }}
         }}"
     );
@@ -317,8 +436,8 @@ pub fn policy_files(api: &dyn Api, repo: &Repo) -> Result<Value> {
     let (data, errors) = api.graphql(&query, &variables)?;
     not_found(&data, &errors, repo)?;
 
-    // (source alias, repository name, path)
-    let mut found: Vec<(&str, &str, String)> = Vec::new();
+    // (source alias, repository name, path, is the README)
+    let mut wanted: Vec<(&str, &str, String, bool)> = Vec::new();
     for (source, name) in [("repository", repo.name.as_str()), ("org", ".github")] {
         for (alias, dir) in POLICY_DIRS {
             for entry in data[source][alias]["entries"]
@@ -329,24 +448,35 @@ pub fn policy_files(api: &dyn Api, repo: &Repo) -> Result<Value> {
                 let Some(file) = entry["name"].as_str() else {
                     continue;
                 };
-                if entry["type"] == "blob" && is_policy_file(file) {
+                let readme = source == "repository" && dir.is_empty() && stem(file) == "readme";
+                if entry["type"] == "blob" && (is_policy_file(file) || readme) {
                     let path = if dir.is_empty() {
                         file.to_owned()
                     } else {
                         format!("{dir}/{file}")
                     };
-                    found.push((source, name, path));
+                    wanted.push((source, name, path, readme));
                 }
             }
         }
     }
+    for path in extra {
+        let path = path.trim_matches('/').to_owned();
+        if !wanted
+            .iter()
+            .any(|(s, _, p, _)| *s == "repository" && *p == path)
+        {
+            wanted.push(("repository", repo.name.as_str(), path, false));
+        }
+    }
 
     let mut files = Vec::new();
-    if !found.is_empty() {
-        let blobs: Vec<String> = found
+    let mut outbound = Vec::new();
+    if !wanted.is_empty() {
+        let blobs: Vec<String> = wanted
             .iter()
             .enumerate()
-            .map(|(i, (_, name, path))| {
+            .map(|(i, (_, name, path, _))| {
                 format!(
                     "f{i}: repository(owner: $owner, name: {}) {{ object(expression: {}) {{ ... on Blob {{ text byteSize isBinary }} }} }}",
                     serde_json::to_string(name).unwrap_or_default(),
@@ -355,24 +485,55 @@ pub fn policy_files(api: &dyn Api, repo: &Repo) -> Result<Value> {
             })
             .collect();
         let query = format!("query($owner: String!) {{ {} }}", blobs.join("\n"));
-        let (data, _) = api.graphql(&query, &json!({ "owner": repo.owner }))?;
-        for (i, (source, name, path)) in found.iter().enumerate() {
-            let blob = &data[format!("f{i}")]["object"];
-            if blob.is_null() || blob["isBinary"] == json!(true) {
+        let (blob_data, _) = api.graphql(&query, &json!({ "owner": repo.owner }))?;
+        for (i, (source, name, path, readme)) in wanted.iter().enumerate() {
+            let blob = &blob_data[format!("f{i}")]["object"];
+            let source = if *source == "org" {
+                format!("{}/{name}", repo.owner)
+            } else {
+                repo.key()
+            };
+            if blob.is_null() {
+                if extra.iter().any(|p| p.trim_matches('/') == path) {
+                    files.push(json!({ "source": source, "path": path, "missing": true }));
+                }
                 continue;
             }
-            let (text, truncated) =
-                truncate(blob["text"].as_str().unwrap_or_default(), POLICY_TEXT_CHARS);
+            if blob["isBinary"] == json!(true) {
+                continue;
+            }
+            let full = blob["text"].as_str().unwrap_or_default();
+            let (text, truncated) = if *readme {
+                let Some(section) = contributing_section(full) else {
+                    continue;
+                };
+                truncate(&section, README_SECTION_CHARS)
+            } else {
+                truncate(full, POLICY_TEXT_CHARS)
+            };
+            links(&text, &mut outbound);
             files.push(json!({
-                "source": if *source == "org" { format!("{}/{name}", repo.owner) } else { repo.key() },
+                "source": source,
                 "path": path,
-                "bytes": blob["byteSize"],
+                "section": if *readme { json!("contributing") } else { Value::Null },
+                "file_bytes": blob["byteSize"],
                 "truncated": truncated,
                 "text": text,
             }));
         }
     }
-    Ok(json!({ "archived": data["repository"]["isArchived"], "files": files }))
+    let searched = format!(
+        "{0}: /, .github/, docs/; {1}/.github: /, .github/, docs/; README contributing section",
+        repo.key(),
+        repo.owner
+    );
+    Ok(json!({
+        "archived": data["repository"]["isArchived"],
+        "pushed_at": data["repository"]["pushedAt"],
+        "searched": searched,
+        "files": files,
+        "links": outbound,
+    }))
 }
 
 #[cfg(test)]
@@ -401,5 +562,33 @@ mod tests {
     fn truncates_on_char_boundary() {
         assert_eq!(truncate("héllo", 2), ("hé…".to_owned(), true));
         assert_eq!(truncate("hi", 2), ("hi".to_owned(), false));
+    }
+
+    #[test]
+    fn finds_readme_contributing_section() {
+        let readme = "# Tool\nintro\n## Install\nx\n## Contributing\nPRs welcome!\n### Setup\nrun it\n## License\nMIT\n";
+        assert_eq!(
+            contributing_section(readme).unwrap(),
+            "## Contributing\nPRs welcome!\n### Setup\nrun it"
+        );
+        assert!(contributing_section("# Tool\n#hashtag contributing\n").is_none());
+    }
+
+    #[test]
+    fn collects_links() {
+        let mut out = Vec::new();
+        links(
+            "See [guide](docs/contributing/README.md) and [site](https://dev.example.com/cla \"t\"), \
+             <https://dev.example.com/cla>, [top](#top), https://x.org/a.",
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            [
+                "docs/contributing/README.md",
+                "https://dev.example.com/cla",
+                "https://x.org/a"
+            ]
+        );
     }
 }

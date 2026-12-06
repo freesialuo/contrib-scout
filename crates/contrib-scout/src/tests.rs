@@ -70,6 +70,7 @@ fn issues_split_by_mark_and_come_from_cache() {
             "taken",
             &[],
             "x",
+            false,
         )
         .unwrap();
 
@@ -100,7 +101,14 @@ fn issues_split_by_mark_and_come_from_cache() {
 
     // A second agent: no request, same answer, and the new mark shows up.
     store
-        .set_marks(&["o/r#1".parse().unwrap()], Status::Wip, "", &[], "y")
+        .set_marks(
+            &["o/r#1".parse().unwrap()],
+            Status::Wip,
+            "",
+            &[],
+            "y",
+            false,
+        )
         .unwrap();
     let again = App {
         store: &mut store,
@@ -132,6 +140,7 @@ fn search_annotates_and_hides() {
             "no AI PRs",
             &[],
             "x",
+            false,
         )
         .unwrap();
     store
@@ -141,6 +150,7 @@ fn search_annotates_and_hides() {
             "AI ok with human review",
             &[],
             "x",
+            false,
         )
         .unwrap();
     let args = |hide| SearchArgs {
@@ -195,8 +205,10 @@ fn policy_reads_repo_and_org_files() {
             "errors": [{"type": "NOT_FOUND", "path": ["org"], "message": "no .github"}]
         }),
         json!({"data": {
-            "f0": {"object": {"text": "be nice", "byteSize": 7, "isBinary": false}},
-            "f1": {"object": {"text": "No AI PRs.", "byteSize": 10, "isBinary": false}},
+            "f0": {"object": {"text": "# R
+no contributing section here", "byteSize": 30, "isBinary": false}},
+            "f1": {"object": {"text": "be nice", "byteSize": 7, "isBinary": false}},
+            "f2": {"object": {"text": "No AI PRs. See [rules](docs/ai.md).", "byteSize": 36, "isBinary": false}},
         }}),
     ]);
     let out = App {
@@ -204,13 +216,17 @@ fn policy_reads_repo_and_org_files() {
         api: &api,
         refresh: false,
     }
-    .policy(&"o/r".parse().unwrap())
+    .policy(&"o/r".parse().unwrap(), &[], false)
     .unwrap();
     let files = out["files"].as_array().unwrap();
     assert_eq!(files.len(), 2);
     assert_eq!(files[0]["path"], "AGENTS.md");
     assert_eq!(files[1]["path"], ".github/CONTRIBUTING.md");
-    assert_eq!(files[1]["text"], "No AI PRs.");
+    assert_eq!(files[1]["text"], "No AI PRs. See [rules](docs/ai.md).");
+    assert_eq!(files[1]["file_bytes"], 36);
+    // A README without a Contributing section is left out; links are listed.
+    assert_eq!(out["links"], json!(["docs/ai.md"]));
+    assert!(out["searched"].as_str().unwrap().contains("o/.github"));
 }
 
 #[test]
@@ -259,8 +275,8 @@ fn skip_needs_a_note() {
         refresh: false,
     };
     let out = app.dispatch(mark(Status::Wip, ""), "a").unwrap();
-    assert_eq!(out["marked"][0]["target"], "o/r");
-    assert_eq!(out["marked"][0]["tags"], json!(["ai:banned"]));
+    assert_eq!(out["marked"][0], "o/r");
+    assert_eq!(out["tags"], json!(["ai:banned"]));
     let app = App {
         store: &mut store,
         api: &api,

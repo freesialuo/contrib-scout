@@ -11,7 +11,7 @@
 use crate::model::{Repo, Status, Target};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, TimeZone, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use serde_json::Value;
 use std::fs::{self, File, OpenOptions};
@@ -175,6 +175,10 @@ impl Store {
     }
 
     /// Sets (or replaces) the marks on `targets` in one transaction.
+    ///
+    /// With `claim_only`, a target that already carries another agent's mark
+    /// is left alone; checking and writing happen under one write lock, so
+    /// two agents can never both claim the same target.
     pub fn set_marks(
         &mut self,
         targets: &[Target],
@@ -182,12 +186,24 @@ impl Store {
         note: &str,
         tags: &[String],
         agent: &str,
-    ) -> Result<Vec<Mark>> {
+        claim_only: bool,
+    ) -> Result<MarkOutcome> {
         let now = Utc::now().timestamp();
         let tags_json = serde_json::to_string(tags)?;
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut outcome = MarkOutcome::default();
         for target in targets {
             let (repo, number) = columns(target);
+            let previous = mark_in(&tx, target)?.filter(|m| m.agent != agent);
+            if let Some(previous) = previous {
+                if claim_only {
+                    outcome.held_by_others.push(previous);
+                    continue;
+                }
+                outcome.replaced.push(previous);
+            }
             tx.execute(
                 "INSERT INTO marks (repo, number, status, note, tags, agent, marked_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -196,19 +212,17 @@ impl Store {
                    marked_at = excluded.marked_at",
                 params![repo, number, status.as_str(), note, tags_json, agent, now],
             )?;
-        }
-        tx.commit()?;
-        Ok(targets
-            .iter()
-            .map(|target| Mark {
+            outcome.marked.push(Mark {
                 target: target.to_string(),
                 status,
                 note: note.to_owned(),
                 tags: tags.to_vec(),
                 agent: agent.to_owned(),
                 marked_at: from_unix(now),
-            })
-            .collect())
+            });
+        }
+        tx.commit()?;
+        Ok(outcome)
     }
 
     /// Removes the marks on `targets`; returns the ones that existed.
@@ -230,14 +244,7 @@ impl Store {
     }
 
     pub fn mark(&self, target: &Target) -> Result<Option<Mark>> {
-        let (repo, number) = columns(target);
-        Ok(self
-            .query_marks(
-                "SELECT repo, number, status, note, agent, marked_at, tags FROM marks
-                 WHERE repo = ?1 AND number = ?2",
-                params![repo, number],
-            )?
-            .pop())
+        mark_in(&self.conn, target)
     }
 
     /// Every mark, optionally limited to one repository (its own mark and
@@ -258,40 +265,66 @@ impl Store {
     }
 
     fn query_marks(&self, sql: &str, args: impl rusqlite::Params) -> Result<Vec<Mark>> {
-        let mut statement = self.conn.prepare(sql)?;
-        let rows = statement.query_map(args, |row| {
-            let repo: String = row.get(0)?;
-            let number: i64 = row.get(1)?;
-            let status: String = row.get(2)?;
-            let tags: String = row.get(6)?;
-            Ok((
-                repo,
-                number,
-                status,
-                row.get(3)?,
-                row.get(4)?,
-                row.get::<_, i64>(5)?,
-                tags,
-            ))
-        })?;
-        let mut marks = Vec::new();
-        for row in rows {
-            let (repo, number, status, note, agent, at, tags) = row?;
-            marks.push(Mark {
-                target: if number == 0 {
-                    repo
-                } else {
-                    format!("{repo}#{number}")
-                },
-                status: status.parse()?,
-                note,
-                tags: serde_json::from_str(&tags).unwrap_or_default(),
-                agent,
-                marked_at: from_unix(at),
-            });
-        }
-        Ok(marks)
+        query_marks(&self.conn, sql, args)
     }
+}
+
+/// What [`Store::set_marks`] did.
+#[derive(Debug, Default, Serialize)]
+pub struct MarkOutcome {
+    /// Marks written.
+    pub marked: Vec<Mark>,
+    /// Other agents' marks that were overwritten.
+    pub replaced: Vec<Mark>,
+    /// Other agents' marks that stopped a claim (`claim_only`).
+    pub held_by_others: Vec<Mark>,
+}
+
+fn mark_in(conn: &Connection, target: &Target) -> Result<Option<Mark>> {
+    let (repo, number) = columns(target);
+    Ok(query_marks(
+        conn,
+        "SELECT repo, number, status, note, agent, marked_at, tags FROM marks
+         WHERE repo = ?1 AND number = ?2",
+        params![repo, number],
+    )?
+    .pop())
+}
+
+fn query_marks(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Vec<Mark>> {
+    let mut statement = conn.prepare(sql)?;
+    let rows = statement.query_map(args, |row| {
+        let repo: String = row.get(0)?;
+        let number: i64 = row.get(1)?;
+        let status: String = row.get(2)?;
+        let tags: String = row.get(6)?;
+        Ok((
+            repo,
+            number,
+            status,
+            row.get(3)?,
+            row.get(4)?,
+            row.get::<_, i64>(5)?,
+            tags,
+        ))
+    })?;
+    let mut marks = Vec::new();
+    for row in rows {
+        let (repo, number, status, note, agent, at, tags) = row?;
+        marks.push(Mark {
+            target: if number == 0 {
+                repo
+            } else {
+                format!("{repo}#{number}")
+            },
+            status: status.parse()?,
+            note,
+            tags: serde_json::from_str(&tags).unwrap_or_default(),
+            agent,
+            marked_at: from_unix(at),
+        });
+    }
+    Ok(marks)
 }
 
 fn columns(target: &Target) -> (String, i64) {
@@ -387,6 +420,7 @@ mod tests {
                 "no AI PRs",
                 &["ai:banned".into()],
                 "x",
+                false,
             )
             .unwrap();
         store
@@ -396,6 +430,7 @@ mod tests {
                 "small fix",
                 &[],
                 "y",
+                false,
             )
             .unwrap();
         let repo_mark = store.mark(&repo).unwrap().unwrap();
@@ -415,9 +450,50 @@ mod tests {
                 "taken",
                 &[],
                 "z",
+                false,
             )
             .unwrap();
         assert_eq!(store.mark(&issue).unwrap().unwrap().agent, "z");
+        // A claim never takes another agent's mark, and says whose it is.
+        let claim = store
+            .set_marks(
+                std::slice::from_ref(&issue),
+                Status::Wip,
+                "",
+                &[],
+                "w",
+                true,
+            )
+            .unwrap();
+        assert!(claim.marked.is_empty());
+        assert_eq!(claim.held_by_others[0].agent, "z");
+        // The owner may re-claim; a final mark over another's is reported.
+        assert_eq!(
+            store
+                .set_marks(
+                    std::slice::from_ref(&issue),
+                    Status::Wip,
+                    "",
+                    &[],
+                    "z",
+                    true
+                )
+                .unwrap()
+                .marked
+                .len(),
+            1
+        );
+        let over = store
+            .set_marks(
+                std::slice::from_ref(&issue),
+                Status::Skip,
+                "taken",
+                &[],
+                "w",
+                false,
+            )
+            .unwrap();
+        assert_eq!(over.replaced[0].agent, "z");
         assert_eq!(
             store.unmark(&[issue.clone(), issue.clone()]).unwrap(),
             ["a/b#7"]

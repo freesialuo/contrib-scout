@@ -21,6 +21,10 @@
 
 单飞：`<db>.locks/<fnv(key)>.lock` 文件锁。拿锁后再查一次缓存，命中就直接返回。
 
+认领：`mark --status wip` 在一个 `BEGIN IMMEDIATE` 事务里“检查 + 写入”，已被其他 agent 标记的目标不会被覆盖，而是在 `held_by_others` 里返回对方的标记。最终标记可以覆盖别人的标记（信息可以更新），但输出会在 `replaced` 里列出被覆盖的内容。
+
+issue 列表里的 `last_human_comment` / `maintainer_replied` 忽略 bot 评论（自动分析、CI 报告），因为有些仓库每个 issue 都有 bot 的长评论，评论数因此失真。
+
 ## 标记
 
 | status | 含义 | 之后的列表里隐藏？ |
@@ -42,10 +46,10 @@
 | 命令 | 请求 |
 |---|---|
 | `search repos|issues <query>` | 1 次 REST 搜索（缓存 6h） |
-| `policy owner/repo` | 2 次 GraphQL：列出根目录、`.github/`、`docs/`（含 `owner/.github`），再读匹配的文件（缓存 24h） |
+| `policy owner/repo [--path f] [--text]` | 2 次 GraphQL：列出根目录、`.github/`、`docs/`（含 `owner/.github`），再读匹配的文件、README 的 Contributing 小节和 `--path` 指定的文件；输出文件中出现的链接（缓存 24h） |
 | `issues owner/repo` | 每 100 个开放 issue 1 次 GraphQL，最多 1000 个（缓存 30min）；带关联 PR、指派人、标签、正文摘要 |
 | `issue owner/repo#n` | 1 次 GraphQL：正文、最近 100 条评论、关联 PR（缓存 10min） |
-| `mark` / `unmark` / `marks` | 0 |
+| `mark` / `unmark` / `marks` / `tags` | 0 |
 
 ## 刻意不做的
 
