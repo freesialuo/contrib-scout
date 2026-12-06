@@ -435,6 +435,17 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
     let variables = json!({ "owner": repo.owner, "name": repo.name });
     let (data, errors) = api.graphql(&query, &variables)?;
     not_found(&data, &errors, repo)?;
+    // Only a missing `owner/.github` is expected. Any other error would turn
+    // a failed read into an incomplete answer cached for everyone.
+    if let Some(error) = errors
+        .iter()
+        .find(|e| !(e.field.as_deref() == Some("org") && e.kind.as_deref() == Some("NOT_FOUND")))
+    {
+        bail!(
+            "{repo}: listing policy directories failed: {}",
+            error.message
+        );
+    }
 
     // (source alias, repository name, path, is the README)
     let mut wanted: Vec<(&str, &str, String, bool)> = Vec::new();
@@ -462,11 +473,13 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
     }
     for path in extra {
         let path = path.trim_matches('/').to_owned();
-        if !wanted
-            .iter()
-            .any(|(s, _, p, _)| *s == "repository" && *p == path)
+        match wanted
+            .iter_mut()
+            .find(|(s, _, p, _)| *s == "repository" && *p == path)
         {
-            wanted.push(("repository", repo.name.as_str(), path, false));
+            // Asked for by name: the whole file, not just its Contributing section.
+            Some(entry) => entry.3 = false,
+            None => wanted.push(("repository", repo.name.as_str(), path, false)),
         }
     }
 
@@ -485,7 +498,12 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
             })
             .collect();
         let query = format!("query($owner: String!) {{ {} }}", blobs.join("\n"));
-        let (blob_data, _) = api.graphql(&query, &json!({ "owner": repo.owner }))?;
+        let (blob_data, errors) = api.graphql(&query, &json!({ "owner": repo.owner }))?;
+        // A missing file is a null object, not an error; an error means a read
+        // failed, and caching the rest would hide that file for a day.
+        if let Some(error) = errors.first() {
+            bail!("{repo}: reading policy files failed: {}", error.message);
+        }
         for (i, (source, name, path, readme)) in wanted.iter().enumerate() {
             let blob = &blob_data[format!("f{i}")]["object"];
             let source = if *source == "org" {

@@ -351,3 +351,97 @@ fn new_tags_get_hints_but_are_written() {
     assert_eq!(out["tags"], json!(["ai:agent-docs"]));
     assert_eq!(out["new_tags"][0]["similar"][0], "ai:agent-guide");
 }
+
+fn readme_listing() -> Value {
+    json!({
+        "data": {
+            "repository": {"nameWithOwner": "o/r", "isArchived": false,
+                "root": {"entries": [{"name": "README.md", "type": "blob"}, {"name": "CONTRIBUTING.md", "type": "blob"}]},
+                "github": null, "docs": null},
+            "org": null
+        },
+        "errors": [{"type": "NOT_FOUND", "path": ["org"], "message": "no .github"}]
+    })
+}
+
+#[test]
+fn failed_policy_read_is_an_error_and_not_cached() {
+    let mut store = store("policy-error");
+    let api = FakeApi::default();
+    api.graphql.borrow_mut().extend([
+        readme_listing(),
+        // CONTRIBUTING.md (f1) failed to load: partial data plus an error.
+        json!({
+            "data": {"f0": {"object": {"text": "# R", "byteSize": 3, "isBinary": false}}, "f1": null},
+            "errors": [{"type": "INTERNAL", "path": ["f1"], "message": "timeout"}]
+        }),
+        readme_listing(),
+        json!({"data": {
+            "f0": {"object": {"text": "# R", "byteSize": 3, "isBinary": false}},
+            "f1": {"object": {"text": "No AI PRs.", "byteSize": 10, "isBinary": false}},
+        }}),
+    ]);
+    let error = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .policy(&"o/r".parse().unwrap(), &[], false)
+    .unwrap_err();
+    assert!(error.to_string().contains("timeout"), "{error}");
+    // Nothing was cached: the next call asks GitHub again and gets the file.
+    let out = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .policy(&"o/r".parse().unwrap(), &[], false)
+    .unwrap();
+    assert_eq!(api.calls.get(), 4);
+    assert_eq!(out["files"][0]["text"], "No AI PRs.");
+}
+
+#[test]
+fn listing_errors_other_than_a_missing_org_repo_fail() {
+    let mut store = store("policy-list-error");
+    let api = FakeApi::default();
+    api.graphql.borrow_mut().push(json!({
+        "data": {"repository": {"nameWithOwner": "o/r", "isArchived": false, "root": null, "github": null, "docs": null}, "org": null},
+        "errors": [{"type": "RATE_LIMITED", "path": ["org"], "message": "slow down"}]
+    }));
+    let error = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .policy(&"o/r".parse().unwrap(), &[], false)
+    .unwrap_err();
+    assert!(error.to_string().contains("slow down"), "{error}");
+}
+
+#[test]
+fn explicit_readme_path_returns_the_whole_file() {
+    let mut store = store("policy-readme");
+    let api = FakeApi::default();
+    let readme = "# Tool\nAI-generated PRs are not accepted.\n## Install\nx";
+    api.graphql.borrow_mut().extend([
+        readme_listing(),
+        json!({"data": {
+            "f0": {"object": {"text": readme, "byteSize": 50, "isBinary": false}},
+            "f1": {"object": {"text": "be nice", "byteSize": 7, "isBinary": false}},
+        }}),
+    ]);
+    let out = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .policy(&"o/r".parse().unwrap(), &["README.md".into()], false)
+    .unwrap();
+    let files = out["files"].as_array().unwrap();
+    // Without a Contributing heading the README would be left out; asked for
+    // by name, it comes back whole.
+    assert_eq!(files[0]["path"], "README.md");
+    assert_eq!(files[0]["text"], readme);
+    assert_eq!(files[0]["section"], Value::Null);
+}
