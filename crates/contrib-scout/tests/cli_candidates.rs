@@ -344,3 +344,57 @@ fn candidates_hide_labels_the_policy_mark_forbids() {
         "{line}"
     );
 }
+
+#[test]
+fn candidates_count_assigned_issues_without_listing_them() {
+    let fixture = Fixture::new("cand-assigned");
+    let assigned = |issue: &str| {
+        let (mut row, raw) = row(issue, &["good first issue"]);
+        row.assignees = vec!["someone".into()];
+        (row, raw)
+    };
+    fixture
+        .store()
+        .save_issues(&[
+            row("a/one#1", &["good first issue"]),
+            assigned("a/one#2"),
+            assigned("b/two#3"),
+        ])
+        .unwrap();
+
+    let one = envelope(&fixture.run(&["--json", "candidates", "--repo", "a/one"]));
+    assert_eq!(listed(&one), ["a/one#1"]);
+    assert_eq!(one["data"]["excluded_assigned"], 1);
+    for counter in [
+        "excluded_marked",
+        "excluded_forbidden_label",
+        "excluded_skipped",
+        "excluded_claimed",
+    ] {
+        assert_eq!(one["data"][counter], 0, "{counter}: {one}");
+    }
+    let human = stdout(&fixture.run(&["candidates", "--repo", "a/one"]));
+    assert!(human.contains("a/one#1"), "{human}");
+    assert!(!human.contains("a/one#2"), "{human}");
+    assert!(human.contains("Excluded 1 assigned issues"), "{human}");
+
+    // --repo counts only that repository.
+    let two = envelope(&fixture.run(&["--json", "candidates", "--repo", "b/two"]));
+    assert_eq!(listed(&two), Vec::<String>::new());
+    assert_eq!(two["data"]["excluded_assigned"], 1);
+    let all = envelope(&fixture.run(&["--json", "candidates"]));
+    assert_eq!(listed(&all), ["a/one#1"]);
+    assert_eq!(all["data"]["excluded_assigned"], 2);
+    let human = stdout(&fixture.run(&["candidates"]));
+    assert!(human.contains("Excluded 2 assigned issues"), "{human}");
+
+    // NDJSON keeps the counter in the summary envelope.
+    let output = fixture.run(&["--ndjson", "candidates"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let summary: Value = serde_json::from_str(stdout(&output).lines().last().unwrap()).unwrap();
+    assert_eq!(summary["data"]["excluded_assigned"], 2, "{summary}");
+
+    // No assigned issue in scope: no line.
+    let none = stdout(&fixture.run(&["candidates", "--label", "missing"]));
+    assert!(!none.contains("assigned"), "{none}");
+}

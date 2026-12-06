@@ -100,6 +100,12 @@ pub fn run(ctx: &mut Context<'_>, args: &CandidatesArgs) -> Result<Report> {
                 .into(),
         );
     }
+    if result.excluded_assigned > 0 {
+        human.push(format!(
+            "Excluded {} assigned issues",
+            result.excluded_assigned
+        ));
+    }
     if result.excluded_marked > 0 {
         human.push(format!(
             "Excluded {} issues in repositories marked Bans (use --include-marked to show them)",

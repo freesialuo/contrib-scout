@@ -269,6 +269,13 @@ impl Store {
     /// update first. `repos` empty means every indexed repository; repository
     /// names match case-insensitively, as [`RepoName::key`] does.
     pub fn open_unassigned_issues(&self, repos: &[RepoName]) -> Result<Vec<IndexedIssue>> {
+        let mut issues = self.open_issues(repos)?;
+        issues.retain(|indexed| indexed.row.assignees.is_empty());
+        Ok(issues)
+    }
+
+    /// Like [`Store::open_unassigned_issues`], assigned issues included.
+    pub fn open_issues(&self, repos: &[RepoName]) -> Result<Vec<IndexedIssue>> {
         let mut statement = self.conn.prepare(
             "SELECT repo, number, title, state, labels_json, assignees_json, comments,
                     created_at, updated_at, fetched_at, raw_json
@@ -320,9 +327,6 @@ impl Store {
                 continue;
             }
             let assignees: Vec<String> = serde_json::from_str(&assignees).unwrap_or_default();
-            if !assignees.is_empty() {
-                continue;
-            }
             let is_pull_request = raw
                 .as_deref()
                 .and_then(|raw| serde_json::from_str::<Value>(raw).ok())

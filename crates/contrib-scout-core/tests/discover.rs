@@ -1393,3 +1393,141 @@ fn a_fresh_or_offline_index_skip_is_not_partial() {
         assert!(report.warnings.is_empty(), "{skip:?}");
     }
 }
+
+// --- assigned issues ---
+
+#[test]
+fn candidates_count_assigned_issues_first_and_within_scope() {
+    let h = harness("assigned", 50);
+    {
+        let mut store = h.store.lock().unwrap();
+        store.put_mark(&mark("b/banned", Stance::Bans)).unwrap();
+        store
+            .put_mark(&restricts("c/forbids", &["good first issue"]))
+            .unwrap();
+    }
+    let gfi = &["good first issue"][..];
+    let someone = &["someone"][..];
+    insert_issue(&h.db, "a/one", 1, "open", gfi, &[], 0, json!({}));
+    insert_issue(&h.db, "a/one", 2, "open", gfi, someone, 0, json!({}));
+    // Assigned and also skip-marked, banned or forbidden: counted as assigned only.
+    insert_issue(&h.db, "a/one", 3, "open", gfi, someone, 0, json!({}));
+    insert_issue_mark(&h.db, "a/one", 3, "skip", 0, None);
+    insert_issue(&h.db, "b/banned", 4, "open", gfi, someone, 0, json!({}));
+    insert_issue(&h.db, "c/forbids", 5, "open", gfi, someone, 0, json!({}));
+    // Outside every scope: closed, a pull request.
+    insert_issue(&h.db, "a/one", 6, "closed", gfi, someone, 0, json!({}));
+    insert_issue(
+        &h.db,
+        "a/one",
+        7,
+        "open",
+        gfi,
+        someone,
+        0,
+        json!({"pull_request": {"url": "x"}}),
+    );
+    // Assigned, labelled differently.
+    insert_issue(&h.db, "a/one", 8, "open", &["bug"], someone, 0, json!({}));
+
+    let run = |query: CandidateQuery| {
+        h.pipeline
+            .candidates(&CandidateQuery { limit: 20, ..query })
+            .unwrap()
+    };
+
+    let report = run(CandidateQuery::default());
+    assert_eq!(numbers_of(&report), [1]);
+    assert_eq!(report.excluded_assigned, 5);
+    assert_eq!(report.excluded_marked, 0);
+    assert_eq!(report.excluded_forbidden_label, 0);
+    assert_eq!(report.excluded_skipped, 0);
+    assert_eq!(report.excluded_claimed, 0);
+    let reminded: Vec<String> = report
+        .reminders
+        .iter()
+        .map(|r| r.repo.to_string())
+        .collect();
+    assert_eq!(reminded, ["a/one"], "assigned issues add no reminder");
+    let data = serde_json::to_value(&report).unwrap();
+    assert_eq!(data["excluded_assigned"], 5);
+
+    // --repo and --label narrow the count.
+    let one = run(CandidateQuery {
+        repos: vec!["A/One".parse().unwrap()],
+        ..CandidateQuery::default()
+    });
+    assert_eq!(one.excluded_assigned, 3);
+    let gfi_only = run(CandidateQuery {
+        repos: vec!["a/one".parse().unwrap()],
+        labels: vec!["good first issue".into()],
+        ..CandidateQuery::default()
+    });
+    assert_eq!(gfi_only.excluded_assigned, 2);
+    let bug = run(CandidateQuery {
+        labels: vec!["bug".into()],
+        ..CandidateQuery::default()
+    });
+    assert_eq!(bug.excluded_assigned, 1);
+    assert!(bug.candidates.is_empty());
+
+    // Taken before --min-score; --include-marked and --include-claimed never list them.
+    let strict = run(CandidateQuery {
+        min_score: Some(100.0),
+        ..CandidateQuery::default()
+    });
+    assert!(strict.candidates.is_empty());
+    assert_eq!(strict.excluded_assigned, 5);
+    let all = run(CandidateQuery {
+        include_marked: true,
+        include_claimed: true,
+        ..CandidateQuery::default()
+    });
+    assert_eq!(numbers_of(&all), [1]);
+    assert_eq!(all.excluded_assigned, 5);
+
+    // --lang filters before the count: without a cached profile there is no language.
+    let rust = run(CandidateQuery {
+        language: Some("rust".into()),
+        ..CandidateQuery::default()
+    });
+    assert_eq!(rust.excluded_assigned, 0);
+    assert_eq!(h.fixture.request_count(), 0);
+}
+
+#[test]
+fn discover_counts_assigned_issues_of_kept_repositories() {
+    let h = harness("discover-assigned", 50);
+    let gfi = &["good first issue"][..];
+    let someone = &["someone"][..];
+    insert_issue(&h.db, "a/one", 1, "open", gfi, &[], 0, json!({}));
+    insert_issue(&h.db, "a/one", 2, "open", gfi, someone, 0, json!({}));
+    insert_issue(&h.db, "a/one", 3, "open", &["bug"], someone, 0, json!({}));
+    // Not in the search results, so not counted.
+    insert_issue(&h.db, "z/other", 4, "open", gfi, someone, 0, json!({}));
+    h.fixture.expect_get(
+        search_path(&search_query(&query())),
+        ApiResponse::json(200, &search_json(&["a/one"])),
+    );
+    h.fixture.expect_get(
+        "/repos/a/one",
+        ApiResponse::json(200, &repo_json("a/one", false)),
+    );
+    h.fixture
+        .expect_graphql(ApiResponse::json(200, &activity_json()));
+
+    let report = h.pipeline.discover(&query(), Freshness::Default).unwrap();
+    h.fixture.assert_drained();
+    assert_eq!(report.repos.len(), 1);
+    let numbers: Vec<u64> = report.repos[0]
+        .candidates
+        .iter()
+        .map(|c| c.issue.issue.number)
+        .collect();
+    assert_eq!(numbers, [1]);
+    assert_eq!(report.excluded_assigned, 1);
+    assert_eq!(
+        serde_json::to_value(&report).unwrap()["excluded_assigned"],
+        1
+    );
+}

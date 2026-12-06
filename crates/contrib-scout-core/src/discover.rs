@@ -37,6 +37,11 @@
 //! `submitted`, lease unexpired) held by another agent — every claimed issue
 //! when the caller has no agent id — unless `include_claimed`, and counts them
 //! in `excluded_claimed`; listed issues with a live claim carry it in `claim`.
+//!
+//! Issues with assignees are never listed, even with `include_marked`; both
+//! commands count them in `excluded_assigned`, ahead of every other issue
+//! exclusion, once the pull-request, label, archived/fork and language filters
+//! have passed.
 
 use crate::config::Config;
 use crate::error::{Result, ScoutError};
@@ -193,6 +198,9 @@ pub struct DiscoverReport {
     pub repos: Vec<DiscoveredRepo>,
     /// Repos excluded because of a `Bans` mark ("excluded N", §5 step 2).
     pub excluded_marked: u32,
+    /// Issues of kept repositories excluded because they have assignees.
+    #[serde(default)]
+    pub excluded_assigned: u32,
     /// Issues excluded because of an active `skip` mark (§5b).
     #[serde(default)]
     pub excluded_skipped: u32,
@@ -263,6 +271,10 @@ pub struct CandidateQuery {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CandidatesReport {
     pub candidates: Vec<Candidate>,
+    /// Issues excluded because they have assignees; checked before every
+    /// other exclusion, so these are counted nowhere else.
+    #[serde(default)]
+    pub excluded_assigned: u32,
     /// Issues excluded because their repository (or org) is marked `Bans`.
     pub excluded_marked: u32,
     /// Issues excluded because of an active `skip` mark.
@@ -693,6 +705,7 @@ impl Discovery for Pipeline {
                 query: q.clone(),
                 repos: Vec::new(),
                 excluded_marked: 0,
+                excluded_assigned: 0,
                 excluded_skipped: 0,
                 excluded_forbidden_label: 0,
                 excluded: Vec::new(),
@@ -835,7 +848,7 @@ impl Discovery for Pipeline {
                     }
                 }
             }
-            let rows = lock(&self.store).open_unassigned_issues(std::slice::from_ref(repo))?;
+            let rows = lock(&self.store).open_issues(std::slice::from_ref(repo))?;
             let mut candidates = Vec::new();
             let (mut forbidden_here, mut skipped_here) = (0u32, 0u32);
             for indexed in rows {
@@ -846,6 +859,10 @@ impl Discovery for Pipeline {
                         .iter()
                         .any(|l| wanted_labels.contains(&normalize_label(l)))
                 {
+                    continue;
+                }
+                if !indexed.row.assignees.is_empty() {
+                    run.report.excluded_assigned += 1;
                     continue;
                 }
                 let forbidden = forbidden_label(&indexed.row, mark);
@@ -1015,7 +1032,7 @@ impl Discovery for Pipeline {
     fn candidates(&self, query: &CandidateQuery) -> Result<CandidatesReport> {
         let now = Utc::now();
         let store = lock(&self.store);
-        let rows = store.open_unassigned_issues(&query.repos)?;
+        let rows = store.open_issues(&query.repos)?;
         let issue_marks: HashMap<String, StoredIssueMark> = store
             .active_issue_marks(now)?
             .into_iter()
@@ -1059,6 +1076,7 @@ impl Discovery for Pipeline {
 
         let mut report = CandidatesReport {
             candidates: Vec::new(),
+            excluded_assigned: 0,
             excluded_marked: 0,
             excluded_skipped: 0,
             excluded_forbidden_label: 0,
@@ -1082,6 +1100,10 @@ impl Discovery for Pipeline {
                 if !matches {
                     continue;
                 }
+            }
+            if !indexed.row.assignees.is_empty() {
+                report.excluded_assigned += 1;
+                continue;
             }
             let policy = marks.get(&repo.key());
             if is_bans(policy) && !query.include_marked {

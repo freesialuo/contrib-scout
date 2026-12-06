@@ -133,6 +133,12 @@ pub fn run(ctx: &mut Context<'_>, args: &DiscoverArgs) -> Result<Report> {
             result.excluded_marked
         ));
     }
+    if result.excluded_assigned > 0 {
+        human.push(format!(
+            "Excluded {} assigned issues",
+            result.excluded_assigned
+        ));
+    }
     if result.excluded_skipped > 0 {
         human.push(format!(
             "Excluded {} skip-marked issues (use --include-marked to show them)",
