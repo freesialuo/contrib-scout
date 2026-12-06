@@ -15,6 +15,7 @@
 use super::Context;
 use crate::render::{Exit, Report};
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 use clap::Args;
 use contrib_scout_core::config::Config;
 use contrib_scout_core::gateway::Gateway;
@@ -22,11 +23,13 @@ use contrib_scout_core::index::{GitHubIndexer, IssueIndexer, SyncReport};
 use contrib_scout_core::models::Stance;
 use contrib_scout_core::policy::reminder_for;
 use contrib_scout_core::profile::{GitHubProfiler, RepoProfiler};
-use contrib_scout_core::store::SharedStore;
+use contrib_scout_core::store::tracked::TrackedStatus;
+use contrib_scout_core::store::{SharedStore, Store};
 use contrib_scout_core::{Freshness, RepoName, ScoutError};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::{Arc, PoisonError};
+use std::time::Duration;
 
 #[derive(Args, Debug)]
 #[command(
@@ -234,6 +237,56 @@ fn refresh_profile(
     })
 }
 
+/// The `--all-tracked` order (`data.order: "stalest_first"`), so one shared
+/// `--max-requests` budget rotates through every tracked repository instead of
+/// always starting at the same names: never synced first; then repositories
+/// whose last pass did not finish, oldest unfinished pass first
+/// (`pass_started_at`); then complete ones by `last_sync_at`, oldest first;
+/// ties by name. No cursor is stored: the order comes from `sync_state` alone.
+///
+/// Each entry is a repository's status with its `pass_started_at`. Unfinished
+/// passes are not ordered by `last_sync_at`: the indexer stamps it (and
+/// `partial`) even on an attempt the spent budget refused, so the repositories
+/// a run missed look newer than the ones it served, and all of them share
+/// that run's second, which would hand the tie to the same early names every
+/// time. `pass_started_at` is kept across refused attempts, so it remembers
+/// how long a repository has been waiting. A pass too large for one budget
+/// stays ahead of complete repositories until it finishes.
+pub(crate) fn stalest_first(
+    mut entries: Vec<(TrackedStatus, Option<DateTime<Utc>>)>,
+) -> Vec<RepoName> {
+    // Stable: `tracked_status` lists by name, so ties keep name order.
+    entries.sort_by_key(|(status, pass_started_at)| match status.partial {
+        None => (0, None),
+        Some(true) => (1, pass_started_at.or(status.last_sync_at)),
+        Some(false) => (2, status.last_sync_at),
+    });
+    entries
+        .into_iter()
+        .map(|(status, _)| status.tracked.repo)
+        .collect()
+}
+
+/// Every tracked repository in [`stalest_first`] order. Local only.
+pub(crate) fn tracked_sync_order(
+    store: &Store,
+    now: DateTime<Utc>,
+    ttl: Duration,
+) -> Result<Vec<RepoName>> {
+    let entries = store
+        .tracked_status(now, ttl)?
+        .into_iter()
+        .map(|status| {
+            let pass_started_at = match status.partial {
+                Some(true) => store.sync_state(&status.tracked.repo)?.pass_started_at,
+                _ => None,
+            };
+            Ok((status, pass_started_at))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(stalest_first(entries))
+}
+
 pub fn run(ctx: &mut Context<'_>, args: &SyncArgs) -> Result<Report> {
     if !args.all_tracked && args.repos.is_empty() {
         return Err(ScoutError::Usage(
@@ -247,11 +300,7 @@ pub fn run(ctx: &mut Context<'_>, args: &SyncArgs) -> Result<Report> {
             .store
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        store
-            .tracked_repos()?
-            .into_iter()
-            .map(|entry| entry.repo)
-            .collect()
+        tracked_sync_order(&store, ctx.now, services.config.ttls().issue_index)?
     } else {
         let mut seen = std::collections::BTreeSet::new();
         args.repos
@@ -274,8 +323,11 @@ pub fn run(ctx: &mut Context<'_>, args: &SyncArgs) -> Result<Report> {
         }
     }
 
-    let mut report =
-        Report::new(json!({ "repos": run.repos_json()?, "failed": run.failures })).records("repos");
+    let mut data = json!({ "repos": run.repos_json()?, "failed": run.failures });
+    if args.all_tracked {
+        data["order"] = json!("stalest_first");
+    }
+    let mut report = Report::new(data).records("repos");
     {
         let store = services
             .store
@@ -627,5 +679,163 @@ mod tests {
         assert_eq!(h.fixture.request_count(), 1, "issues only");
         assert_eq!(run.profiles[0].reason.as_deref(), Some("policy_bans"));
         assert!(run.profile_warnings.is_empty());
+    }
+
+    type Entry = (TrackedStatus, Option<DateTime<Utc>>);
+
+    /// A tracked repository's status; times are hours ago.
+    fn entry(name: &str, partial: Option<bool>, synced: Option<i64>, pass: Option<i64>) -> Entry {
+        let now = chrono::Utc::now();
+        let ago = |hours: i64| now - chrono::TimeDelta::hours(hours);
+        let status = TrackedStatus {
+            tracked: contrib_scout_core::store::TrackedRepo {
+                repo: name.parse().unwrap(),
+                added_by: None,
+                added_at: ago(24),
+            },
+            last_sync_at: synced.map(ago),
+            partial,
+            open_issues: partial.map(|_| 0),
+            stale: true,
+        };
+        (status, pass.map(ago))
+    }
+
+    #[test]
+    fn stalest_first_orders_never_synced_then_unfinished_then_oldest() {
+        // `tracked_status` lists by name; ties keep that order.
+        let listed = vec![
+            entry("o/also-never", None, None, None),
+            // Refused just now, but its unfinished pass is the oldest.
+            entry("o/cut", Some(true), Some(0), Some(4)),
+            entry("o/fresh", Some(false), Some(1), None),
+            entry("o/never", None, None, None),
+            entry("o/old", Some(false), Some(5), None),
+            entry("o/older-cut", Some(true), Some(3), Some(3)),
+            // No `pass_started_at` stored: falls back to `last_sync_at`.
+            entry("o/legacy-cut", Some(true), Some(2), None),
+        ];
+        let order: Vec<String> = stalest_first(listed)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "o/also-never",
+                "o/never",
+                "o/cut",
+                "o/older-cut",
+                "o/legacy-cut",
+                "o/old",
+                "o/fresh"
+            ]
+        );
+    }
+
+    /// Tracks `n` repositories (`o/r00`, `o/r01`, ...) in a fresh store.
+    fn tracked_store(n: usize) -> (SharedStore, Vec<RepoName>) {
+        let store = Store::memory().unwrap().shared();
+        let names: Vec<RepoName> = (0..n)
+            .map(|i| format!("o/r{i:02}").parse().unwrap())
+            .collect();
+        {
+            let mut store = store.lock().unwrap();
+            for repo in &names {
+                store.add_tracked(repo, None, chrono::Utc::now()).unwrap();
+            }
+        }
+        (store, names)
+    }
+
+    /// Moves every stored sync time `minutes` into the past, as if the
+    /// scheduler's next run came that much later.
+    fn age(store: &SharedStore, names: &[RepoName], minutes: i64) {
+        let back =
+            |at: Option<DateTime<Utc>>| at.map(|at| at - chrono::TimeDelta::minutes(minutes));
+        let mut store = store.lock().unwrap();
+        for repo in names {
+            let state = store.sync_state(repo).unwrap();
+            if state == contrib_scout_core::store::SyncState::default() {
+                continue; // never synced
+            }
+            let aged = contrib_scout_core::store::SyncState {
+                since: back(state.since),
+                last_full_at: back(state.last_full_at),
+                last_sync_at: back(state.last_sync_at),
+                partial: state.partial,
+                pass_started_at: back(state.pass_started_at),
+            };
+            store.save_sync_state(repo, &aged).unwrap();
+        }
+    }
+
+    /// One scheduled `--all-tracked` run with `budget` requests, each enough
+    /// for one repository's issue listing; returns the repositories whose
+    /// pass completed with requests, in sync order. Then ages the store.
+    fn scheduled_run(
+        store: &SharedStore,
+        names: &[RepoName],
+        config: &Config,
+        budget: u32,
+    ) -> Vec<RepoName> {
+        let h = harness_on(store.clone(), budget);
+        for _ in 0..budget {
+            h.fixture.expect_any_get(issues_page());
+        }
+        let order = {
+            let store = h.store.lock().unwrap();
+            tracked_sync_order(&store, chrono::Utc::now(), config.ttls().issue_index).unwrap()
+        };
+        assert_eq!(order.len(), names.len());
+        let run = sync_repos(&h.gateway, &h.store, config, &order, Freshness::Default).unwrap();
+        let served = run
+            .reports
+            .iter()
+            .filter(|report| report.skipped.is_none() && !report.partial && report.requests > 0)
+            .map(|report| report.repo.clone())
+            .collect();
+        age(store, names, 30);
+        served
+    }
+
+    #[test]
+    fn all_tracked_rotates_through_every_repository_under_a_small_budget() {
+        // Everything is always stale; the budget covers one issue listing.
+        let config = Config {
+            issue_index_ttl: "0s".into(),
+            ..Config::default()
+        };
+        let (store, names) = tracked_store(3);
+        let served: Vec<String> = (0..6)
+            .flat_map(|_| scheduled_run(&store, &names, &config, 1))
+            .map(|repo| repo.to_string())
+            .collect();
+        // Name order would serve o/r00 every time; ordering unfinished
+        // passes by `last_sync_at` would never reach o/r02.
+        assert_eq!(
+            served,
+            ["o/r00", "o/r01", "o/r02", "o/r00", "o/r01", "o/r02"]
+        );
+    }
+
+    #[test]
+    fn all_tracked_serves_every_repository_within_bounded_runs() {
+        // The documented schedule: every 30 minutes with the default 1h TTL,
+        // but the budget covers only 2 of 12 repositories per run.
+        let config = Config::default();
+        let (store, names) = tracked_store(12);
+        let mut counts = vec![0usize; names.len()];
+        let mut all_served_after = None;
+        for run in 1..=12 {
+            for repo in scheduled_run(&store, &names, &config, 2) {
+                counts[names.iter().position(|name| *name == repo).unwrap()] += 1;
+            }
+            if all_served_after.is_none() && counts.iter().all(|count| *count > 0) {
+                all_served_after = Some(run);
+            }
+        }
+        assert_eq!(all_served_after, Some(6), "12 repositories, 2 per run");
+        assert!(counts.iter().all(|count| *count == 2), "{counts:?}");
     }
 }

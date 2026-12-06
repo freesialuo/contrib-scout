@@ -567,10 +567,12 @@ fn sync_and_issue_show_offline() {
     assert_eq!(repos[0]["skipped"], "offline");
     assert_eq!(envelope["meta"]["requests"], 0);
     assert_eq!(envelope["meta"]["reminders"][0]["repo"], "a/b");
+    assert!(envelope["data"].get("order").is_none(), "given order kept");
 
     let output = fixture.run(&["--json", "--offline", "sync", "--all-tracked"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(json(&output)["data"]["repos"], serde_json::json!([]));
+    assert_eq!(json(&output)["data"]["order"], "stalest_first");
 
     let output = fixture.run(&["--json", "--offline", "issue", "show", "a/b#1"]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");

@@ -4,7 +4,7 @@ How to keep the shared index fresh, where contrib-scout keeps its data, and what
 
 ## Scheduling a periodic sync
 
-There is no daemon. A scheduled `sync --all-tracked` is the single background writer; agents then read with the default TTLs or `--offline`. Exit code `10` (new changes) is a success for a scheduler. `contrib-scout doctor` checks the setup first, and `track list` shows when each repository was last synced and whether it is stale.
+There is no daemon. A scheduled `sync --all-tracked` is the single background writer; agents then read with the default TTLs or `--offline`. Exit code `10` (new changes) is a success for a scheduler. `contrib-scout doctor` checks the setup first, and `track list` shows when each repository was last synced and whether it is stale. Each run syncs the stalest repositories first (never synced, then unfinished passes from the longest-waiting, then oldest `last_sync_at`), so when `--max-requests` cannot cover every tracked repository, the ones a run misses come before the ones it completed in the next run.
 
 **Linux / macOS (cron)**, every 30 minutes. The job's output redirect fails, and the sync never runs, if the log directory is missing, so create it first:
 
