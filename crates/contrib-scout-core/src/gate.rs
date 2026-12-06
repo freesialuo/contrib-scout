@@ -874,6 +874,7 @@ impl LiveGatekeeper {
             return Err(ScoutError::HttpStatus {
                 status: response.status,
                 url: "/user".into(),
+                retry_at: None,
             }
             .into());
         }

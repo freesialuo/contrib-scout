@@ -179,11 +179,16 @@ fn machine(output: &mut impl Write, report: &Report, data: &Value) -> anyhow::Re
 
 /// Renders a failure and returns its exit code. In JSON modes the error
 /// envelope goes to stdout; the message (and its hint, if any) always goes
-/// to stderr.
-pub fn write_error(error: &anyhow::Error, json: bool) -> u8 {
-    let info = ErrorInfo::from_error(error);
+/// to stderr. `gate` marks a failed live gate, whose hint never offers
+/// `--offline` ([`ErrorInfo::for_gate`]).
+pub fn write_error(error: &anyhow::Error, json: bool, gate: bool) -> u8 {
+    let now = chrono::Utc::now();
+    let mut info = ErrorInfo::from_error_at(error, now);
+    if gate {
+        info = info.for_gate(error);
+    }
     if json {
-        write_error_envelope(error);
+        write_envelope(now, info.clone());
     }
     eprintln!("error: {}", clean(&info.message));
     if let Some(hint) = &info.hint {
@@ -195,11 +200,20 @@ pub fn write_error(error: &anyhow::Error, json: bool) -> u8 {
 /// Writes only the error envelope to stdout, for callers that report the
 /// message on stderr themselves (clap's argument errors).
 pub fn write_error_envelope(error: &anyhow::Error) {
+    let now = chrono::Utc::now();
+    write_envelope(now, ErrorInfo::from_error_at(error, now));
+}
+
+/// `data: null` plus `info`, as of `now` (as [`Envelope::failure`]).
+fn write_envelope(now: chrono::DateTime<chrono::Utc>, info: ErrorInfo) {
     let meta = Meta {
-        as_of: Some(chrono::Utc::now()),
+        as_of: Some(now),
         ..Meta::default()
     };
-    let envelope = Envelope::failure(meta, error);
+    let envelope = Envelope {
+        error: Some(info),
+        ..Envelope::new(meta, Value::Null)
+    };
     if let Ok(text) = serde_json::to_string(&envelope) {
         let mut stdout = io::stdout().lock();
         let _ = writeln!(stdout, "{text}");

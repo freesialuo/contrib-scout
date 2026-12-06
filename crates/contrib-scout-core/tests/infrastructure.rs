@@ -145,8 +145,23 @@ fn error_details_per_variant() {
             ScoutError::HttpStatus {
                 status: 404,
                 url: "https://api.github.com/repos/o/r".into(),
+                retry_at: None,
             },
-            Some(json!({"status": 404, "url": "https://api.github.com/repos/o/r"})),
+            Some(
+                json!({"status": 404, "url": "https://api.github.com/repos/o/r", "retry_at": null}),
+            ),
+        ),
+        (
+            ScoutError::HttpStatus {
+                status: 429,
+                url: "https://api.github.com/repos/o/r".into(),
+                retry_at: Some(reset),
+            },
+            Some(json!({
+                "status": 429,
+                "url": "https://api.github.com/repos/o/r",
+                "retry_at": "2026-11-25T13:00:00Z",
+            })),
         ),
         (
             ScoutError::NotFound {
@@ -172,20 +187,32 @@ fn error_details_per_variant() {
 
 #[test]
 fn http_status_hint_depends_on_the_status() {
-    let hint = |status| {
-        ScoutError::HttpStatus {
-            status,
-            url: "https://api.github.com/repos/o/r".into(),
-        }
-        .hint()
+    let error = |status, retry_at| ScoutError::HttpStatus {
+        status,
+        url: "https://api.github.com/repos/o/r".into(),
+        retry_at,
     };
+    let hint = |status| error(status, None).hint();
+    let paused = |status| error(status, Some(at("2026-11-25T13:00:00Z"))).hint();
     for status in [500, 502, 503, 504] {
         assert!(hint(status).contains("GitHub is failing"), "{status}");
+        assert!(!hint(status).contains("retry_after_secs"), "{status}");
+        // A 5xx with Retry-After names the server's wait.
+        assert!(paused(status).contains("GitHub is failing"), "{status}");
+        assert!(paused(status).contains("retry_after_secs"), "{status}");
     }
+    // A known pause: rate limited, wait retry_after_secs; never "your access".
     for status in [429, 403] {
-        assert!(hint(status).contains("rate limit"), "{status}");
+        let text = paused(status);
+        assert!(text.contains("rate limit"), "{status}: {text}");
+        assert!(text.contains("retry_after_secs"), "{status}: {text}");
+        assert!(!text.contains("your access"), "{status}: {text}");
     }
-    for status in [401, 404, 410, 422] {
+    // 429 is a rate limit even when no deadline is known.
+    assert!(hint(429).contains("rate limit"));
+    assert!(!hint(429).contains("retry_after_secs"));
+    // A 403 the gateway did not pause for is a permission refusal.
+    for status in [401, 403, 404, 410, 422] {
         let text = hint(status);
         assert!(text.contains("reference and your access"), "{status}");
         assert!(
@@ -193,6 +220,116 @@ fn http_status_hint_depends_on_the_status() {
             "{status}"
         );
     }
+}
+
+#[test]
+fn gate_hints_never_suggest_offline() {
+    let later = Some(at("2026-11-25T13:00:00Z"));
+    // The four whose general hint offers the cache: for a gate it must not.
+    let cache_offers = [
+        ScoutError::BudgetExhausted { limit: 10 },
+        ScoutError::QuotaReserved {
+            resource: Resource::Core,
+            remaining: 3,
+            reserve: 500,
+            reset_at: later,
+        },
+        ScoutError::WindowLimit {
+            resource: Resource::Core,
+            window: "minute",
+            limit: 1,
+        },
+        ScoutError::HttpStatus {
+            status: 429,
+            url: "https://api.github.com/repos/o/r".into(),
+            retry_at: later,
+        },
+        ScoutError::HttpStatus {
+            status: 403,
+            url: "https://api.github.com/repos/o/r".into(),
+            retry_at: later,
+        },
+    ];
+    for error in &cache_offers {
+        assert!(error.hint().contains("--offline"), "{error:?}");
+        let gate = error.gate_hint();
+        assert!(!gate.contains("--offline"), "{error:?}: {gate}");
+        assert!(gate.contains("gate"), "{error:?}: {gate}");
+    }
+    assert!(cache_offers[0].gate_hint().contains("--max-requests"));
+    for error in &cache_offers[1..] {
+        assert!(error.gate_hint().contains("retry_after_secs"), "{error:?}");
+    }
+    // Everything else keeps its general hint.
+    for error in [
+        ScoutError::NetworkUnavailable {
+            message: "down".into(),
+        },
+        ScoutError::LiveRequired {
+            what: "gate".into(),
+        },
+        ScoutError::HttpStatus {
+            status: 403,
+            url: "https://api.github.com/repos/o/r".into(),
+            retry_at: None,
+        },
+        ScoutError::Usage("bad".into()),
+    ] {
+        assert_eq!(error.gate_hint(), error.hint(), "{error:?}");
+    }
+
+    // ErrorInfo::for_gate swaps only the hint.
+    let error: anyhow::Error = cache_offers[1].clone().into();
+    let now = at("2026-11-25T12:00:00Z");
+    let general = ErrorInfo::from_error_at(&error, now);
+    let gate = general.clone().for_gate(&error);
+    assert_eq!(gate.hint.as_deref(), Some(cache_offers[1].gate_hint()));
+    assert_eq!(
+        (
+            gate.code,
+            gate.exit_code,
+            gate.details,
+            gate.retry_after_secs
+        ),
+        (
+            general.code,
+            general.exit_code,
+            general.details,
+            general.retry_after_secs
+        )
+    );
+    let plain = ErrorInfo::from_error(&anyhow::anyhow!("boom"));
+    assert_eq!(plain.clone().for_gate(&anyhow::anyhow!("boom")), plain);
+}
+
+#[test]
+fn http_status_retry_after_follows_the_known_deadline() {
+    let now = at("2026-11-25T12:00:00Z");
+    let error = |retry_at| ScoutError::HttpStatus {
+        status: 429,
+        url: "https://api.github.com/repos/o/r".into(),
+        retry_at,
+    };
+    assert_eq!(
+        error(Some(at("2026-11-25T12:10:00Z"))).retry_after(now),
+        Some(600)
+    );
+    assert_eq!(
+        error(Some(at("2026-11-25T12:00:00.000000001Z"))).retry_after(now),
+        Some(1)
+    );
+    assert_eq!(
+        error(Some(at("2026-11-25T11:59:00Z"))).retry_after(now),
+        Some(0)
+    );
+    assert_eq!(error(None).retry_after(now), None);
+    assert!(error(Some(at("2026-11-25T12:10:00Z")))
+        .to_string()
+        .contains("retry after 2026-11-25T12:10:00+00:00"));
+    assert_eq!(
+        error(None).to_string(),
+        "https://api.github.com/repos/o/r returned HTTP 429"
+    );
 }
 
 #[test]

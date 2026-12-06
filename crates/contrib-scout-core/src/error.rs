@@ -36,8 +36,22 @@ pub enum ScoutError {
     LiveRequired { what: String },
     /// The network or `gh` could not be reached. Gates fail closed on this (§8).
     NetworkUnavailable { message: String },
-    /// GitHub answered with a non-retryable status.
-    HttpStatus { status: u16, url: String },
+    /// GitHub answered with a non-retryable status, or a retryable one the
+    /// gateway gave up on (attempts spent, or a server pause beyond
+    /// `max_retry_wait`).
+    HttpStatus {
+        status: u16,
+        url: String,
+        /// When the server-requested pause ends: from `Retry-After`,
+        /// `x-ratelimit-reset`, the one-minute pause after a header-less rate
+        /// limit, or a pause another agent shared. Set only when the gateway
+        /// recorded such a pause, and the later one when several apply;
+        /// `None` otherwise (never guessed). A 403 with it was rate limited.
+        /// One without it is treated as a refusal, which it normally is: the
+        /// exceptions are a gateway built with `honor_retry_after: false` and
+        /// a server deadline too far out to represent.
+        retry_at: Option<DateTime<Utc>>,
+    },
     /// A requested local record does not exist.
     NotFound { what: String },
 }
@@ -91,27 +105,33 @@ impl ScoutError {
                 limit,
             } => json!({ "resource": resource, "window": window, "limit": limit }),
             Self::LiveRequired { what } | Self::NotFound { what } => json!({ "what": what }),
-            Self::HttpStatus { status, url } => json!({ "status": status, "url": url }),
+            Self::HttpStatus {
+                status,
+                url,
+                retry_at,
+            } => json!({ "status": status, "url": url, "retry_at": retry_at }),
         };
         Some(details)
     }
 
     /// Seconds to wait before a retry can succeed, as of `now`: the time to a
-    /// quota reset (rounded up, `0` once it has passed), or the window length
-    /// as an upper bound for a full window. `None` when waiting will not help
-    /// or the wait is unknown.
+    /// quota reset or to the end of a server-requested pause (rounded up, `0`
+    /// once it has passed), or the window length as an upper bound for a full
+    /// window. `None` when waiting will not help or the wait is unknown.
     pub fn retry_after(&self, now: DateTime<Utc>) -> Option<u64> {
         match self {
             Self::QuotaReserved {
-                reset_at: Some(reset),
-                ..
+                reset_at: Some(at), ..
+            }
+            | Self::HttpStatus {
+                retry_at: Some(at), ..
             } => {
-                let wait = *reset - now;
+                let wait = *at - now;
                 if wait <= TimeDelta::zero() {
                     return Some(0);
                 }
                 // Positive: whole seconds, plus one for any remainder, so a
-                // reset even a nanosecond away never reads as 0.
+                // deadline even a nanosecond away never reads as 0.
                 let secs = u64::try_from(wait.num_seconds()).unwrap_or(u64::MAX);
                 Some(secs.saturating_add(u64::from(wait.subsec_nanos() > 0)))
             }
@@ -148,13 +168,22 @@ impl ScoutError {
             }
             Self::HttpStatus {
                 status: 500..=599,
+                retry_at: Some(_),
+                ..
+            } => "GitHub is failing (server error) and asked for a pause; wait retry_after_secs before one retry",
+            Self::HttpStatus {
+                status: 500..=599,
                 ..
             } => "GitHub is failing (server error); retry later",
             Self::HttpStatus {
                 status: 429 | 403,
+                retry_at: Some(_),
                 ..
             } => {
-                "for a 429, or a 403 from rate limiting (a pause shared by all agents), wait several minutes before one retry; otherwise check the reference and your access"
+                "rate limited by GitHub (a pause shared by all agents); wait retry_after_secs before one retry, or continue from cache with --offline (gates still need live data)"
+            }
+            Self::HttpStatus { status: 429, .. } => {
+                "rate limited by GitHub (a pause shared by all agents); wait several minutes before one retry"
             }
             Self::HttpStatus { .. } => {
                 "GitHub refused the request; check the reference and your access, since retrying unchanged fails the same way"
@@ -162,6 +191,32 @@ impl ScoutError {
             Self::NotFound { .. } => {
                 "check the reference; for data missing from the cache, run the live command (without --offline) first; for a missing claim or mark, create it first (gate start, policy set)"
             }
+        }
+    }
+
+    /// [`ScoutError::hint`] for a failed live gate (`gate start` / `gate pr`).
+    /// Gates refuse `--offline` and never use the cache, so the hints that
+    /// offer it (budget, quota, window, a rate limit with a known pause) say
+    /// to wait and retry the gate instead; every other hint is unchanged.
+    pub fn gate_hint(&self) -> &'static str {
+        match self {
+            Self::BudgetExhausted { .. } => {
+                "rerun the gate once with a higher --max-requests; do not raise it repeatedly (gates need live data and never use the cache)"
+            }
+            Self::QuotaReserved { .. } => {
+                "shared quota is reserved for other agents; wait retry_after_secs, then retry the gate once (gates need live data and never use the cache)"
+            }
+            Self::WindowLimit { .. } => {
+                "the shared request window is full; wait up to retry_after_secs, then retry the gate once (gates need live data and never use the cache)"
+            }
+            Self::HttpStatus {
+                status: 429 | 403,
+                retry_at: Some(_),
+                ..
+            } => {
+                "rate limited by GitHub (a pause shared by all agents); wait retry_after_secs, then retry the gate once (gates need live data and never use the cache)"
+            }
+            _ => self.hint(),
         }
     }
 
@@ -206,7 +261,17 @@ impl fmt::Display for ScoutError {
                 write!(f, "{what} requires live GitHub data; remove --offline")
             }
             Self::NetworkUnavailable { message } => write!(f, "network unavailable: {message}"),
-            Self::HttpStatus { status, url } => write!(f, "{url} returned HTTP {status}"),
+            Self::HttpStatus {
+                status,
+                url,
+                retry_at,
+            } => {
+                write!(f, "{url} returned HTTP {status}")?;
+                if let Some(at) = retry_at {
+                    write!(f, "; retry after {}", at.to_rfc3339())?;
+                }
+                Ok(())
+            }
             Self::NotFound { what } => write!(f, "{what} not found"),
         }
     }

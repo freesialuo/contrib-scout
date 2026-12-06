@@ -228,10 +228,17 @@ pub trait Coordinator: Send + Sync {
 
     /// Shares a server-requested pause: no agent may send a `resource`
     /// request before `until`. Keeps the later of the stored and the new
-    /// instant, so a pause is never shortened. Default: nothing (the pause
-    /// then stays in the calling process only).
-    fn pause(&self, _resource: Resource, _until: DateTime<Utc>, _status: u16) -> Result<()> {
-        Ok(())
+    /// instant, so a pause is never shortened. Returns the shared pause in
+    /// force for `resource` afterwards (which may be a peer's longer one), so
+    /// the caller can honour and report it. Default: nothing stored, `None`
+    /// (the pause then stays in the calling process only).
+    fn pause(
+        &self,
+        _resource: Resource,
+        _until: DateTime<Utc>,
+        _status: u16,
+    ) -> Result<Option<RatePause>> {
+        Ok(None)
     }
 
     /// Acquires the claim, renews it if `agent` already holds it, or reports the holder.
@@ -336,9 +343,16 @@ impl Coordinator for SqliteCoordinator {
         self.store().record_quota(snapshot)
     }
 
-    fn pause(&self, resource: Resource, until: DateTime<Utc>, status: u16) -> Result<()> {
-        self.store()
-            .record_pause(resource, until, status, Utc::now())
+    fn pause(
+        &self,
+        resource: Resource,
+        until: DateTime<Utc>,
+        status: u16,
+    ) -> Result<Option<RatePause>> {
+        let now = Utc::now();
+        let mut store = self.store();
+        store.record_pause(resource, until, status, now)?;
+        store.rate_pause(resource, now)
     }
 
     fn claim(&self, issue: &IssueRef, agent: &AgentId, lease: Duration) -> Result<ClaimOutcome> {

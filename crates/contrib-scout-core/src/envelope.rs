@@ -101,6 +101,15 @@ impl ErrorInfo {
         Self::plain("error", message, 1)
     }
 
+    /// The same error as reported by a live gate: the hint becomes
+    /// [`ScoutError::gate_hint`] (never `--offline`); everything else stays.
+    pub fn for_gate(mut self, error: &anyhow::Error) -> Self {
+        if let Some(scout) = ScoutError::find(error) {
+            self.hint = Some(scout.gate_hint().into());
+        }
+        self
+    }
+
     fn plain(code: &str, message: String, exit_code: u8) -> Self {
         Self {
             code: code.into(),

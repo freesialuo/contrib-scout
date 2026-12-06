@@ -105,6 +105,112 @@ fn ceil(t: DateTime<Utc>) -> i64 {
     t.timestamp() + i64::from(t.timestamp_subsec_nanos() > 0)
 }
 
+fn retry_at_of(error: &anyhow::Error) -> Option<DateTime<Utc>> {
+    match ScoutError::find(error) {
+        Some(ScoutError::HttpStatus { retry_at, .. }) => *retry_at,
+        _ => None,
+    }
+}
+
+#[test]
+fn a_peer_failing_fast_reports_the_shared_deadline() {
+    let path = temp_db("pause-deadline");
+    let a = agent(&path, "agent-a", HostPolicy::default());
+    let b = agent(&path, "agent-b", HostPolicy::default());
+
+    a.fixture
+        .expect_any_get(ApiResponse::new(429, "later").header("retry-after", "600"));
+    a.gateway.send(&ApiRequest::get("/repos/o/r")).unwrap_err();
+    let stored = a
+        .store
+        .lock()
+        .unwrap()
+        .rate_pause(Resource::Core, Utc::now())
+        .unwrap()
+        .expect("A shares its pause");
+
+    // B never received a response: its deadline is exactly the stored one.
+    let error = b.gateway.send(&ApiRequest::get("/repos/o/r")).unwrap_err();
+    assert_eq!(status_of(&error), Some(429), "{error:#}");
+    assert_eq!(retry_at_of(&error), Some(stored.blocked_until));
+    assert_eq!(b.fixture.request_count(), 0);
+    let now = Utc::now();
+    let info = contrib_scout_core::envelope::ErrorInfo::from_error_at(&error, now);
+    let wait = info.retry_after_secs.expect("retry_after_secs is set");
+    assert!((599..=601).contains(&wait), "{wait}");
+
+    // A pause another agent recorded directly (no response here) is reported
+    // too, and a peer's later extension moves the deadline.
+    let further = Utc::now() + TimeDelta::seconds(900);
+    a.coordinator.pause(Resource::Core, further, 403).unwrap();
+    let error = b.gateway.send(&ApiRequest::get("/repos/o/r")).unwrap_err();
+    assert_eq!(status_of(&error), Some(403), "{error:#}");
+    assert_eq!(
+        retry_at_of(&error).map(|at| at.timestamp()),
+        Some(ceil(further))
+    );
+}
+
+/// A transport whose response arrives after a peer agent stored a pause:
+/// the peer's write happens while this agent's request is in flight.
+struct PeerPausesMeanwhile {
+    peer: Arc<SqliteCoordinator>,
+    until: DateTime<Utc>,
+    response: ApiResponse,
+}
+
+impl contrib_scout_core::transport::Transport for PeerPausesMeanwhile {
+    fn name(&self) -> &'static str {
+        "peer-pauses-meanwhile"
+    }
+
+    fn get(&self, _request: &ApiRequest) -> anyhow::Result<ApiResponse> {
+        self.peer.pause(Resource::Core, self.until, 429)?;
+        Ok(self.response.clone())
+    }
+
+    fn graphql(&self, _query: &str, _variables: &serde_json::Value) -> anyhow::Result<ApiResponse> {
+        unreachable!("REST only")
+    }
+}
+
+#[test]
+fn a_longer_peer_pause_stored_meanwhile_is_the_reported_deadline() {
+    let path = temp_db("pause-race");
+    let peer = agent(&path, "agent-p", HostPolicy::default());
+    let until = Utc::now() + TimeDelta::seconds(600);
+    let store = Store::open(&path).unwrap().shared();
+    let coordinator = Arc::new(SqliteCoordinator::new(
+        Arc::clone(&store),
+        "agent-b".parse().unwrap(),
+        QuotaReserves {
+            core: 500,
+            search: 5,
+            graphql: 500,
+        },
+        WindowLimits {
+            per_minute: 1000,
+            per_hour: 10_000,
+            search_per_minute: 100,
+        },
+    ));
+    let transport = Arc::new(PeerPausesMeanwhile {
+        peer: Arc::clone(&peer.coordinator),
+        until,
+        // This agent's own answer: the header-less one-minute pause.
+        response: ApiResponse::new(429, "too many requests"),
+    });
+    let gateway = Gateway::new(transport, HostPolicy::default(), Budget::new(5))
+        .with_coordinator(coordinator)
+        .with_sleep(Arc::new(|_| {}));
+
+    let error = gateway.send(&ApiRequest::get("/repos/o/r")).unwrap_err();
+    assert_eq!(status_of(&error), Some(429), "{error:#}");
+    // Not now + 60s: the peer's 600s pause is the one in force.
+    let reported = retry_at_of(&error).expect("a deadline is known");
+    assert_eq!(reported.timestamp(), ceil(until), "{reported} vs {until}");
+}
+
 #[test]
 fn retry_after_seen_by_one_agent_is_waited_out_by_another() {
     let path = temp_db("pause-wait");

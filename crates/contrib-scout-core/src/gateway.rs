@@ -30,6 +30,10 @@
 //!   read back from it may run up to a second past `max_retry_wait` and still
 //!   be waited out; the later deadline always wins. The store bounds pauses by
 //!   [`crate::coordinator::MAX_SHARED_PAUSE`].
+//!   Whenever such a pause applies, the [`ScoutError::HttpStatus`] carries
+//!   its end as `retry_at` (the later of this process's own deadline and the
+//!   stored one, which may be a peer's); errors with no recorded pause (a fatal 4xx, a 5xx without
+//!   `Retry-After`) leave it unset.
 //!   Transport errors ([`ScoutError::NetworkUnavailable`], e.g. timeouts) are
 //!   retried too.
 //! - A full all-agent *per-minute* window gets one bounded wait
@@ -224,11 +228,23 @@ struct Bucket {
     tokens: f64,
     updated: Instant,
     /// Set by `Retry-After` / `x-ratelimit-reset` (here or, via the store, in
-    /// another agent); later requests wait for it. The third field is how far
-    /// the pause may exceed `max_retry_wait` and still be waited out: zero for
-    /// a pause received here, [`SHARED_PAUSE_ROUNDING`] for one read back from
-    /// the store, whose whole seconds were rounded up.
-    retry_at: Option<(Instant, u16, Duration)>,
+    /// another agent); later requests wait for it.
+    retry_at: Option<Pause>,
+}
+
+/// A server-requested pause held by a [`Bucket`].
+#[derive(Clone, Copy, Debug)]
+struct Pause {
+    /// When it ends, for sleeping.
+    until: Instant,
+    /// The same deadline as wall-clock time, reported as `retry_at` of
+    /// [`ScoutError::HttpStatus`]; `None` if not representable.
+    at: Option<DateTime<Utc>>,
+    status: u16,
+    /// How far the pause may exceed `max_retry_wait` and still be waited
+    /// out: zero for a pause received here, [`SHARED_PAUSE_ROUNDING`] for one
+    /// read back from the store, whose whole seconds were rounded up.
+    tolerance: Duration,
 }
 
 impl Bucket {
@@ -674,15 +690,20 @@ impl Gateway {
                     return Err(ScoutError::HttpStatus {
                         status: response.status,
                         url: url.to_owned(),
+                        retry_at: None,
                     }
                     .into())
                 }
                 Disposition::Retryable => {
+                    let delay = server_delay(&response, policy, SystemTime::now());
+                    // The pause `defer` records below, as wall-clock time:
+                    // the error reports it only when there is one.
+                    let retry_at = delay.and_then(|delay| deadline_after(Utc::now(), delay));
                     let error = ScoutError::HttpStatus {
                         status: response.status,
                         url: url.to_owned(),
+                        retry_at,
                     };
-                    let delay = server_delay(&response, policy, SystemTime::now());
                     // A failed shared write keeps the HTTP error (so callers
                     // still classify it, e.g. for a stale-cache fallback) and
                     // names the store failure as context.
@@ -694,14 +715,25 @@ impl Gateway {
                         })
                     };
                     if last || delay.is_some_and(|delay| delay > policy.max_retry_wait) {
-                        if let Some(delay) = delay {
-                            shared(self.defer(resource, delay, response.status))?;
+                        let Some(delay) = delay else {
+                            return Err(error.into());
+                        };
+                        shared(self.defer(resource, delay, retry_at, response.status))?;
+                        // A longer pause already in force (e.g. one a peer
+                        // stored while this request was in flight) is the
+                        // real deadline: never report less than it.
+                        return Err(ScoutError::HttpStatus {
+                            status: response.status,
+                            url: url.to_owned(),
+                            retry_at: retry_at.max(self.held_deadline(resource)),
                         }
-                        return Err(error.into());
+                        .into());
                     }
                     match delay {
                         // `throttle` sleeps it off before the next attempt.
-                        Some(delay) => shared(self.defer(resource, delay, response.status))?,
+                        Some(delay) => {
+                            shared(self.defer(resource, delay, retry_at, response.status))?;
+                        }
                         None => (self.sleep)(backoff(policy, attempt)),
                     }
                 }
@@ -746,14 +778,15 @@ impl Gateway {
                 .or_insert_with(|| Bucket::new(policy, now));
             // The pause stays set until it has passed, so every caller waits for it.
             let pause = match bucket.retry_at {
-                Some((until, status, tolerance)) => {
-                    let pause = until.saturating_duration_since(now);
+                Some(held) => {
+                    let pause = held.until.saturating_duration_since(now);
                     if pause.is_zero() {
                         bucket.retry_at = None;
-                    } else if pause > policy.max_retry_wait.saturating_add(tolerance) {
+                    } else if pause > policy.max_retry_wait.saturating_add(held.tolerance) {
                         return Err(ScoutError::HttpStatus {
-                            status,
+                            status: held.status,
                             url: url.to_owned(),
+                            retry_at: held.at,
                         }
                         .into());
                     }
@@ -771,19 +804,43 @@ impl Gateway {
 
     /// Records a server-requested pause of `delay` for `resource`: in this
     /// process's bucket and, with a coordinator, in the shared store for
-    /// every other agent. Neither ever shortens an existing pause.
-    fn defer(&self, resource: Resource, delay: Duration, status: u16) -> Result<()> {
+    /// every other agent. Neither ever shortens an existing pause. `at` is the
+    /// same deadline as wall-clock time ([`deadline_after`]), `None` when it
+    /// is not representable.
+    fn defer(
+        &self,
+        resource: Resource,
+        delay: Duration,
+        at: Option<DateTime<Utc>>,
+        status: u16,
+    ) -> Result<()> {
         if let Some(until) = Instant::now().checked_add(delay) {
-            self.pause_until(resource, until, status, Duration::ZERO);
+            self.pause_until(
+                resource,
+                Pause {
+                    until,
+                    at,
+                    status,
+                    tolerance: Duration::ZERO,
+                },
+            );
         }
         if let (Some(coordinator), false) = (&self.coordinator, delay.is_zero()) {
-            let until = TimeDelta::from_std(delay)
-                .ok()
-                .and_then(|delay| Utc::now().checked_add_signed(delay))
-                .unwrap_or(DateTime::<Utc>::MAX_UTC);
-            coordinator.pause(resource, until, status)?;
+            let until = at.unwrap_or(DateTime::<Utc>::MAX_UTC);
+            // The stored pause may be a peer's longer one: honour it here too.
+            if let Some(stored) = coordinator.pause(resource, until, status)? {
+                self.adopt_pause(resource, &stored);
+            }
         }
         Ok(())
+    }
+
+    /// The wall-clock end of the pause this process holds for `resource`,
+    /// if one is still running.
+    fn held_deadline(&self, resource: Resource) -> Option<DateTime<Utc>> {
+        let buckets = lock(&self.buckets);
+        let held = buckets.get(&resource)?.retry_at?;
+        (held.until > Instant::now()).then_some(held.at).flatten()
     }
 
     /// Adopts a shared pause read with a reservation. The later deadline
@@ -798,16 +855,23 @@ impl Gateway {
             return; // already over
         };
         if let Some(until) = Instant::now().checked_add(remaining) {
-            self.pause_until(resource, until, pause.status, SHARED_PAUSE_ROUNDING);
+            self.pause_until(
+                resource,
+                Pause {
+                    until,
+                    at: Some(pause.blocked_until),
+                    status: pause.status,
+                    tolerance: SHARED_PAUSE_ROUNDING,
+                },
+            );
         }
     }
 
-    /// Sets the bucket's pause to `until` if it ends later than the current
-    /// one (a pause is never shortened). `tolerance` is how far the new pause
-    /// may exceed `max_retry_wait` and still be waited out (see
-    /// [`Bucket::retry_at`]); it only affects that decision, never which
-    /// deadline is kept.
-    fn pause_until(&self, resource: Resource, until: Instant, status: u16, tolerance: Duration) {
+    /// Sets the bucket's pause to `pause` if it ends later than the current
+    /// one (a pause is never shortened). Its `tolerance` only affects whether
+    /// it is waited out (see [`Pause::tolerance`]), never which deadline is
+    /// kept.
+    fn pause_until(&self, resource: Resource, pause: Pause) {
         let mut buckets = lock(&self.buckets);
         let now = Instant::now();
         let policy = self.policy_for(resource);
@@ -816,9 +880,9 @@ impl Gateway {
             .or_insert_with(|| Bucket::new(policy, now));
         if bucket
             .retry_at
-            .is_none_or(|(current, _, _)| current < until)
+            .is_none_or(|current| current.until < pause.until)
         {
-            bucket.retry_at = Some((until, status, tolerance));
+            bucket.retry_at = Some(pause);
         }
     }
 }
@@ -895,6 +959,13 @@ fn server_delay(response: &ApiResponse, policy: HostPolicy, now: SystemTime) -> 
         .or_else(|| matches!(response.status, 403 | 429).then_some(RATE_LIMIT_PAUSE))
 }
 
+/// `now + delay`, or `None` when that is not representable.
+fn deadline_after(now: DateTime<Utc>, delay: Duration) -> Option<DateTime<Utc>> {
+    TimeDelta::from_std(delay)
+        .ok()
+        .and_then(|delay| now.checked_add_signed(delay))
+}
+
 /// `Retry-After`: delay seconds or an HTTP date.
 pub fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
     if let Ok(seconds) = value.trim().parse() {
@@ -966,8 +1037,14 @@ mod tests {
         )
         .with_sleep(Arc::new(move |d| log.lock().unwrap().push(d)));
         let policy = HostPolicy::search(); // burst 1, one token every 2s
+        let delay = Duration::from_secs(7);
         gateway
-            .defer(Resource::Search, Duration::from_secs(7), 429)
+            .defer(
+                Resource::Search,
+                delay,
+                deadline_after(Utc::now(), delay),
+                429,
+            )
             .unwrap();
         for _ in 0..3 {
             gateway

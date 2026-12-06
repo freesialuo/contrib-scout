@@ -99,3 +99,56 @@ fn quota_shows_an_active_shared_pause() {
     assert!(human.contains("Paused by GitHub: search until"), "{human}");
     assert!(human.contains("HTTP 429"), "{human}");
 }
+
+#[test]
+fn a_shared_pause_puts_its_deadline_in_the_error_envelope() {
+    use contrib_scout_core::coordinator::Resource;
+    let fixture = Fixture::new("pause-envelope");
+    let now = chrono::Utc::now();
+    let until = now + chrono::TimeDelta::seconds(600);
+    contrib_scout_core::store::Store::open(fixture.root.join("scout.db"))
+        .unwrap()
+        .record_pause(Resource::Core, until, 429, now)
+        .unwrap();
+
+    // 600s > max_retry_wait: the gateway fails at once without sending.
+    let output = fixture.run(&["--json", "issue", "show", "o/r#1"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let envelope: Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    let error = &envelope["error"];
+    assert_eq!(error["code"], "http_status", "{error}");
+    assert_eq!(error["exit_code"], 1, "{error}");
+    assert_eq!(error["details"]["status"], 429, "{error}");
+    let retry_at: chrono::DateTime<chrono::Utc> = error["details"]["retry_at"]
+        .as_str()
+        .expect("details.retry_at is the shared deadline")
+        .parse()
+        .unwrap();
+    assert!(
+        retry_at >= until && retry_at <= until + chrono::TimeDelta::seconds(1),
+        "{error}"
+    );
+    let wait = error["retry_after_secs"]
+        .as_u64()
+        .expect("retry_after_secs");
+    assert!((590..=601).contains(&wait), "{error}");
+    let hint = error["hint"].as_str().unwrap();
+    assert!(hint.contains("retry_after_secs"), "{error}");
+    // Outside a gate the cache is a valid way to continue.
+    assert!(hint.contains("--offline"), "{error}");
+    assert_eq!(envelope["meta"]["requests"], 0, "{envelope}");
+
+    // A gate fails closed with the same error, but its hint never offers
+    // --offline (gates refuse it), on stdout and stderr alike.
+    let output = fixture.run(&["--json", "--agent", "a1", "gate", "start", "o/r#1"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let envelope: Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    let error = &envelope["error"];
+    assert_eq!(error["code"], "http_status", "{error}");
+    assert!(error["retry_after_secs"].is_u64(), "{error}");
+    let hint = error["hint"].as_str().unwrap();
+    assert!(hint.contains("retry_after_secs"), "{error}");
+    assert!(!hint.contains("--offline"), "{error}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(&format!("hint: {hint}")), "{stderr}");
+}

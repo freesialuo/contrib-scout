@@ -1,15 +1,16 @@
 //! Gateway pipeline and conditional cache, FixtureTransport only (§13).
 
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use contrib_scout_core::config::{QuotaReserves, WindowLimits};
 use contrib_scout_core::coordinator::{CacheKey, Resource, SqliteCoordinator};
+use contrib_scout_core::envelope::ErrorInfo;
 use contrib_scout_core::freshness::Origin;
 use contrib_scout_core::gateway::{Budget, Gateway, HostPolicy, SleepFn};
 use contrib_scout_core::store::{CachedResponse, SharedStore, Store};
 use contrib_scout_core::transport::fixture::Recorded;
 use contrib_scout_core::transport::{ApiRequest, ApiResponse, FixtureTransport};
 use contrib_scout_core::{Freshness, ScoutError};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -672,4 +673,135 @@ fn future_fetched_at_is_treated_as_expired() {
         .unwrap()
         .unwrap();
     assert!(stored.fetched_at <= Utc::now(), "{}", stored.fetched_at);
+}
+
+/// The `retry_at` of the [`ScoutError::HttpStatus`] in the chain.
+fn retry_at(error: &anyhow::Error) -> Option<DateTime<Utc>> {
+    match ScoutError::find(error) {
+        Some(ScoutError::HttpStatus { retry_at, .. }) => *retry_at,
+        other => panic!("expected http_status, got {other:?}: {error:#}"),
+    }
+}
+
+#[test]
+fn rate_limit_beyond_max_retry_wait_reports_the_server_deadline() {
+    let h = harness(10);
+    h.fixture
+        .expect_any_get(ApiResponse::new(429, "later").header("retry-after", "600"));
+    let before = Utc::now();
+    let error = h.gateway.send(&ApiRequest::get("/repos/o/r")).unwrap_err();
+    let after = Utc::now();
+    let at = retry_at(&error).expect("Retry-After is a known deadline");
+    // The shared copy, rounded up to the second, is the later deadline and
+    // the one every agent (this one included) now enforces.
+    assert!(
+        at >= before + TimeDelta::seconds(600) && at <= after + TimeDelta::seconds(601),
+        "{at}"
+    );
+    let stored = h
+        .store
+        .lock()
+        .unwrap()
+        .rate_pause(Resource::Core, Utc::now())
+        .unwrap()
+        .expect("the pause is shared");
+    assert_eq!(at, stored.blocked_until);
+    let info = ErrorInfo::from_error_at(&error, before);
+    assert_eq!((info.code.as_str(), info.exit_code), ("http_status", 1));
+    let secs = info.retry_after_secs.expect("retry_after_secs is set");
+    assert!((600..=602).contains(&secs), "{secs}");
+    let details = info.details.unwrap();
+    assert_eq!(details["status"], 429);
+    let reported: DateTime<Utc> = details["retry_at"].as_str().unwrap().parse().unwrap();
+    assert_eq!(reported, at);
+    let hint = info.hint.unwrap();
+    assert!(hint.contains("retry_after_secs"), "{hint}");
+    assert!(!hint.contains("several minutes"), "{hint}");
+
+    // A later call fails fast from the remembered pause with the same deadline
+    // (the later of this process's own and the shared whole-second copy).
+    let again = h.gateway.send(&ApiRequest::get("/repos/o/r")).unwrap_err();
+    let again_at = retry_at(&again).expect("the pause deadline is kept");
+    assert!(
+        again_at >= at && again_at <= at + TimeDelta::seconds(1),
+        "{again_at} vs {at}"
+    );
+    assert_eq!(h.fixture.request_count(), 1);
+}
+
+#[test]
+fn exhausted_quota_403_reports_the_reset_time() {
+    let h = harness(10);
+    let reset = (Utc::now() + TimeDelta::minutes(20)).timestamp();
+    h.fixture.expect_any_get(
+        ApiResponse::new(403, "rate limited")
+            .header("x-ratelimit-remaining", "0")
+            .header("x-ratelimit-reset", &reset.to_string()),
+    );
+    let error = h.gateway.send(&ApiRequest::get("/repos/o/r")).unwrap_err();
+    let at = retry_at(&error).expect("x-ratelimit-reset is a known deadline");
+    // The delay is measured to the whole-second reset; the shared copy is
+    // rounded up to the second, so the deadline is the reset or one second on.
+    let reset = DateTime::from_timestamp(reset, 0).unwrap();
+    assert!(
+        (at - reset).abs() <= TimeDelta::seconds(1),
+        "{at} vs {reset}"
+    );
+    let hint = ScoutError::find(&error).unwrap().hint();
+    assert!(hint.contains("rate limit"), "{hint}");
+    assert!(!hint.contains("your access"), "{hint}");
+}
+
+#[test]
+fn errors_without_a_server_deadline_carry_no_retry_at() {
+    // A permission 403: fatal, nothing to wait for.
+    let h = harness(10);
+    h.fixture.expect_any_get(ApiResponse::new(403, "forbidden"));
+    let error = h.gateway.send(&ApiRequest::get("/repos/o/r")).unwrap_err();
+    assert_eq!(retry_at(&error), None);
+    let info = ErrorInfo::from_error(&error);
+    assert_eq!(info.retry_after_secs, None);
+    assert_eq!(info.details.as_ref().unwrap()["retry_at"], Value::Null);
+    let hint = info.hint.unwrap();
+    assert!(hint.contains("your access"), "{hint}");
+    assert!(!hint.contains("rate limit"), "{hint}");
+
+    // 5xx without Retry-After after the last attempt: no deadline is guessed.
+    for _ in 0..3 {
+        h.fixture.expect_any_get(ApiResponse::new(503, "down"));
+    }
+    let error = h.gateway.send(&ApiRequest::get("/repos/o/r")).unwrap_err();
+    assert_eq!(retry_at(&error), None);
+    assert_eq!(ErrorInfo::from_error(&error).retry_after_secs, None);
+
+    // A gateway that ignores server waits never reports one.
+    let fixture = Arc::new(FixtureTransport::new());
+    let gateway = Gateway::new(
+        fixture.clone(),
+        HostPolicy {
+            honor_retry_after: false,
+            max_attempts: 1,
+            ..HostPolicy::default()
+        },
+        Budget::new(10),
+    );
+    fixture.expect_any_get(ApiResponse::new(429, "later").header("retry-after", "600"));
+    let error = gateway.send(&ApiRequest::get("/repos/o/r")).unwrap_err();
+    assert_eq!(retry_at(&error), None);
+}
+
+#[test]
+fn header_less_rate_limit_reports_the_enforced_minute_pause() {
+    let h = harness(10);
+    h.fixture
+        .expect_any_get(ApiResponse::new(429, "too many requests"));
+    let before = Utc::now();
+    let error = h.gateway.send(&ApiRequest::get("/repos/o/r")).unwrap_err();
+    let after = Utc::now();
+    let at = retry_at(&error).expect("the gateway enforces a one-minute pause");
+    // Up to a second more: the shared copy is rounded up to the second.
+    assert!(
+        at >= before + TimeDelta::seconds(60) && at <= after + TimeDelta::seconds(61),
+        "{at}"
+    );
 }

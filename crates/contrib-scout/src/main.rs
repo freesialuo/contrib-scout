@@ -4,6 +4,7 @@ mod render;
 
 use clap::error::ErrorKind;
 use clap::Parser;
+use commands::gate::GateCommand;
 use contrib_scout_core::ScoutError;
 use std::{io, process::ExitCode};
 
@@ -60,7 +61,12 @@ fn fail(error: &anyhow::Error, cli: &args::Cli) -> ExitCode {
     if is_broken_pipe(error) {
         return ExitCode::SUCCESS;
     }
-    ExitCode::from(render::write_error(error, cli.json || cli.ndjson))
+    // Live gates refuse --offline, so their hints must not suggest it.
+    let gate = matches!(
+        cli.command,
+        args::Command::Gate(GateCommand::Start { .. } | GateCommand::Pr { .. })
+    );
+    ExitCode::from(render::write_error(error, cli.json || cli.ndjson, gate))
 }
 
 /// The reader of stdout went away. JSON output is written through
