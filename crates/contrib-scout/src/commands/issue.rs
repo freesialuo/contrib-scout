@@ -65,9 +65,9 @@ pub enum IssueCommand {
         )]
         from: Option<PathBuf>,
         /// With --from: the time you read the issues (the inbox's meta.as_of, RFC 3339).
-        /// Another agent's live mark is then kept only if marked at or after it; without
-        /// this flag every live mark by another agent is kept. Kept lines are listed in
-        /// data.kept.
+        /// Another agent's live mark is then kept only if marked at or after one second
+        /// before it (marks are stored in whole seconds); without this flag every live
+        /// mark by another agent is kept. Kept lines are listed in data.kept.
         #[arg(long, value_name = "RFC3339", requires = "from", value_parser = parse_rfc3339)]
         if_unchanged_since: Option<DateTime<Utc>>,
     },
@@ -631,7 +631,8 @@ struct MarkLine {
 /// in one transaction. Any invalid line fails the whole batch with
 /// `details.lines` and writes nothing. A line whose issue carries a live mark
 /// by another agent that the writer cannot have seen ([`MarkGuard::KeepOthers`]:
-/// any such mark, or with `--if-unchanged-since T` one marked at or after T)
+/// any such mark, or with `--if-unchanged-since T` one marked at or after
+/// one second before T)
 /// is not written and is listed in `data.kept`. Zero requests.
 fn mark_batch(
     ctx: &mut Context<'_>,
