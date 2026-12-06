@@ -6,7 +6,9 @@ use contrib_scout_core::gateway::{Budget, Gateway, HostPolicy};
 use contrib_scout_core::index::{parse_issue_row, GitHubIndexer, IssueIndexer, SyncSkip};
 use contrib_scout_core::issue_marks::{mark_issue, IssueVerdict, NewIssueMark};
 use contrib_scout_core::store::issues::GONE_STATE;
-use contrib_scout_core::store::{CachedResponse, IssueFilter, SharedStore, Store, SyncState};
+use contrib_scout_core::store::{
+    scope_slot, CachedResponse, IssueFilter, SharedStore, Store, SyncState,
+};
 use contrib_scout_core::transport::fixture::Recorded;
 use contrib_scout_core::transport::{ApiResponse, FixtureTransport};
 use contrib_scout_core::{Freshness, IssueRef, RepoName, ScoutError};
@@ -604,6 +606,111 @@ fn waiting_for_another_syncer_does_not_hold_the_store_mutex() {
     });
     assert_eq!(h.fixture.request_count(), 0);
     drop(held);
+}
+
+/// A repository other than `o/r` whose sync scope hashes to the same slot of
+/// the shared `<db>.scope-NN.lock` pool (the only lock v0.2.0 and older take).
+fn repo_in_the_same_slot() -> RepoName {
+    let target = scope_slot(&format!("sync {}", repo().key()));
+    (0..)
+        .map(|i| format!("other/r{i}").parse::<RepoName>().unwrap())
+        .find(|other| scope_slot(&format!("sync {}", other.key())) == target)
+        .unwrap()
+}
+
+/// Locks `<db>.scope-NN.lock` for `scope` the way v0.2.0 and older do
+/// (whole-file `fs2` lock, nothing recorded), standing in for an older binary.
+fn lock_like_an_older_binary(store: &Store, scope: &str) -> std::fs::File {
+    use fs2::FileExt;
+    let mut name = store.path().unwrap().as_os_str().to_owned();
+    name.push(format!(".scope-{:02}.lock", scope_slot(scope)));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(name)
+        .unwrap();
+    file.try_lock_exclusive().unwrap();
+    file
+}
+
+#[test]
+fn a_sync_of_an_unrelated_repo_in_the_same_lock_slot_does_not_skip() {
+    let db = temp_db("sync-unrelated");
+    let h = harness_on(
+        Store::open(&db).unwrap().shared(),
+        10,
+        Config {
+            lock_wait: "1s".into(),
+            ..Config::default()
+        },
+    );
+    // Another process syncs an unrelated repository for minutes.
+    let other = Store::open(&db).unwrap();
+    let unrelated = repo_in_the_same_slot();
+    let held = other
+        .lock_scope(
+            &format!("sync {}", unrelated.key()),
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+    assert!(held.is_some());
+
+    h.fixture
+        .expect_get(FIRST, page(vec![issue(1, at(1, 0), "open", 0)], None));
+    let started = std::time::Instant::now();
+    let report = h.indexer.sync(&repo(), Freshness::Default).unwrap();
+    assert_eq!(report.skipped, None, "{:?}", report.warnings);
+    assert_eq!(paths(&h.fixture), vec![FIRST.to_string()]);
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(900),
+        "waited {:?} for an unrelated sync",
+        started.elapsed()
+    );
+    drop(held);
+}
+
+#[test]
+fn an_older_binary_syncing_in_the_slot_still_makes_the_sync_skip() {
+    let db = temp_db("sync-older-holds");
+    let store = Store::open(&db).unwrap();
+    let h = harness_on(
+        Store::open(&db).unwrap().shared(),
+        10,
+        Config {
+            lock_wait: "1s".into(),
+            ..Config::default()
+        },
+    );
+    // An older binary may be syncing this very repository: it only takes the
+    // shared slot, so the sync must still back off.
+    let older = lock_like_an_older_binary(&store, &format!("sync {}", repo().key()));
+    let report = h.indexer.sync(&repo(), Freshness::Default).unwrap();
+    assert_eq!(report.skipped, Some(SyncSkip::Locked));
+    assert_eq!(h.fixture.request_count(), 0);
+    drop(older);
+}
+
+#[test]
+fn a_sync_still_holds_the_shared_slot_for_older_binaries() {
+    use fs2::FileExt;
+    let db = temp_db("sync-holds-slot");
+    let store = Store::open(&db).unwrap();
+    let scope = format!("sync {}", repo().key());
+    let held = store.lock_scope(&scope, std::time::Duration::ZERO).unwrap();
+    assert!(held.is_some());
+    // An older binary syncing the same repository sees the slot taken.
+    let mut name = store.path().unwrap().as_os_str().to_owned();
+    name.push(format!(".scope-{:02}.lock", scope_slot(&scope)));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&name)
+        .unwrap();
+    assert!(file.try_lock_exclusive().is_err());
+    drop(held);
+    assert!(file.try_lock_exclusive().is_ok());
 }
 
 #[test]

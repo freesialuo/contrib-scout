@@ -323,6 +323,29 @@ fn single_flight_times_out_while_another_handle_holds_the_key() {
 }
 
 #[test]
+fn a_sync_lock_does_not_stall_a_flight_key_in_the_same_slot() {
+    use contrib_scout_core::store::scope_slot;
+    let path = temp_db("flight-vs-sync");
+    let windows = WindowLimits {
+        per_minute: 100,
+        per_hour: 100,
+        search_per_minute: 100,
+    };
+    let sync = "sync o/r";
+    let key = (0..)
+        .map(|i| CacheKey::new(format!("GET /repos/x/y{i}")))
+        .find(|key| scope_slot(&format!("flight:{}", key.as_str())) == scope_slot(sync))
+        .unwrap();
+    // Another process holds a repository's sync lock for its whole pass.
+    let syncing = Store::open(&path).unwrap();
+    let held = syncing.lock_scope(sync, Duration::ZERO).unwrap();
+    assert!(held.is_some());
+    let b = coordinator(&path, "agent-b", windows);
+    assert!(b.single_flight(&key, Duration::ZERO).unwrap().is_some());
+    drop(held);
+}
+
+#[test]
 fn claims_acquire_renew_conflict_expire_release() {
     let path = temp_db("claims");
     let windows = WindowLimits {

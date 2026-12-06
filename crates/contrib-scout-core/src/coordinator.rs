@@ -295,14 +295,14 @@ fn lease_end(now: DateTime<Utc>, lease: Duration) -> DateTime<Utc> {
 }
 
 impl Coordinator for SqliteCoordinator {
-    /// Polls the key's lock file (`Store::lock_scope`) without holding the store
+    /// Polls the key's lock file (`Store::lock_flight`) without holding the store
     /// mutex while waiting, so other threads of this process can keep using the
     /// database — including the thread that is fetching this key.
     fn single_flight(&self, key: &CacheKey, wait: Duration) -> Result<Option<FlightGuard>> {
         let scope = format!("flight:{}", key.as_str());
         let start = Instant::now();
         loop {
-            if let Some(lock) = self.store().lock_scope(&scope, Duration::ZERO)? {
+            if let Some(lock) = self.store().lock_flight(&scope, Duration::ZERO)? {
                 return Ok(Some(FlightGuard {
                     key: key.clone(),
                     _lock: lock,

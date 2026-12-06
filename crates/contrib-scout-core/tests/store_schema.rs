@@ -58,37 +58,58 @@ fn scope_locks_share_a_fixed_pool_of_files() {
         chrono::Utc::now().timestamp_nanos_opt().unwrap()
     ));
     let store = Store::open(dir.join("scout.db")).unwrap();
+    let count = |prefix: &str| {
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.starts_with(&format!("scout.db.{prefix}")) && name.ends_with(".lock")
+            })
+            .count() as u64
+    };
     for i in 0..500 {
         let guard = store
-            .lock_scope(
+            .lock_flight(
                 &format!("flight:https://api.github.com/repos/o/r/issues/{i}"),
                 Duration::ZERO,
             )
             .unwrap();
         assert!(guard.is_some());
+        // Syncs of 50 repositories, each taken ten times.
+        let guard = store
+            .lock_scope(&format!("sync o/r{}", i % 50), Duration::ZERO)
+            .unwrap();
+        assert!(guard.is_some());
     }
-    let locks = std::fs::read_dir(&dir)
-        .unwrap()
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".lock"))
-        .count();
+    let flights = count("flight-");
     assert!(
-        locks > 1 && locks as u64 <= SCOPE_LOCK_SLOTS,
-        "{locks} lock files"
+        flights > 1 && flights <= SCOPE_LOCK_SLOTS,
+        "{flights} flight lock files"
     );
+    // One file per repository ever synced.
+    assert_eq!(count("sync-"), 50);
+    // The pooled files older binaries share, and their markers.
+    let markers = count("scope-new-");
+    let shared = count("scope-") - markers;
+    assert!(
+        shared > 1 && shared <= SCOPE_LOCK_SLOTS,
+        "{shared} shared lock files"
+    );
+    assert!(markers <= SCOPE_LOCK_SLOTS, "{markers} marker files");
 
-    // Two scopes in one slot serialize: the second waits for the first.
+    // Two flight keys in one slot serialize: the second waits for the first.
     let a = "flight:a";
     let b = (0..)
         .map(|i| format!("flight:b{i}"))
         .find(|b| scope_slot(b) == scope_slot(a))
         .unwrap();
     let other = Store::open(dir.join("scout.db")).unwrap();
-    let held = store.lock_scope(a, Duration::ZERO).unwrap();
+    let held = store.lock_flight(a, Duration::ZERO).unwrap();
     assert!(held.is_some());
-    assert!(other.lock_scope(&b, Duration::ZERO).unwrap().is_none());
+    assert!(other.lock_flight(&b, Duration::ZERO).unwrap().is_none());
     drop(held);
-    assert!(other.lock_scope(&b, Duration::ZERO).unwrap().is_some());
+    assert!(other.lock_flight(&b, Duration::ZERO).unwrap().is_some());
 }
 
 fn temp_db(name: &str) -> std::path::PathBuf {
@@ -338,4 +359,156 @@ fn newer_schema_is_rejected() {
         )),
         "{error:#}"
     );
+}
+
+#[test]
+fn scopes_sharing_a_slot_lock_independently_and_one_scope_excludes_itself() {
+    use contrib_scout_core::store::scope_slot;
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "scope-exact-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    let a = "sync a/a";
+    let b = (0..)
+        .map(|i| format!("sync b/b{i}"))
+        .find(|b| scope_slot(b) == scope_slot(a))
+        .unwrap();
+    let one = Store::open(dir.join("scout.db")).unwrap();
+    let two = Store::open(dir.join("scout.db")).unwrap();
+    let held_a = one.lock_scope(a, Duration::ZERO).unwrap();
+    assert!(held_a.is_some());
+    // Same pool slot, different scope: not blocked.
+    let held_b = two.lock_scope(&b, Duration::ZERO).unwrap();
+    assert!(held_b.is_some());
+    // Same scope: blocked until released, from either handle.
+    assert!(two.lock_scope(a, Duration::ZERO).unwrap().is_none());
+    assert!(one.lock_scope(&b, Duration::ZERO).unwrap().is_none());
+    drop(held_a);
+    assert!(two.lock_scope(a, Duration::ZERO).unwrap().is_some());
+    drop(held_b);
+}
+
+#[test]
+fn a_scope_has_at_most_one_holder_across_racing_handles() {
+    use contrib_scout_core::store::scope_slot;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let db = temp_db("scope-race");
+    // Two scopes that share a pooled slot, and one that does not.
+    let a = "sync a/a".to_string();
+    let b = (0..)
+        .map(|i| format!("sync b/b{i}"))
+        .find(|b| scope_slot(b) == scope_slot(&a))
+        .unwrap();
+    let c = (0..)
+        .map(|i| format!("sync c/c{i}"))
+        .find(|c| scope_slot(c) != scope_slot(&a))
+        .unwrap();
+    let scopes = Arc::new([a, b, c]);
+    let holders: Arc<[AtomicUsize; 3]> = Arc::new(Default::default());
+    let acquired: Arc<[AtomicUsize; 3]> = Arc::new(Default::default());
+    // Opened up front: concurrent first opens of one database can fail on
+    // the WAL switch, which is not what this test is about.
+    let stores: Vec<Store> = (0..9).map(|_| Store::open(&db).unwrap()).collect();
+    let threads: Vec<_> = stores
+        .into_iter()
+        .enumerate()
+        .map(|(t, store)| {
+            let (scopes, holders, acquired) = (
+                Arc::clone(&scopes),
+                Arc::clone(&holders),
+                Arc::clone(&acquired),
+            );
+            std::thread::spawn(move || {
+                let which = t % 3;
+                for _ in 0..40 {
+                    if let Some(lock) = store.lock_scope(&scopes[which], Duration::ZERO).unwrap() {
+                        let before = holders[which].fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(before, 0, "two holders of {}", scopes[which]);
+                        acquired[which].fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(1));
+                        holders[which].fetch_sub(1, Ordering::SeqCst);
+                        drop(lock);
+                    }
+                    std::thread::yield_now();
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    for (scope, count) in scopes.iter().zip(acquired.iter()) {
+        assert!(count.load(Ordering::SeqCst) > 0, "{scope} never acquired");
+    }
+}
+
+/// Polls `done` for up to two seconds.
+fn eventually(mut done: impl FnMut() -> bool) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(2) {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+#[test]
+fn a_scope_takes_its_shared_file_once_another_scope_lets_go() {
+    use contrib_scout_core::store::scope_slot;
+    use fs2::FileExt;
+    let db = temp_db("scope-watch");
+    let same_slot = |prefix: &str| {
+        (0..)
+            .map(|i| format!("sync {prefix}/r{i}"))
+            .find(|scope| scope_slot(scope) == scope_slot("sync t/t"))
+            .unwrap()
+    };
+    let (s, k) = (same_slot("s"), same_slot("k"));
+    let (g, h, other) = (
+        Store::open(&db).unwrap(),
+        Store::open(&db).unwrap(),
+        Store::open(&db).unwrap(),
+    );
+    let mut name = g.path().unwrap().as_os_str().to_owned();
+    name.push(format!(".scope-{:02}.lock", scope_slot(&s)));
+    // An older binary's view: is the shared file free right now?
+    let older_could_lock = |file: &std::fs::File| {
+        let free = file.try_lock_exclusive().is_ok();
+        if free {
+            FileExt::unlock(file).unwrap();
+        }
+        free
+    };
+
+    let held_t = g.lock_scope("sync t/t", Duration::ZERO).unwrap();
+    assert!(held_t.is_some());
+    let shared = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&name)
+        .unwrap();
+    assert!(!older_could_lock(&shared));
+    // Another scope holds the shared file: `s` is acquired without it...
+    let held_s = h.lock_scope(&s, Duration::ZERO).unwrap();
+    assert!(held_s.is_some());
+    // ...and takes it once `t` is done, so older binaries stay out.
+    drop(held_t);
+    assert!(
+        eventually(|| !older_could_lock(&shared)),
+        "shared file not taken over"
+    );
+    // Once recorded, a third scope of the slot sees a newer holder and proceeds.
+    let mut held_k = None;
+    assert!(eventually(|| {
+        held_k = other.lock_scope(&k, Duration::ZERO).unwrap();
+        held_k.is_some()
+    }));
+    assert!(!older_could_lock(&shared));
+    drop(held_s);
+    drop(held_k);
+    assert!(eventually(|| older_could_lock(&shared)));
 }

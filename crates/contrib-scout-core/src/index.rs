@@ -45,7 +45,9 @@
 //!   `updated_at` seen keeps `since` tight for quiet repositories.
 //! - `Default` sends nothing when the last complete pass started within
 //!   `issue_index_ttl`; `Fresh` ignores the TTL; `Offline` never sends.
-//! - One process syncs a repository at a time (`Store::lock_scope`); a second
+//! - One process syncs a repository at a time (`Store::lock_scope`, exact per
+//!   repository: a sync of another repository is not held up by it, beyond
+//!   one retry while it takes or releases a pooled lock file); a second
 //!   one waits up to `lock_wait` and then re-checks the TTL. It polls the lock
 //!   without holding the store mutex, so its other threads keep the database.
 //! - List pages are sent uncached (`Gateway::send`): their `since` changes on
@@ -102,7 +104,9 @@ pub enum SyncSkip {
     Offline,
     /// The last complete pass is younger than `issue_index_ttl`.
     Fresh,
-    /// Another process held the repository's sync lock past `lock_wait`.
+    /// Another process held the repository's sync lock past `lock_wait`
+    /// (or an older binary held the lock file it shares with other scopes;
+    /// see `Store::lock_scope`).
     Locked,
 }
 
