@@ -43,7 +43,7 @@
 //! exclusion, once the pull-request, label, archived/fork and language filters
 //! have passed.
 //!
-//! # Triage (LI-018)
+//! # Triage
 //! Every candidate carries a [`Triage`] fact derived from its live issue mark
 //! (no judgement): `new` (no live mark: none, or expired), `changed` (a live
 //! mark with `changed_since_mark`), `shortlisted` or `skipped` (a live mark,
@@ -246,7 +246,7 @@ pub struct Candidate {
     /// mark forbids for AI work; only listed with `include_marked`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forbidden_label: Option<String>,
-    /// [`Triage::of`] the issue's live mark (additive, LI-018).
+    /// [`Triage::of`] the issue's live mark (additive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub triage: Option<Triage>,
     /// The start of the issue body as indexed
@@ -903,7 +903,7 @@ impl Pipeline {
             .collect())
     }
 
-    /// `issue inbox` (LI-018): the open indexed issues nobody has triaged
+    /// `issue inbox`: the open indexed issues nobody has triaged
     /// (`new`) and the marked ones that changed since (`changed`), after the
     /// `candidates` exclusions; local data only, zero requests.
     pub fn inbox(&self, query: &InboxQuery) -> Result<InboxReport> {

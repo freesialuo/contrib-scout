@@ -988,7 +988,7 @@ fn pr_blocks_on_every_human_only_mark() {
 }
 
 /// Review replies and comments come after the PR, which the human opens:
-/// those rules travel with the work as obligations instead of blocking (LI-014).
+/// those rules travel with the work as obligations instead of blocking.
 #[test]
 fn pr_reports_reply_and_comment_rules_as_after_pr_obligations() {
     type Edit = fn(&mut PolicyMark);

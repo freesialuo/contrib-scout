@@ -1,4 +1,4 @@
-//! `issue inbox` and the `candidates` triage field / `--triage` filter (LI-018),
+//! `issue inbox` and the `candidates` triage field / `--triage` filter,
 //! end to end over a seeded store; zero requests.
 
 use chrono::{DateTime, TimeDelta, Utc};
