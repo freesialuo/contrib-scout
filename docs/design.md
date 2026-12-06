@@ -21,7 +21,7 @@
 
 单飞：`<db>.locks/<fnv(key)>.lock` 文件锁。拿锁后再查一次缓存，命中就直接返回。
 
-认领：`mark --status wip` 在一个 `BEGIN IMMEDIATE` 事务里“检查 + 写入”，已被其他 agent 标记的目标不会被覆盖，而是在 `held_by_others` 里返回对方的标记。最终标记可以覆盖别人的标记（信息可以更新），但输出会在 `replaced` 里列出被覆盖的内容。
+认领：`mark --status wip` 在一个 `BEGIN IMMEDIATE` 事务里“检查 + 写入”，已被其他 agent 标记的目标不会被覆盖，而是在 `held_by_others` 里返回对方的标记。`wip` 15 分钟后过期（防止 agent 崩溃后目标永久卡住）：过期的认领可被原子接管，输出 `took_over_expired`；列表里过期的 `wip` 视为未标记。最终标记可以覆盖别人的标记（信息可以更新），但输出会在 `replaced` 里列出被覆盖的内容。
 
 issue 列表里的 `last_human_comment` / `maintainer_replied` 忽略 bot 评论（自动分析、CI 报告），因为有些仓库每个 issue 都有 bot 的长评论，评论数因此失真。
 
@@ -39,6 +39,8 @@ issue 列表里的 `last_human_comment` / `maintainer_replied` 忽略 bot 评论
 - 仓库：`pr:not-accepted`、`pr:issue-first`、`pr:cla-required`、`ai:banned`、`ai:autonomous-banned`、`ai:disclose`、`ai:human-review-required`、`ai:allowed`、`ai:no-policy`、`repo:archived`
 - issue：`issue:assigned`、`issue:has-pr`、`issue:rejected`、`issue:needs-info`、`issue:needs-maintainer-decision`、`issue:needs-game-verification`（或其他“需要特定环境才能验证”）、`issue:too-large`、`issue:third-party`、`issue:maintainer-recommended`、`issue:docs`、`issue:verifiable-offline`
 
+新标签不拦截：`mark` 照常写入从未出现过的标签，只在输出的 `new_tags` 里列出同命名空间、共享词的已有标签作为提示。
+
 “变更”规则只有一条：GitHub 上 issue 的 `updated_at` 晚于标记时间，就视为标记过时，issue 回到 `changed_since_marked` 里重新给人看。仓库标记不会因为有新 push 而失效。
 
 ## 命令
@@ -55,3 +57,5 @@ issue 列表里的 `last_human_comment` / `maintainer_replied` 忽略 bot 评论
 
 v0.2 的门禁（gate start / gate pr）、本地 claim 租约、配额预留与共享暂停、策略复核提醒、gate 审计日志、sync/track 索引、doctor、config 文件。
 它们都在回答“要不要允许 agent 做某事”，而这个工具要回答的只是“别人已经知道了什么”。需要时 agent 自己用 `gh` 做实时检查即可。
+
+缓存窗口（issue 列表最多 30 分钟）有意保留：不为消除它增加请求，需要最新数据时用 `--refresh`。

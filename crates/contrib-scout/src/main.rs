@@ -199,7 +199,40 @@ struct App<'a> {
 /// Whether an issue mark still hides its issue: only skip and wip hide, and
 /// not once the issue was updated on GitHub after the mark.
 fn hides(mark: &Mark, updated_at: Option<&str>) -> bool {
-    mark.status.hides() && !changed_since(mark, updated_at)
+    mark.hides(Utc::now().timestamp()) && !changed_since(mark, updated_at)
+}
+
+/// Tags seen for the first time, each with the existing tags it most likely
+/// duplicates: same namespace (`ai:`, `issue:`, ...) and a shared word, else
+/// that namespace's most used tags. Advice only; the new tag is still written.
+fn tag_hints(tags: &[String], counts: &BTreeMap<String, usize>) -> Vec<Value> {
+    let split = |tag: &str| -> (String, Vec<String>) {
+        let (namespace, rest) = tag.split_once(':').unwrap_or(("", tag));
+        let words = rest
+            .split(['-', '_', '.'])
+            .filter(|w| w.len() > 2)
+            .map(str::to_owned)
+            .collect();
+        (namespace.to_owned(), words)
+    };
+    tags.iter()
+        .filter(|tag| !counts.contains_key(*tag))
+        .map(|tag| {
+            let (namespace, words) = split(tag);
+            let mut same: Vec<(&String, usize, bool)> = counts
+                .iter()
+                .filter_map(|(existing, &count)| {
+                    let (ns, existing_words) = split(existing);
+                    let shared = existing_words.iter().any(|w| words.contains(w));
+                    (ns == namespace).then_some((existing, count, shared))
+                })
+                .collect();
+            // Shared words first, then the most used.
+            same.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)));
+            let similar: Vec<&String> = same.iter().take(5).map(|(t, ..)| *t).collect();
+            json!({ "tag": tag, "similar": similar })
+        })
+        .collect()
 }
 
 /// The one "changed since marked" rule: GitHub updated the item after the mark.
@@ -247,13 +280,15 @@ impl App<'_> {
                     .collect::<Result<Vec<_>>>()?;
                 tags.sort();
                 tags.dedup();
+                // Read before writing, so the hint compares against others' tags.
+                let hints = tag_hints(&tags, &self.tag_counts()?);
                 let claim = status == Status::Wip;
                 let outcome = self
                     .store
                     .set_marks(&targets, status, note, &tags, agent, claim)?;
                 // One line per field, not per target: a batch of 10 stays short.
                 let marked: Vec<&str> = outcome.marked.iter().map(|m| m.target.as_str()).collect();
-                Ok(json!({
+                let mut out = json!({
                     "marked": marked,
                     "status": status,
                     "note": note,
@@ -261,7 +296,12 @@ impl App<'_> {
                     "agent": agent,
                     "replaced": outcome.replaced,
                     "held_by_others": outcome.held_by_others,
-                }))
+                    "took_over_expired": outcome.took_over_expired,
+                });
+                if !hints.is_empty() {
+                    out["new_tags"] = json!(hints);
+                }
+                Ok(out)
             }
             Command::Unmark { targets } => Ok(json!({ "unmarked": self.store.unmark(&targets)? })),
             Command::Marks {
@@ -292,16 +332,19 @@ impl App<'_> {
                     Ok(json!({ "marks": marks, "unmarked": unmarked }))
                 }
             }
-            Command::Tags => {
-                let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-                for mark in self.store.marks(None)? {
-                    for tag in mark.tags {
-                        *counts.entry(tag).or_default() += 1;
-                    }
-                }
-                Ok(json!({ "tags": counts }))
+            Command::Tags => Ok(json!({ "tags": self.tag_counts()? })),
+        }
+    }
+
+    /// Every tag in use, with how many marks carry it.
+    fn tag_counts(&self) -> Result<BTreeMap<String, usize>> {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for mark in self.store.marks(None)? {
+            for tag in mark.tags {
+                *counts.entry(tag).or_default() += 1;
             }
         }
+        Ok(counts)
     }
 
     fn repo_mark(&self, repo: &Repo) -> Result<Option<Mark>> {
@@ -344,7 +387,9 @@ impl App<'_> {
                 _ => None,
             };
             // A repository mark is about the project, not its latest push.
-            let repo_hides = repo_mark.as_ref().is_some_and(|m| m.status.hides());
+            let repo_hides = repo_mark
+                .as_ref()
+                .is_some_and(|m| m.hides(Utc::now().timestamp()));
             let issue_hides = issue_mark
                 .as_ref()
                 .is_some_and(|m| hides(m, updated.as_deref()));
@@ -467,10 +512,17 @@ impl App<'_> {
             .cloned()
             .unwrap_or_default();
         let (mut unmarked, mut changed, mut marked) = (Vec::new(), Vec::new(), Vec::new());
+        let now = Utc::now().timestamp();
         for mut issue in listed.iter().cloned() {
             let number = issue["number"].as_u64().unwrap_or_default();
             match marks.get(&number) {
                 None => unmarked.push(issue),
+                // An abandoned claim: free again, shown with the stale mark.
+                Some(mark) if !mark.is_live(now) => {
+                    issue["mark"] = json!(mark);
+                    issue["expired_wip"] = json!(true);
+                    unmarked.push(issue);
+                }
                 Some(mark) if changed_since(mark, issue["updated_at"].as_str()) => {
                     issue["mark"] = json!(mark);
                     changed.push(issue);

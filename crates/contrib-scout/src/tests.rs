@@ -305,3 +305,49 @@ fn marking_needs_an_agent_name() {
     };
     assert!(app.dispatch(command, "anonymous").is_err());
 }
+
+#[test]
+fn new_tags_get_hints_but_are_written() {
+    let mut counts = BTreeMap::new();
+    counts.insert("ai:agent-guide".to_owned(), 5);
+    counts.insert("ai:no-policy".to_owned(), 21);
+    counts.insert("issue:assigned".to_owned(), 30);
+    let tags = vec!["ai:agent-docs".to_owned(), "ai:no-policy".to_owned()];
+    let hints = tag_hints(&tags, &counts);
+    assert_eq!(hints.len(), 1, "only the unseen tag gets a hint");
+    assert_eq!(hints[0]["tag"], "ai:agent-docs");
+    assert_eq!(
+        hints[0]["similar"],
+        json!(["ai:agent-guide", "ai:no-policy"])
+    );
+
+    let mut store = store("hints");
+    let api = FakeApi::default();
+    store
+        .set_marks(
+            &["o/a".parse().unwrap()],
+            Status::Info,
+            "x",
+            &["ai:agent-guide".into()],
+            "a",
+            false,
+        )
+        .unwrap();
+    let out = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .dispatch(
+        Command::Mark {
+            targets: vec!["o/b".parse().unwrap()],
+            status: Status::Info,
+            note: "y".into(),
+            tags: vec!["ai:agent-docs".into()],
+        },
+        "b",
+    )
+    .unwrap();
+    assert_eq!(out["tags"], json!(["ai:agent-docs"]));
+    assert_eq!(out["new_tags"][0]["similar"][0], "ai:agent-guide");
+}

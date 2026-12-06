@@ -198,11 +198,15 @@ impl Store {
             let (repo, number) = columns(target);
             let previous = mark_in(&tx, target)?.filter(|m| m.agent != agent);
             if let Some(previous) = previous {
-                if claim_only {
+                if !previous.is_live(now) {
+                    // A claim left behind by an agent that stopped: anyone may take it.
+                    outcome.took_over_expired.push(previous);
+                } else if claim_only {
                     outcome.held_by_others.push(previous);
                     continue;
+                } else {
+                    outcome.replaced.push(previous);
                 }
-                outcome.replaced.push(previous);
             }
             tx.execute(
                 "INSERT INTO marks (repo, number, status, note, tags, agent, marked_at)
@@ -278,6 +282,24 @@ pub struct MarkOutcome {
     pub replaced: Vec<Mark>,
     /// Other agents' marks that stopped a claim (`claim_only`).
     pub held_by_others: Vec<Mark>,
+    /// Other agents' `wip` claims older than [`WIP_TTL_SECS`], taken over.
+    pub took_over_expired: Vec<Mark>,
+}
+
+/// How long a `wip` claim holds. An agent that crashes mid-read must not
+/// lock its targets forever; after this, anyone may claim them again.
+pub const WIP_TTL_SECS: i64 = 15 * 60;
+
+impl Mark {
+    /// `false` only for a `wip` claim older than [`WIP_TTL_SECS`].
+    pub fn is_live(&self, now: i64) -> bool {
+        self.status != Status::Wip || now - self.marked_at.timestamp() < WIP_TTL_SECS
+    }
+
+    /// Whether others should leave the target out of what they read next.
+    pub fn hides(&self, now: i64) -> bool {
+        self.status.hides() && self.is_live(now)
+    }
 }
 
 fn mark_in(conn: &Connection, target: &Target) -> Result<Option<Mark>> {
@@ -525,5 +547,49 @@ mod tests {
             assert_eq!(handle.join().unwrap().value, json!("v"));
         }
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn expired_wip_can_be_taken_over() {
+        let (mut store, _) = temp_store("expiry");
+        let fresh: Target = "o/r#1".parse().unwrap();
+        let stale: Target = "o/r#2".parse().unwrap();
+        store
+            .set_marks(
+                &[fresh.clone(), stale.clone()],
+                Status::Wip,
+                "",
+                &[],
+                "a",
+                true,
+            )
+            .unwrap();
+        // Age one claim past the TTL, as if agent a crashed long ago.
+        store
+            .conn
+            .execute(
+                "UPDATE marks SET marked_at = marked_at - ?1 WHERE number = 2",
+                [WIP_TTL_SECS + 1],
+            )
+            .unwrap();
+        let now = Utc::now().timestamp();
+        assert!(store.mark(&fresh).unwrap().unwrap().is_live(now));
+        assert!(!store.mark(&stale).unwrap().unwrap().hides(now));
+
+        let claim = store
+            .set_marks(
+                &[fresh.clone(), stale.clone()],
+                Status::Wip,
+                "",
+                &[],
+                "b",
+                true,
+            )
+            .unwrap();
+        assert_eq!(claim.marked.len(), 1);
+        assert_eq!(claim.marked[0].target, "o/r#2");
+        assert_eq!(claim.held_by_others[0].target, "o/r#1");
+        assert_eq!(claim.took_over_expired[0].agent, "a");
+        assert_eq!(store.mark(&stale).unwrap().unwrap().agent, "b");
     }
 }
