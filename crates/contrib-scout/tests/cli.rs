@@ -57,6 +57,7 @@ const COMMANDS: &[&[&str]] = &[
     &["issue", "mark"],
     &["issue", "unmark"],
     &["issue", "marks"],
+    &["issue", "inbox"],
     &["gate"],
     &["gate", "start"],
     &["gate", "pr"],

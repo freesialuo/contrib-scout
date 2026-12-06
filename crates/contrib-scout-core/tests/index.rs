@@ -139,6 +139,8 @@ fn first_sync_paginates_skips_prs_and_stores() {
         (1, 3, 3)
     );
     assert_eq!(report.unchanged, 0, "re-listed items are deduplicated");
+    assert_eq!(report.new_refs, [issue_ref(1), issue_ref(3)]);
+    assert!(!report.new_refs_truncated);
 
     let store = h.store.lock().unwrap();
     let row = store.issue(&issue_ref(3)).unwrap().unwrap().data;
@@ -232,6 +234,8 @@ fn incremental_sync_sends_since_with_overlap_and_upserts_changes() {
         (report.new_issues, report.updated, report.unchanged),
         (1, 2, 1)
     );
+    assert_eq!(report.new_refs, [issue_ref(7)], "only refs first seen");
+    assert!(!report.new_refs_truncated);
     assert!(report.has_changes());
 
     let store = h.store.lock().unwrap();
@@ -241,6 +245,30 @@ fn incremental_sync_sends_since_with_overlap_and_upserts_changes() {
     let state = store.sync_state(&repo()).unwrap();
     assert_eq!(state.last_full_at, Some(at(0, 0)));
     assert!(state.since.unwrap() > watermark);
+}
+
+#[test]
+fn new_refs_are_capped_and_flagged_truncated() {
+    let h = harness(10);
+    let items: Vec<Value> = (1..=101)
+        .map(|n| {
+            issue(
+                n,
+                at(1, 0) + TimeDelta::seconds(i64::try_from(n).unwrap()),
+                "open",
+                0,
+            )
+        })
+        .collect();
+    h.fixture.expect_get(FIRST, page(items, None));
+    let report = h.indexer.sync(&repo(), Freshness::Default).unwrap();
+    assert_eq!(report.new_issues, 101);
+    assert_eq!(report.new_refs.len(), 100);
+    assert_eq!(report.new_refs[0], issue_ref(1));
+    assert!(report.new_refs_truncated);
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["new_refs"][0], "o/r#1");
+    assert_eq!(json["new_refs_truncated"], true);
 }
 
 #[test]

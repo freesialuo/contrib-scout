@@ -28,12 +28,16 @@ Every command that touches a repository returns `meta.reminders`. Read them befo
 
 ## Workflow
 
-1. **Find candidates (cached).**
+1. **Triage the inbox, then pick from the shortlist (cached).**
    ```sh
-   contrib-scout --json --agent ID candidates --lang rust --limit 20      # local only, zero requests
+   contrib-scout --json --agent ID issue inbox --repo owner/repo          # local only, zero requests
+   ```
+   The marks are a shared notebook: `data.new` lists open indexed issues nobody has marked (or whose mark expired), `data.changed` marked issues that changed since they were marked (the old verdict and note are in `mark`). Read only those two lists, not the whole repository, and mark every one of them — `skip` with a reason or `shortlist` — in one batch with `issue mark --from FILE` (or one `issue mark` per issue, see step 3). `data.counts` says how many are already shortlisted or skipped; the inbox empties as agents mark. Then pick work from the pool:
+   ```sh
+   contrib-scout --json --agent ID candidates --triage shortlisted --limit 20   # local only, zero requests
    contrib-scout --json --agent ID discover --lang rust --label "good first issue" --limit 20
    ```
-   Prefer `candidates` first; use `discover` when the local index has too little. Shortlisted issues sort first and carry their note.
+   Every `candidates` entry carries `triage` (`new`, `changed`, `shortlisted`, or `skipped` with `--include-marked`); `--triage` (repeatable) filters on it. After a `sync`, each `data.repos[]` entry lists the issues it saw for the first time in `new_refs`. Use `discover` when the local index has too little. Shortlisted issues sort first and carry their note.
    - Always pass `--agent ID`: issues with a live claim held by another agent are hidden from `candidates` (the count is in `excluded_claimed`), and your own claims stay listed with `claim: {agent, lease_until, status, pr_url?}` (`status` is `active` or `submitted`). Do not use `--include-claimed` to take over another agent's issue.
    - Narrow `candidates` with `--repo owner/repo` (repeatable, any of), `--label L` (repeatable, the issue must have every label) and `--min-score N` (0-100). `discover` also takes `--topic T`; `--explain` prints the request plan and an estimated request count without fetching anything. Repositories a run dropped, with the reason, are in `data.excluded`.
 
@@ -122,6 +126,7 @@ All are local and send no requests unless noted.
 
 - `repo show owner/repo [--fresh]` — metadata, activity and the policy mark of one repository (may send requests).
 - `policy show <owner/repo|org>` — the current mark and its history. `policy list [--stance S]... [--due]` — every stored mark; `policy due` — marks whose review is due. Both return the same per-mark object (the mark plus `kind` and `review_due`). `policy unset <target>` — remove a mark you can show is wrong.
+- `issue inbox [--repo R]... [--limit N]` — untriaged (`new`) and changed-since-marked (`changed`) issues, with `counts`.
 - `issue marks [--verdict V] [--repo R]` — list issue marks. `issue mark ... --until <DATE|DURATION>` — let a mark expire (for example `--until 30d`).
 - `claim list [--all] [--status active|submitted|released|expired]` — your claims (`--all`: every agent's). Without `--status` it lists live claims (active and submitted).
 - `gate log ['owner/repo#123'] [--limit N] [--full]` — past gate decisions, newest first; `--full` adds the stored report.

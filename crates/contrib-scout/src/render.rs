@@ -15,7 +15,9 @@
 //!   the same shape as `--json`, so it parses with the same type, it is the
 //!   only envelope whose `data` holds the records key, and an empty list
 //!   still yields one envelope. Putting the records back into its array
-//!   rebuilds the `--json` data exactly.
+//!   rebuilds the `--json` data exactly. A report with further record arrays
+//!   ([`Report::also_records`], e.g. `issue inbox`'s `new` then `changed`)
+//!   writes each array's records in turn and empties all of them in the summary.
 //! - Anything else (a single object): one envelope, as with `--json`.
 //!
 //! `--json` always writes exactly one envelope with the whole `data`.
@@ -64,6 +66,8 @@ pub struct Report {
     /// the output records (see the module docs). `None` for top-level arrays
     /// (always split) and single objects.
     pub records: Option<&'static str>,
+    /// `--ndjson` only: more record arrays, split after `records`.
+    pub also_records: Vec<&'static str>,
 }
 
 impl Report {
@@ -75,6 +79,7 @@ impl Report {
             human: Vec::new(),
             exit: Exit::Ok,
             records: None,
+            also_records: Vec::new(),
         }
     }
 
@@ -88,6 +93,12 @@ impl Report {
         self.records = Some(key);
         self
     }
+
+    /// Names another record array, split after the [`Report::records`] one.
+    pub fn also_records(mut self, key: &'static str) -> Self {
+        self.also_records.push(key);
+        self
+    }
 }
 
 /// The `data` of each `--ndjson` envelope, in order (see the module docs).
@@ -95,27 +106,36 @@ impl Report {
 pub fn ndjson_data(report: &Report) -> Vec<Cow<'_, Value>> {
     match &report.data {
         Value::Array(records) if !records.is_empty() => records.iter().map(Cow::Borrowed).collect(),
-        Value::Object(map) => match report.records.and_then(|key| Some((key, map.get(key)?))) {
-            Some((key, Value::Array(records))) => {
-                let summary: Map<String, Value> = map
-                    .iter()
-                    .map(|(name, value)| {
-                        let value = if name == key {
-                            Value::Array(Vec::new())
-                        } else {
-                            value.clone()
-                        };
-                        (name.clone(), value)
-                    })
-                    .collect();
-                records
-                    .iter()
-                    .map(Cow::Borrowed)
-                    .chain(std::iter::once(Cow::Owned(Value::Object(summary))))
-                    .collect()
+        Value::Object(map) => {
+            let arrays: Vec<(&str, &Vec<Value>)> = report
+                .records
+                .iter()
+                .chain(&report.also_records)
+                .filter_map(|key| match map.get(*key) {
+                    Some(Value::Array(records)) => Some((*key, records)),
+                    _ => None,
+                })
+                .collect();
+            if arrays.is_empty() {
+                return vec![Cow::Borrowed(&report.data)];
             }
-            _ => vec![Cow::Borrowed(&report.data)],
-        },
+            let summary: Map<String, Value> = map
+                .iter()
+                .map(|(name, value)| {
+                    let value = if arrays.iter().any(|(key, _)| name == key) {
+                        Value::Array(Vec::new())
+                    } else {
+                        value.clone()
+                    };
+                    (name.clone(), value)
+                })
+                .collect();
+            arrays
+                .iter()
+                .flat_map(|(_, records)| records.iter().map(Cow::Borrowed))
+                .chain(std::iter::once(Cow::Owned(Value::Object(summary))))
+                .collect()
+        }
         _ => vec![Cow::Borrowed(&report.data)],
     }
 }

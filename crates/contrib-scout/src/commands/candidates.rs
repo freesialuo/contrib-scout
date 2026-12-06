@@ -6,7 +6,7 @@ use crate::render::Report;
 use anyhow::Result;
 use chrono::SecondsFormat;
 use clap::Args;
-use contrib_scout_core::discover::{Candidate, CandidateQuery, Discovery, Pipeline};
+use contrib_scout_core::discover::{Candidate, CandidateQuery, Discovery, Pipeline, Triage};
 use contrib_scout_core::models::ClaimStatus;
 use contrib_scout_core::RepoName;
 use serde_json::json;
@@ -25,6 +25,10 @@ pub struct CandidatesArgs {
     /// Only issues with this label, case-insensitive (repeatable; the issue must have all of them).
     #[arg(long = "label", value_name = "L", value_parser = parse_label)]
     pub labels: Vec<String>,
+    /// Only issues with this triage (repeatable): new (no live issue mark),
+    /// changed (marked, changed since), shortlisted, or skipped (with --include-marked).
+    #[arg(long = "triage", value_name = "T")]
+    pub triage: Vec<Triage>,
     /// Maximum issues to return.
     #[arg(long, value_name = "N", default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=1000))]
     pub limit: u32,
@@ -91,6 +95,7 @@ pub fn run(ctx: &mut Context<'_>, args: &CandidatesArgs) -> Result<Report> {
         include_claimed: args.include_claimed,
         repos: args.repos.clone(),
         labels: args.labels.clone(),
+        triage: args.triage.clone(),
     })?;
 
     let mut human: Vec<String> = result.candidates.iter().map(line).collect();

@@ -110,6 +110,9 @@ pub enum SyncSkip {
     Locked,
 }
 
+/// The most `new_refs` one [`SyncReport`] lists.
+pub const NEW_REFS_CAP: usize = 100;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncReport {
     pub repo: RepoName,
@@ -117,6 +120,12 @@ pub struct SyncReport {
     pub updated: u32,
     /// Issues seen for the first time — with `updated`, drives exit code 10.
     pub new_issues: u32,
+    /// The refs counted in `new_issues`, in listing order, at most
+    /// [`NEW_REFS_CAP`]; `new_refs_truncated` is set when more were seen.
+    #[serde(default)]
+    pub new_refs: Vec<IssueRef>,
+    #[serde(default)]
+    pub new_refs_truncated: bool,
     /// Issues listed again with nothing new (overlap window).
     #[serde(default)]
     pub unchanged: u32,
@@ -152,6 +161,8 @@ impl SyncReport {
             repo: repo.clone(),
             updated: 0,
             new_issues: 0,
+            new_refs: Vec::new(),
+            new_refs_truncated: false,
             unchanged: 0,
             skipped_prs: 0,
             since: None,
@@ -631,6 +642,13 @@ impl GitHubIndexer {
                 stats
             };
             report.new_issues += stats.new;
+            for issue in stats.new_refs {
+                if report.new_refs.len() < NEW_REFS_CAP {
+                    report.new_refs.push(issue);
+                } else {
+                    report.new_refs_truncated = true;
+                }
+            }
             report.updated += stats.new + stats.changed;
             report.unchanged += stats.unchanged;
             if next.is_none() {

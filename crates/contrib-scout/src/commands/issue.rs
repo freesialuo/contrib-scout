@@ -1,11 +1,13 @@
 //! `issue show|mark|unmark|marks` (§5b, §10). Step 5 owns this file.
 
+use super::discover::{candidate_line, copy_metrics};
 use super::Context;
 use crate::render::Report;
 use anyhow::Result;
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use clap::Subcommand;
 use contrib_scout_core::config::parse_duration;
+use contrib_scout_core::discover::{InboxQuery, Pipeline};
 use contrib_scout_core::error::LineError;
 use contrib_scout_core::index::GitHubIndexer;
 use contrib_scout_core::issue_marks::{
@@ -84,6 +86,16 @@ pub enum IssueCommand {
         #[arg(long)]
         changed: bool,
     },
+    /// What nobody has triaged yet (open indexed issues with no live mark) and
+    /// marked issues that changed since; local only, zero requests.
+    Inbox {
+        /// Only this repository (repeatable).
+        #[arg(long = "repo", value_name = "OWNER/REPO")]
+        repos: Vec<RepoName>,
+        /// Maximum issues listed in each of new and changed (counts are not capped).
+        #[arg(long, value_name = "N", default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=1000))]
+        limit: u32,
+    },
 }
 
 pub fn run(ctx: &mut Context<'_>, command: &IssueCommand) -> Result<Report> {
@@ -124,6 +136,7 @@ pub fn run(ctx: &mut Context<'_>, command: &IssueCommand) -> Result<Report> {
             active,
             changed,
         } => marks(ctx, *verdict, repo.as_ref(), *active, *changed),
+        IssueCommand::Inbox { repos, limit } => inbox(ctx, repos, *limit),
     }
 }
 
@@ -646,6 +659,64 @@ fn marks(
     } else {
         statuses.iter().map(mark_line).collect()
     };
+    Ok(report)
+}
+
+fn inbox(ctx: &mut Context<'_>, repos: &[RepoName], limit: u32) -> Result<Report> {
+    let services = ctx.services()?;
+    let pipeline = Pipeline::new(
+        services.gateway.clone(),
+        services.store.clone(),
+        services.config.clone(),
+    );
+    let result = pipeline.inbox(&InboxQuery {
+        repos: repos.to_vec(),
+        limit,
+        agent: ctx.cli.agent.clone(),
+    })?;
+
+    let counts = result.counts;
+    let mut human = vec![format!("New (not triaged): {}", counts.new)];
+    human.extend(result.new.iter().map(candidate_line));
+    if (counts.new as usize) > result.new.len() {
+        human.push(format!(
+            "  ... {} more (raise --limit)",
+            counts.new as usize - result.new.len()
+        ));
+    }
+    human.push(format!("Changed since marked: {}", counts.changed));
+    human.extend(result.changed.iter().map(candidate_line));
+    if (counts.changed as usize) > result.changed.len() {
+        human.push(format!(
+            "  ... {} more (raise --limit)",
+            counts.changed as usize - result.changed.len()
+        ));
+    }
+    human.push(format!(
+        "Already triaged: {} shortlisted, {} skipped",
+        counts.shortlisted, counts.skipped
+    ));
+    for (n, what) in [
+        (result.excluded_assigned, "assigned issues"),
+        (result.excluded_marked, "issues in repositories marked Bans"),
+        (
+            result.excluded_forbidden_label,
+            "issues with labels the policy mark forbids for AI",
+        ),
+        (result.excluded_claimed, "issues claimed by other agents"),
+    ] {
+        if n > 0 {
+            human.push(format!("Excluded {n} {what}"));
+        }
+    }
+    let mut report = Report::new(json!(result))
+        .human(human)
+        .records("new")
+        .also_records("changed");
+    for reminder in result.reminders {
+        report.meta.remind(reminder);
+    }
+    copy_metrics(&mut report, &services);
     Ok(report)
 }
 

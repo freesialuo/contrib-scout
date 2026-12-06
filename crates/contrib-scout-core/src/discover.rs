@@ -42,6 +42,14 @@
 //! commands count them in `excluded_assigned`, ahead of every other issue
 //! exclusion, once the pull-request, label, archived/fork and language filters
 //! have passed.
+//!
+//! # Triage (LI-018)
+//! Every candidate carries a [`Triage`] fact derived from its live issue mark
+//! (no judgement): `new` (no live mark: none, or expired), `changed` (a live
+//! mark with `changed_since_mark`), `shortlisted` or `skipped` (a live mark,
+//! unchanged). [`Pipeline::inbox`] lists the `new` and `changed` issues that
+//! pass the `candidates` exclusions (assigned, `Bans`, forbidden label, claimed
+//! by another agent), and counts the rest; zero requests.
 
 use crate::config::Config;
 use crate::error::{Result, ScoutError};
@@ -49,8 +57,8 @@ use crate::freshness::Freshness;
 use crate::gateway::Gateway;
 use crate::index::{GitHubIndexer, IssueIndexer};
 use crate::models::{
-    normalize_label, AgentId, Claim, ClaimStatus, IssueRow, PolicyMark, Reminder, RepoActivity,
-    RepoName, RepoProfile, Stance,
+    normalize_label, AgentId, Claim, ClaimStatus, IssueRow, ParseError, PolicyMark, Reminder,
+    RepoActivity, RepoName, RepoProfile, Stance,
 };
 use crate::policy::reminders::reminder_for;
 use crate::profile::{GitHubProfiler, RepoProfiler};
@@ -165,6 +173,52 @@ pub struct CandidateClaim {
     pub pr_url: Option<String>,
 }
 
+/// Where an issue stands in the shared notebook, from its live issue mark only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Triage {
+    /// No live issue mark (none, or expired): nobody has triaged it.
+    New,
+    /// A live mark (either verdict) whose issue changed since it was marked.
+    Changed,
+    /// A live, unchanged `shortlist` mark.
+    Shortlisted,
+    /// A live, unchanged `skip` mark (listed by `candidates` only with `include_marked`).
+    Skipped,
+}
+
+impl Triage {
+    pub const KNOWN: &'static [&'static str] = &["new", "changed", "shortlisted", "skipped"];
+
+    /// The triage of an issue whose live issue mark (if any) is `mark`.
+    pub fn of(mark: Option<&CandidateMark>) -> Self {
+        match mark {
+            None => Self::New,
+            Some(mark) if mark.changed_since_mark => Self::Changed,
+            Some(mark) if mark.is_shortlist() => Self::Shortlisted,
+            Some(_) => Self::Skipped,
+        }
+    }
+}
+
+impl std::str::FromStr for Triage {
+    type Err = ParseError;
+
+    fn from_str(input: &str) -> std::result::Result<Self, Self::Err> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "new" => Ok(Self::New),
+            "changed" => Ok(Self::Changed),
+            "shortlisted" => Ok(Self::Shortlisted),
+            "skipped" => Ok(Self::Skipped),
+            _ => Err(ParseError {
+                what: "triage",
+                input: input.to_owned(),
+                reason: format!("expected one of {}", Self::KNOWN.join(", ")),
+            }),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Candidate {
     pub issue: IssueRow,
@@ -181,6 +235,9 @@ pub struct Candidate {
     /// mark forbids for AI work; only listed with `include_marked`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forbidden_label: Option<String>,
+    /// [`Triage::of`] the issue's live mark (additive, LI-018).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage: Option<Triage>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -266,6 +323,9 @@ pub struct CandidateQuery {
     /// The issue must carry every one of these labels (case-insensitive).
     #[serde(default)]
     pub labels: Vec<String>,
+    /// Only issues with one of these triages; empty means all.
+    #[serde(default)]
+    pub triage: Vec<Triage>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -289,6 +349,49 @@ pub struct CandidatesReport {
     #[serde(default)]
     pub excluded_claimed: u32,
     /// One reminder per repository in the output or excluded by a mark.
+    #[serde(default)]
+    pub reminders: Vec<Reminder>,
+}
+
+/// `issue inbox` arguments; local data only, zero requests.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxQuery {
+    /// Only these repositories (case-insensitive); empty means all.
+    #[serde(default)]
+    pub repos: Vec<RepoName>,
+    /// Maximum entries in each of `new` and `changed` (counts are not capped).
+    pub limit: u32,
+    /// The calling agent, as in [`CandidateQuery::agent`].
+    #[serde(default)]
+    pub agent: Option<AgentId>,
+}
+
+/// How many in-scope issues have each triage (before `limit`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxCounts {
+    pub new: u32,
+    pub changed: u32,
+    pub shortlisted: u32,
+    pub skipped: u32,
+}
+
+/// `issue inbox`: what nobody has triaged yet, and what changed since it was.
+/// Every open indexed issue in scope that passes the pull-request and
+/// archived/fork filters lands in exactly one of `counts` or `excluded_*`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InboxReport {
+    /// `triage: new`, newest `created_at` first.
+    pub new: Vec<Candidate>,
+    /// `triage: changed`, with the old mark in `mark`; newest `updated_at` first.
+    pub changed: Vec<Candidate>,
+    pub counts: InboxCounts,
+    /// The `candidates` exclusions, checked in the same order and before the
+    /// triage, so an excluded issue is in no count.
+    pub excluded_assigned: u32,
+    pub excluded_marked: u32,
+    pub excluded_forbidden_label: u32,
+    pub excluded_claimed: u32,
+    /// One reminder per repository listed or excluded by a policy mark.
     #[serde(default)]
     pub reminders: Vec<Reminder>,
 }
@@ -588,6 +691,7 @@ fn make_candidate(
         issue: row,
         score: ((repo_points + issue_points) * 10.0).round() / 10.0,
         reasons,
+        triage: Some(Triage::of(mark.as_ref())),
         mark,
         claim: None,
         forbidden_label: None,
@@ -658,6 +762,175 @@ impl Pipeline {
             .map(|(repo, mark)| (repo.key(), mark))
             .collect())
     }
+
+    /// Everything `candidates` and `inbox` read, from the local store only.
+    fn local_view(
+        &self,
+        repos: &[RepoName],
+        caller: Option<&AgentId>,
+        now: DateTime<Utc>,
+    ) -> Result<LocalView> {
+        let store = lock(&self.store);
+        let rows = store.open_issues(repos)?;
+        let issue_marks: HashMap<String, StoredIssueMark> = store
+            .active_issue_marks(now)?
+            .into_iter()
+            .map(|m| (m.issue.to_string().to_ascii_lowercase(), m))
+            .collect();
+        // Same "live" definition as the claim store and `gate start`:
+        // status active or submitted, and `lease_until > now`. Should one issue ever carry
+        // several, a claim held by someone else wins (it is the one that hides).
+        let mut claims: HashMap<String, Claim> = HashMap::new();
+        for claim in store.claims(None, now)? {
+            let key = claim.issue.to_string().to_ascii_lowercase();
+            let other = caller != Some(&claim.agent);
+            match claims.get(&key) {
+                Some(kept) if !other || caller != Some(&kept.agent) => {}
+                _ => {
+                    claims.insert(key, claim);
+                }
+            }
+        }
+        let mut repos: BTreeMap<String, RepoName> = BTreeMap::new();
+        for indexed in &rows {
+            let repo = &indexed.row.issue.repo;
+            repos.entry(repo.key()).or_insert_with(|| repo.clone());
+        }
+        let repo_list: Vec<RepoName> = repos.values().cloned().collect();
+        let marks: HashMap<String, PolicyMark> = store
+            .effective_marks(&repo_list)?
+            .into_iter()
+            .map(|(repo, mark)| (repo.key(), mark))
+            .collect();
+        let mut profiles: HashMap<String, RepoProfile> = HashMap::new();
+        for repo in &repo_list {
+            if let Some((cached, _)) = store.repo(repo)? {
+                let mut profile = cached.data;
+                profile.activity = store.activity(repo)?;
+                profiles.insert(repo.key(), profile);
+            }
+        }
+        Ok(LocalView {
+            rows,
+            issue_marks,
+            claims,
+            marks,
+            profiles,
+        })
+    }
+
+    /// `issue inbox` (LI-018): the open indexed issues nobody has triaged
+    /// (`new`) and the marked ones that changed since (`changed`), after the
+    /// `candidates` exclusions; local data only, zero requests.
+    pub fn inbox(&self, query: &InboxQuery) -> Result<InboxReport> {
+        let now = Utc::now();
+        let caller = query.agent.as_ref();
+        let LocalView {
+            rows,
+            issue_marks,
+            claims,
+            marks,
+            profiles,
+        } = self.local_view(&query.repos, caller, now)?;
+        let mut report = InboxReport {
+            new: Vec::new(),
+            changed: Vec::new(),
+            counts: InboxCounts::default(),
+            excluded_assigned: 0,
+            excluded_marked: 0,
+            excluded_forbidden_label: 0,
+            excluded_claimed: 0,
+            reminders: Vec::new(),
+        };
+        let mut remind: BTreeMap<String, RepoName> = BTreeMap::new();
+        for indexed in rows {
+            if indexed.is_pull_request {
+                continue;
+            }
+            let repo = indexed.row.issue.repo.clone();
+            let profile = profiles.get(&repo.key());
+            if profile.is_some_and(|p| p.archived || p.fork) {
+                continue;
+            }
+            if !indexed.row.assignees.is_empty() {
+                report.excluded_assigned += 1;
+                continue;
+            }
+            let policy = marks.get(&repo.key());
+            if is_bans(policy) {
+                report.excluded_marked += 1;
+                remind.insert(repo.key(), repo);
+                continue;
+            }
+            if forbidden_label(&indexed.row, policy).is_some() {
+                report.excluded_forbidden_label += 1;
+                remind.insert(repo.key(), repo);
+                continue;
+            }
+            let key = indexed.row.issue.to_string().to_ascii_lowercase();
+            let claim = claims.get(&key);
+            if claim.is_some_and(|claim| caller != Some(&claim.agent)) {
+                report.excluded_claimed += 1;
+                continue;
+            }
+            let mut candidate = make_candidate(indexed.row, profile, issue_marks.get(&key), now);
+            candidate.claim = claim.map(|claim| CandidateClaim {
+                agent: claim.agent.clone(),
+                lease_until: claim.lease_until,
+                status: claim.status.clone(),
+                pr_url: claim.pr_url.clone(),
+            });
+            match candidate.triage {
+                Some(Triage::New) => {
+                    report.counts.new += 1;
+                    report.new.push(candidate);
+                }
+                Some(Triage::Changed) => {
+                    report.counts.changed += 1;
+                    report.changed.push(candidate);
+                }
+                Some(Triage::Shortlisted) => report.counts.shortlisted += 1,
+                Some(Triage::Skipped) | None => report.counts.skipped += 1,
+            }
+        }
+        report.new.sort_by(|a, b| {
+            b.issue
+                .created_at
+                .cmp(&a.issue.created_at)
+                .then(a.issue.issue.cmp(&b.issue.issue))
+        });
+        report.changed.sort_by(|a, b| {
+            b.issue
+                .updated_at
+                .cmp(&a.issue.updated_at)
+                .then(a.issue.issue.cmp(&b.issue.issue))
+        });
+        let limit = usize::try_from(query.limit.max(1)).unwrap_or(usize::MAX);
+        report.new.truncate(limit);
+        report.changed.truncate(limit);
+        for candidate in report.new.iter().chain(&report.changed) {
+            let repo = &candidate.issue.issue.repo;
+            remind.insert(repo.key(), repo.clone());
+        }
+        report.reminders = remind
+            .values()
+            .map(|repo| reminder_for(repo, marks.get(&repo.key()), now))
+            .collect();
+        Ok(report)
+    }
+}
+
+/// The local data `candidates` and `inbox` filter, read in one store lock.
+struct LocalView {
+    rows: Vec<crate::store::repos::IndexedIssue>,
+    /// Live issue marks by lower-cased issue ref.
+    issue_marks: HashMap<String, StoredIssueMark>,
+    /// Live claims by lower-cased issue ref (another agent's wins).
+    claims: HashMap<String, Claim>,
+    /// Effective policy marks by repository key.
+    marks: HashMap<String, PolicyMark>,
+    /// Cached profiles (with activity) by repository key.
+    profiles: HashMap<String, RepoProfile>,
 }
 
 /// Mutable state of one discover run.
@@ -1031,48 +1304,14 @@ impl Discovery for Pipeline {
 
     fn candidates(&self, query: &CandidateQuery) -> Result<CandidatesReport> {
         let now = Utc::now();
-        let store = lock(&self.store);
-        let rows = store.open_issues(&query.repos)?;
-        let issue_marks: HashMap<String, StoredIssueMark> = store
-            .active_issue_marks(now)?
-            .into_iter()
-            .map(|m| (m.issue.to_string().to_ascii_lowercase(), m))
-            .collect();
-        // Same "live" definition as the claim store and `gate start`:
-        // status active or submitted, and `lease_until > now`. Should one issue ever carry
-        // several, a claim held by someone else wins (it is the one that hides).
         let caller = query.agent.as_ref();
-        let mut claims: HashMap<String, Claim> = HashMap::new();
-        for claim in store.claims(None, now)? {
-            let key = claim.issue.to_string().to_ascii_lowercase();
-            let other = caller != Some(&claim.agent);
-            match claims.get(&key) {
-                Some(kept) if !other || caller != Some(&kept.agent) => {}
-                _ => {
-                    claims.insert(key, claim);
-                }
-            }
-        }
-        let mut repos: BTreeMap<String, RepoName> = BTreeMap::new();
-        for indexed in &rows {
-            let repo = &indexed.row.issue.repo;
-            repos.entry(repo.key()).or_insert_with(|| repo.clone());
-        }
-        let repo_list: Vec<RepoName> = repos.values().cloned().collect();
-        let marks: HashMap<String, PolicyMark> = store
-            .effective_marks(&repo_list)?
-            .into_iter()
-            .map(|(repo, mark)| (repo.key(), mark))
-            .collect();
-        let mut profiles: HashMap<String, RepoProfile> = HashMap::new();
-        for repo in &repo_list {
-            if let Some((cached, _)) = store.repo(repo)? {
-                let mut profile = cached.data;
-                profile.activity = store.activity(repo)?;
-                profiles.insert(repo.key(), profile);
-            }
-        }
-        drop(store);
+        let LocalView {
+            rows,
+            issue_marks,
+            claims,
+            marks,
+            profiles,
+        } = self.local_view(&query.repos, caller, now)?;
 
         let mut report = CandidatesReport {
             candidates: Vec::new(),
@@ -1124,6 +1363,13 @@ impl Discovery for Pipeline {
             }
             let claim = claims.get(&indexed.row.issue.to_string().to_ascii_lowercase());
             let mut candidate = make_candidate(indexed.row, profile, mark, now);
+            if !query.triage.is_empty()
+                && !candidate
+                    .triage
+                    .is_some_and(|triage| query.triage.contains(&triage))
+            {
+                continue;
+            }
             candidate.forbidden_label = forbidden;
             let shortlisted = candidate
                 .mark

@@ -54,10 +54,13 @@ pub struct IssueFilter {
 }
 
 /// What [`Store::save_issues`] did.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaveStats {
     /// Rows that did not exist before.
     pub new: u32,
+    /// The refs of the `new` rows, in input order.
+    #[serde(default)]
+    pub new_refs: Vec<IssueRef>,
     /// Existing rows whose index fields changed.
     pub changed: u32,
     /// Rows already up to date, or older than the stored copy (not written).
@@ -217,7 +220,10 @@ impl Store {
                     }
                     Some(old) if same_index_fields(old, row) => stats.unchanged += 1,
                     Some(_) => stats.changed += 1,
-                    None => stats.new += 1,
+                    None => {
+                        stats.new += 1;
+                        stats.new_refs.push(row.issue.clone());
+                    }
                 }
                 upsert.execute(params![
                     repo,
