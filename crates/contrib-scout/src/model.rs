@@ -66,8 +66,20 @@ fn strip_url(input: &str) -> &str {
         .unwrap_or(input);
     let input = strip_prefix_ci(input, "www.").unwrap_or(input);
     let input = match strip_prefix_ci(input, "github.com/") {
-        // In a URL, `#` starts a fragment (`#issuecomment-1`, `#readme`).
-        Some(path) => path.split(['?', '#']).next().unwrap_or_default(),
+        // In a URL, `#` starts a fragment (`#issuecomment-1`, `#readme`),
+        // except the `owner/repo#12` shorthand behind the host.
+        Some(path) => {
+            let (base, rest) = path.split_at(path.find(['?', '#']).unwrap_or(path.len()));
+            let issue = rest
+                .strip_prefix('#')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                && base.trim_end_matches('/').matches('/').count() == 1;
+            if issue {
+                path
+            } else {
+                base
+            }
+        }
         None => input,
     };
     input.trim_end_matches('/')
@@ -221,6 +233,8 @@ mod tests {
             ("www.github.com/o/r", "o/r"),
             ("http://www.github.com/o/r/", "o/r"),
             ("github.com/o/r/issues/5", "o/r#5"),
+            ("github.com/o/r#12", "o/r#12"),
+            ("https://github.com/o/r#12", "o/r#12"),
             (" o/r#5 ", "o/r#5"),
         ] {
             let target: Target = pasted.parse().unwrap();
