@@ -96,7 +96,8 @@ enum Command {
         #[arg(long = "tag")]
         tags: Vec<String>,
     },
-    /// Remove marks.
+    /// Remove marks. Another agent's live `wip` claim stays (listed under
+    /// `held_by_others`) until it expires.
     Unmark {
         #[arg(required = true)]
         targets: Vec<Target>,
@@ -319,7 +320,16 @@ impl App<'_> {
                 }
                 Ok(out)
             }
-            Command::Unmark { targets } => Ok(json!({ "unmarked": self.store.unmark(&targets)? })),
+            Command::Unmark { targets } => {
+                let outcome = self.store.unmark(&targets, agent)?;
+                let unmarked: Vec<&str> =
+                    outcome.removed.iter().map(|m| m.target.as_str()).collect();
+                Ok(json!({
+                    "unmarked": unmarked,
+                    "removed": outcome.removed,
+                    "held_by_others": outcome.held_by_others,
+                }))
+            }
             Command::Marks {
                 targets,
                 repo,

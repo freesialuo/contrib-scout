@@ -288,22 +288,35 @@ impl Store {
         Ok(outcome)
     }
 
-    /// Removes the marks on `targets`; returns the ones that existed.
-    pub fn unmark(&mut self, targets: &[Target]) -> Result<Vec<String>> {
-        let tx = self.conn.transaction()?;
-        let mut removed = Vec::new();
+    /// Removes the marks on `targets`, except another agent's live claim (a
+    /// claim belongs to its holder until it expires; with no `agent`, every
+    /// live claim is another's). Checked and deleted under one write lock.
+    pub fn unmark(&mut self, targets: &[Target], agent: &str) -> Result<UnmarkOutcome> {
+        let now = Utc::now().timestamp();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut outcome = UnmarkOutcome::default();
         for target in targets {
+            let Some(previous) = mark_in(&tx, target)? else {
+                continue;
+            };
+            let others_claim = previous.status == Status::Wip
+                && previous.is_live(now)
+                && (agent.is_empty() || previous.agent != agent);
+            if others_claim {
+                outcome.held_by_others.push(previous);
+                continue;
+            }
             let (repo, number) = columns(target);
-            if tx.execute(
+            tx.execute(
                 "DELETE FROM marks WHERE repo = ?1 AND number = ?2",
                 params![repo, number],
-            )? > 0
-            {
-                removed.push(target.to_string());
-            }
+            )?;
+            outcome.removed.push(previous);
         }
         tx.commit()?;
-        Ok(removed)
+        Ok(outcome)
     }
 
     pub fn mark(&self, target: &Target) -> Result<Option<Mark>> {
@@ -345,6 +358,15 @@ pub struct MarkOutcome {
     pub already_marked_by_you: Vec<Mark>,
     /// Other agents' `wip` claims older than [`WIP_TTL_SECS`], taken over.
     pub took_over_expired: Vec<Mark>,
+}
+
+/// What [`Store::unmark`] did.
+#[derive(Debug, Default, Serialize)]
+pub struct UnmarkOutcome {
+    /// Marks deleted.
+    pub removed: Vec<Mark>,
+    /// Other agents' live `wip` claims, left in place.
+    pub held_by_others: Vec<Mark>,
 }
 
 /// How long a `wip` claim holds. An agent that crashes mid-read must not
@@ -624,9 +646,15 @@ mod tests {
             )
             .unwrap();
         assert_eq!(over.replaced[0].agent, "z");
+        // Another agent's final mark may be removed; it is reported.
+        let removed = store.unmark(&[issue.clone(), issue.clone()], "").unwrap();
+        assert_eq!(removed.removed.len(), 1);
         assert_eq!(
-            store.unmark(&[issue.clone(), issue.clone()]).unwrap(),
-            ["a/b#7"]
+            (
+                removed.removed[0].agent.as_str(),
+                removed.removed[0].note.as_str()
+            ),
+            ("w", "taken")
         );
         assert!(store.mark(&issue).unwrap().is_none());
     }
@@ -714,6 +742,36 @@ mod tests {
         drop(store);
         // Opening again changes nothing.
         assert!(Store::open(&path).is_ok());
+    }
+
+    #[test]
+    fn stale_unmark_keeps_the_new_holders_claim() {
+        let (mut store, _) = temp_store("stale-unmark");
+        let issue: Target = "o/r#1".parse().unwrap();
+        let one = std::slice::from_ref(&issue);
+        store
+            .set_marks(one, Status::Wip, "", &[], "a", true)
+            .unwrap();
+        store
+            .conn
+            .execute("UPDATE marks SET marked_at = marked_at - 901", [])
+            .unwrap();
+        let taken = store
+            .set_marks(one, Status::Wip, "", &[], "b", true)
+            .unwrap();
+        assert_eq!(taken.took_over_expired[0].agent, "a");
+        // Agent a cleans up its (lost) claim: b's live claim stays.
+        let out = store.unmark(one, "a").unwrap();
+        assert!(out.removed.is_empty());
+        assert_eq!(out.held_by_others[0].agent, "b");
+        assert!(store.unmark(one, "").unwrap().removed.is_empty(), "no name");
+        let third = store
+            .set_marks(one, Status::Wip, "", &[], "c", true)
+            .unwrap();
+        assert!(third.marked.is_empty(), "still b's");
+        // The holder removes its own claim.
+        assert_eq!(store.unmark(one, "b").unwrap().removed[0].agent, "b");
+        assert!(store.mark(&issue).unwrap().is_none());
     }
 
     #[test]
