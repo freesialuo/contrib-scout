@@ -461,6 +461,334 @@ pub fn issue(api: &dyn Api, repo: &Repo, number: u64) -> Result<Value> {
     Ok(out)
 }
 
+#[cfg(test)]
+mod issue_tests {
+    use super::*;
+    use crate::gh::{split_graphql, GraphqlError};
+    use anyhow::anyhow;
+    use std::cell::RefCell;
+
+    /// GitHub as canned answers, one per call in order: a REST body, or a
+    /// GraphQL body split as `gh` would; `Err` fails the call itself.
+    struct Fake(RefCell<Vec<Result<Value>>>);
+
+    impl Fake {
+        fn new(answers: impl IntoIterator<Item = Value>) -> Self {
+            Self(RefCell::new(answers.into_iter().map(Ok).collect()))
+        }
+        fn next(&self) -> Result<Value> {
+            let mut answers = self.0.borrow_mut();
+            assert!(!answers.is_empty(), "called once too often");
+            answers.remove(0)
+        }
+        fn left(&self) -> usize {
+            self.0.borrow().len()
+        }
+    }
+
+    impl Api for Fake {
+        fn rest_get(&self, _path: &str, _params: &[(&str, String)]) -> Result<Value> {
+            self.next()
+        }
+        fn graphql(&self, _query: &str, _vars: &Value) -> Result<(Value, Vec<GraphqlError>)> {
+            split_graphql(self.next()?)
+        }
+    }
+
+    fn repo() -> Repo {
+        "o/r".parse().unwrap()
+    }
+
+    fn comment(login: &str, association: &str) -> Value {
+        let typename = if login.ends_with("[bot]") {
+            "Bot"
+        } else {
+            "User"
+        };
+        json!({
+            "author": {"login": login, "__typename": typename},
+            "authorAssociation": association,
+            "createdAt": "2024-01-01T00:00:00Z", "body": "text",
+        })
+    }
+
+    fn pr(number: u64, repo: &str, state: &str) -> Value {
+        json!({
+            "__typename": "PullRequest",
+            "number": number, "url": format!("https://github.com/{repo}/pull/{number}"),
+            "state": state, "isDraft": false, "author": {"login": "dev"},
+            "repository": {"nameWithOwner": repo},
+        })
+    }
+
+    fn node(number: u64) -> Value {
+        json!({
+            "number": number, "title": format!("issue {number}"), "url": "u",
+            "createdAt": "2024-01-01T00:00:00Z", "updatedAt": "2024-01-02T00:00:00Z",
+            "author": {"login": "filer"}, "authorAssociation": "MEMBER",
+            "labels": {"nodes": []},
+            "assignees": {"totalCount": 0, "nodes": []},
+            "comments": {"totalCount": 0},
+            "closedByPullRequestsReferences": {"totalCount": 0, "nodes": []},
+            "recentComments": {"nodes": []},
+            "bodyText": "body",
+        })
+    }
+
+    fn page(nodes: Vec<Value>, total: u64, next: Option<&str>) -> Value {
+        json!({"data": {"repository": {
+            "nameWithOwner": "o/r", "isArchived": false, "hasIssuesEnabled": true,
+            "issues": {
+                "totalCount": total,
+                "pageInfo": {"hasNextPage": next.is_some(), "endCursor": next},
+                "nodes": nodes,
+            },
+        }}})
+    }
+
+    /// A single issue with `comments` as its whole thread.
+    fn single(comments: Vec<Value>) -> Value {
+        let mut issue = node(7);
+        issue["__typename"] = json!("Issue");
+        issue["state"] = json!("OPEN");
+        issue["body"] = json!("body");
+        issue["locked"] = json!(false);
+        issue["comments"]["totalCount"] = json!(comments.len());
+        issue["thread"] = json!({ "nodes": comments });
+        issue["mentions"] = json!({ "nodes": [] });
+        json!({"data": {"repository": {
+            "nameWithOwner": "o/r", "isArchived": false, "issueOrPullRequest": issue,
+        }}})
+    }
+
+    fn timeout() -> Value {
+        json!([{"type": "TIMEOUT", "path": ["repository"], "message": "Timeout on validation"}])
+    }
+
+    #[test]
+    fn partial_answers_fail() {
+        let mut first = page(vec![node(1)], 5, None);
+        first["errors"] = timeout();
+        let error = list_issues(&Fake::new([first]), &repo()).unwrap_err();
+        assert!(
+            error.to_string().contains("Timeout on validation"),
+            "{error}"
+        );
+
+        // A failed later page fails the list: no first page passed off as all.
+        let api = Fake::new([page(vec![node(1)], 5, Some("c1"))]);
+        api.0
+            .borrow_mut()
+            .push(Err(anyhow!("gh api graphql: HTTP 502")));
+        let error = list_issues(&api, &repo()).unwrap_err();
+        assert!(error.to_string().contains("502"), "{error}");
+
+        let mut answer = single(vec![]);
+        answer["data"]["repository"]["issueOrPullRequest"] = Value::Null;
+        answer["errors"] = timeout();
+        let error = issue(&Fake::new([answer]), &repo(), 7).unwrap_err();
+        assert!(
+            error.to_string().contains("Timeout on validation"),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("no such issue"), "{error}");
+
+        // A genuine missing number is still "no such issue".
+        let mut answer = single(vec![]);
+        answer["data"]["repository"]["issueOrPullRequest"] = Value::Null;
+        answer["errors"] = json!([{"type": "NOT_FOUND", "path": ["repository", "issueOrPullRequest"],
+            "message": "Could not resolve to an issue or pull request with the number of 7."}]);
+        let error = issue(&Fake::new([answer]), &repo(), 7).unwrap_err();
+        assert!(error.to_string().contains("no such issue"), "{error}");
+    }
+
+    #[test]
+    fn search_wrong_shapes_fail() {
+        for body in [
+            json!({"foo": 1}),
+            json!({"message": "API rate limit exceeded"}),
+            json!([]),
+        ] {
+            let api = Fake::new([body.clone(), body]);
+            assert!(search_repos(&api, "q", 10, None).is_err());
+            assert!(search_issues(&api, "q", 10, None).is_err());
+        }
+        let api = Fake::new([json!({"message": "API rate limit exceeded"})]);
+        let error = search_repos(&api, "q", 10, None).unwrap_err();
+        assert!(error.to_string().contains("rate limit"), "{error}");
+    }
+
+    #[test]
+    fn search_passes_incomplete() {
+        let api = Fake::new([
+            json!({"total_count": 1, "incomplete_results": true, "items": [{"full_name": "o/r"}]}),
+            json!({"total_count": 0, "incomplete_results": false, "items": []}),
+        ]);
+        let out = search_repos(&api, "q", 10, None).unwrap();
+        assert_eq!(out["incomplete"], true);
+        assert_eq!(out["items"][0]["repo"], "o/r");
+        let out = search_issues(&api, "q", 10, None).unwrap();
+        assert_eq!(out.get("incomplete"), None);
+        assert_eq!(out["items"], json!([]));
+    }
+
+    #[test]
+    fn pages_dedupe_and_stop() {
+        // #2 was updated while paging and shows on both pages.
+        let api = Fake::new([
+            page(vec![node(1), node(2)], 3, Some("c1")),
+            page(vec![node(2), node(3)], 3, None),
+        ]);
+        let out = list_issues(&api, &repo()).unwrap();
+        let numbers: Vec<&Value> = out["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| &i["number"])
+            .collect();
+        assert_eq!(numbers, [1, 2, 3]);
+        assert_eq!(out["capped"], false);
+
+        // hasNextPage with an empty page, or a cursor that does not move:
+        // stop instead of asking forever (a third call would panic).
+        let api = Fake::new([
+            page(vec![node(1)], 9, Some("c1")),
+            page(vec![], 9, Some("c2")),
+        ]);
+        assert!(list_issues(&api, &repo()).is_ok());
+        assert_eq!(api.left(), 0);
+        let api = Fake::new([
+            page(vec![node(1)], 9, Some("c1")),
+            page(vec![node(2)], 9, Some("c1")),
+        ]);
+        assert_eq!(
+            list_issues(&api, &repo()).unwrap()["issues"][1]["number"],
+            2
+        );
+    }
+
+    #[test]
+    fn says_when_capped_or_disabled_or_moved() {
+        let out = list_issues(&Fake::new([page(vec![node(1)], 1933, None)]), &repo()).unwrap();
+        assert_eq!(out["capped"], true);
+        assert_eq!(out["order"], "updated_at desc");
+        assert_eq!(out["open_issues"], 1933);
+        assert_eq!(out["issues_enabled"], true);
+        assert_eq!(out.get("moved_to"), None);
+
+        let mut disabled = page(vec![], 0, None);
+        disabled["data"]["repository"]["hasIssuesEnabled"] = json!(false);
+        // GitHub answers with the canonical spelling; only another name is a move.
+        disabled["data"]["repository"]["nameWithOwner"] = json!("O/R");
+        let out = list_issues(&Fake::new([disabled]), &repo()).unwrap();
+        assert_eq!(out["issues_enabled"], false);
+        assert_eq!(out["capped"], false);
+        assert_eq!(out.get("moved_to"), None);
+
+        let mut moved = page(vec![], 0, None);
+        moved["data"]["repository"]["nameWithOwner"] = json!("New-Owner/R");
+        let out = list_issues(&Fake::new([moved]), &repo()).unwrap();
+        assert_eq!(out["moved_to"], "new-owner/r");
+        let mut moved = single(vec![]);
+        moved["data"]["repository"]["nameWithOwner"] = json!("o/renamed");
+        let out = issue(&Fake::new([moved]), &repo(), 7).unwrap();
+        assert_eq!(out["moved_to"], "o/renamed");
+    }
+
+    #[test]
+    fn tells_bots_from_people() {
+        let author = |login: &str, typename: &str| json!({"login": login, "__typename": typename});
+        for login in [
+            "k8s-triage-robot",
+            "k8s-ci-robot",
+            "llvmbot",
+            "rustbot",
+            "rust-rfcbot",
+            "openshift-bot",
+            "openshift-merge-robot",
+            "LLVMBot",
+            "dependabot[bot]",
+            "ci-bot-account",
+            // A person named like a bot: a known, accepted miss.
+            "talbot",
+        ] {
+            assert!(is_bot_author(&author(login, "User")), "{login}");
+        }
+        assert!(is_bot_author(&author("copilot", "Bot")));
+        for login in ["abbott", "robothy", "talbot-smith", "bottle", "octocat"] {
+            assert!(!is_bot_author(&author(login, "User")), "{login}");
+        }
+        assert!(!is_bot_author(&Value::Null), "a deleted account");
+    }
+
+    #[test]
+    fn maintainer_reply_counts_the_whole_thread() {
+        let mut thread = vec![comment("lead", "MEMBER")];
+        thread.extend((0..6).map(|_| comment("k8s-triage-robot", "NONE")));
+        let out = issue(&Fake::new([single(thread.clone())]), &repo(), 7).unwrap();
+        assert_eq!(out["maintainer_replied"], true);
+        assert_eq!(out["last_human_comment"]["author"], "lead");
+        assert_eq!(out["comments"][1]["bot"], true);
+
+        // The list reads the same rule from its recent-comments window.
+        let mut item = node(1);
+        item["recentComments"]["nodes"] = json!(thread);
+        let out = list_issues(&Fake::new([page(vec![item], 1, None)]), &repo()).unwrap();
+        assert_eq!(out["issues"][0]["maintainer_replied"], true);
+        assert_eq!(out["issues"][0]["author_association"], "MEMBER");
+
+        // A bot with a MEMBER badge, or a deleted account, is no reply.
+        let mut ghost = comment("x", "MEMBER");
+        ghost["author"] = Value::Null;
+        let thread = vec![comment("llvmbot", "MEMBER"), ghost];
+        let out = issue(&Fake::new([single(thread)]), &repo(), 7).unwrap();
+        assert_eq!(out["maintainer_replied"], false);
+        assert_eq!(out["last_human_comment"], Value::Null);
+        assert_eq!(out["author_association"], "MEMBER");
+    }
+
+    #[test]
+    fn linked_and_mentioning_prs() {
+        let mut answer = single(vec![comment("a", "NONE")]);
+        let issue_node = &mut answer["data"]["repository"]["issueOrPullRequest"];
+        issue_node["closedByPullRequestsReferences"] = json!({
+            "totalCount": 12,
+            "nodes": [pr(6, "Someone/R-Fork", "OPEN"), pr(8, "o/r", "MERGED")],
+        });
+        issue_node["assignees"] = json!({"totalCount": 11, "nodes": [{"login": "x"}]});
+        issue_node["mentions"]["nodes"] = json!([
+            {"source": pr(6, "Someone/R-Fork", "OPEN")}, // closes it: already linked
+            {"source": pr(9, "o/r", "CLOSED")},
+            {"source": pr(10, "other/project", "OPEN")},
+            {"source": pr(10, "other/project", "OPEN")}, // referenced twice
+            {"source": {"__typename": "Issue"}},
+            {},
+        ]);
+        issue_node["comments"]["totalCount"] = json!(150);
+        issue_node["locked"] = json!(true);
+        answer["data"]["repository"]["isArchived"] = json!(true);
+        let out = issue(&Fake::new([answer]), &repo(), 7).unwrap();
+        assert_eq!(out["linked_prs"][0]["repo"], "someone/r-fork");
+        assert_eq!(out["linked_prs"][1]["state"], "MERGED");
+        assert_eq!(out["linked_prs_total"], 12);
+        assert_eq!(out["assignees_total"], 11);
+        let mentioned = out["mentioned_in_prs"].as_array().unwrap();
+        assert_eq!(mentioned.len(), 1, "{mentioned:?}");
+        assert_eq!(mentioned[0]["number"], 10);
+        assert_eq!(mentioned[0]["repo"], "other/project");
+        assert_eq!(out["archived"], true);
+        assert_eq!(out["locked"], true);
+        assert_eq!(out["comments_omitted"], 149);
+
+        // Totals only when GitHub has more than is shown.
+        let out = issue(&Fake::new([single(vec![])]), &repo(), 7).unwrap();
+        assert_eq!(out.get("linked_prs_total"), None);
+        assert_eq!(out.get("assignees_total"), None);
+        assert_eq!(out["comments_omitted"], 0);
+        assert_eq!(out["locked"], false);
+    }
+}
+
 // --- policy files -----------------------------------------------------------
 
 /// File-name stems (lowercase, `-` read as `_`, up to the first `.`) that
