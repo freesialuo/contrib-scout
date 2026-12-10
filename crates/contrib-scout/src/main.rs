@@ -30,14 +30,9 @@ const POLICY_TTL: Duration = Duration::from_secs(24 * 3600);
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
 struct Cli {
-    /// Name recorded on the marks you write.
-    #[arg(
-        long,
-        global = true,
-        env = "CONTRIB_SCOUT_AGENT",
-        default_value = "anonymous"
-    )]
-    agent: String,
+    /// Name recorded on the marks you write (required to mark).
+    #[arg(long, global = true, env = "CONTRIB_SCOUT_AGENT")]
+    agent: Option<String>,
     /// Shared database (default: the user data directory).
     #[arg(long, global = true, env = "CONTRIB_SCOUT_DB")]
     db: Option<PathBuf>,
@@ -199,7 +194,7 @@ fn run(cli: Cli) -> Result<Value> {
         api: &api,
         refresh: cli.refresh,
     };
-    app.dispatch(cli.command, &cli.agent)
+    app.dispatch(cli.command, cli.agent.as_deref().unwrap_or_default())
 }
 
 struct App<'a> {
@@ -262,7 +257,9 @@ fn meta(fetched: &store::Fetched) -> Value {
 }
 
 impl App<'_> {
+    /// `agent` is the caller's name, empty when none was given.
     fn dispatch(self, command: Command, agent: &str) -> Result<Value> {
+        let agent = agent.trim();
         match command {
             Command::Search {
                 what: SearchKind::Repos(args),
@@ -279,8 +276,11 @@ impl App<'_> {
                 note,
                 tags,
             } => {
-                if agent == "anonymous" {
+                if agent.is_empty() {
                     bail!("set CONTRIB_SCOUT_AGENT (or --agent) before marking: claims and marks are told apart by agent name");
+                }
+                if agent.contains(['\n', '\r']) {
+                    bail!("--agent must be one line");
                 }
                 let note = note.trim();
                 if note.contains(['\n', '\r']) {

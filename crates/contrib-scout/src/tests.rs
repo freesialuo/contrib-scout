@@ -297,18 +297,46 @@ fn skip_needs_a_note() {
 fn marking_needs_an_agent_name() {
     let mut store = store("anon");
     let api = FakeApi::default();
-    let app = App {
-        store: &mut store,
-        api: &api,
-        refresh: false,
-    };
-    let command = Command::Mark {
+    let command = || Command::Mark {
         targets: vec!["o/r".parse().unwrap()],
         status: Status::Wip,
         note: String::new(),
         tags: vec![],
     };
-    assert!(app.dispatch(command, "anonymous").is_err());
+    for bad in ["", "  ", "\t", "a\nb"] {
+        let app = App {
+            store: &mut store,
+            api: &api,
+            refresh: false,
+        };
+        assert!(app.dispatch(command(), bad).is_err(), "{bad:?} accepted");
+    }
+    assert!(store.marks(None).unwrap().is_empty());
+    // Reads need no name; a name is recorded trimmed.
+    let app = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    };
+    assert!(app.dispatch(Command::Tags, "").is_ok());
+    let app = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    };
+    assert_eq!(app.dispatch(command(), " a ").unwrap()["agent"], "a");
+}
+
+#[test]
+fn agent_has_no_default() {
+    let cli = Cli::try_parse_from(["contrib-scout", "--db", "x", "tags"]).unwrap();
+    // Without CONTRIB_SCOUT_AGENT in the test environment there is no name.
+    if std::env::var_os("CONTRIB_SCOUT_AGENT").is_none() {
+        assert_eq!(cli.agent, None);
+    }
+    use clap::CommandFactory;
+    let help = Cli::command().render_help().to_string();
+    assert!(!help.contains("anonymous"), "{help}");
 }
 
 #[test]
