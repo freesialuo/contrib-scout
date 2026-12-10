@@ -1524,3 +1524,737 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
         "links_truncated": links_truncated,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gh::GraphqlError;
+    use std::cell::RefCell;
+
+    #[test]
+    fn matches_policy_names() {
+        for name in [
+            "CONTRIBUTING.md",
+            "contributing.rst",
+            "CONTRIBUTING",
+            "AI-POLICY.md",
+            "ai-policy.md",
+            "LLM_POLICY.md",
+            "AGENTS.md",
+            "CLAUDE.md",
+            "CLAUDE.local.md",
+            "GEMINI.md",
+            ".cursorrules",
+            "copilot-instructions.md",
+            "pull_request_template.md",
+            "PULL_REQUEST_TEMPLATE.md",
+            // Missed by the old whitelist in real repositories.
+            "AGENT_POLICY.md",
+            "AI-USAGE-POLICY.md",
+            "GENAI_POLICY.md",
+            "GENAI_GUIDELINES.md",
+            "AI_GUIDELINES.md",
+            "AI_DISCLOSURE.md",
+            "CONTRIBUTING_GUIDE.md",
+            "CONTRIBUTE.md",
+            "SubmittingPatches",
+            "CONTRIBUTOR_GUIDE.md",
+            "ai_policy_old_notes",
+            "llms.txt",
+            // Known false positive, accepted.
+            "PASSWORD_AGENTS.md",
+        ] {
+            assert!(is_policy_file(name), "{name}");
+        }
+        for name in [
+            "README.md",
+            "LICENSE",
+            "Cargo.toml",
+            "CONTRIBUTORS.md",
+            "contributors.txt",
+            "CODE_OF_CONDUCT.md",
+            "MAINTAINING.md",
+            // Only the exact stem: Linux's 40 KB process document is linked instead.
+            "submitting-patches.rst",
+            // Not text: an image or source file is never a policy.
+            "agents-of-change.png",
+            "agent.go",
+        ] {
+            assert!(!is_policy_file(name), "{name}");
+        }
+        assert!(is_ai_name("AI_GUIDELINES.md") && is_ai_name(".cursorrules"));
+        assert!(!is_ai_name("CONTRIBUTING.md"));
+    }
+
+    #[test]
+    fn picks_folders_to_look_into() {
+        for (name, folder) in [
+            ("PULL_REQUEST_TEMPLATE", Some(Folder::Templates)),
+            ("contributing", Some(Folder::Contributing)),
+            ("contributor-docs", Some(Folder::Contributing)),
+            ("devel", Some(Folder::Other)),
+            ("process", Some(Folder::Other)),
+            ("ai", Some(Folder::Other)),
+            (".agents", None),
+            (".claude", None),
+            ("src", None),
+            ("contributors", None),
+        ] {
+            assert!(policy_folder(name) == folder, "{name}");
+        }
+    }
+
+    #[test]
+    fn truncates_on_char_boundary() {
+        assert_eq!(truncate("héllo", 2), ("hé…".to_owned(), true));
+        assert_eq!(truncate("hi", 2), ("hi".to_owned(), false));
+    }
+
+    #[test]
+    fn finds_readme_sections() {
+        // (README, Markdown, matched headings, kept text)
+        let cases: &[(&str, bool, &[&str], &str)] = &[
+            (
+                "# Tool\nintro\n## Install\nx\n## Contributing\nPRs welcome!\n### Setup\nrun it\n## License\nMIT\n",
+                true,
+                &["Contributing"],
+                "## Contributing\nPRs welcome!\n### Setup\nrun it",
+            ),
+            (
+                "# T\n## Contributors\navatars\n## Contributing\nPRs welcome\n## License\nMIT",
+                true,
+                &["Contributing"],
+                "## Contributing\nPRs welcome",
+            ),
+            (
+                "# pugixml\nintro\n## AI policy\nAI-generated pull requests will be closed.\n",
+                true,
+                &["AI policy"],
+                "## AI policy\nAI-generated pull requests will be closed.",
+            ),
+            (
+                "## Contributing\nrun:\n```bash\n# Install dependencies\nnpm i\n```\n~~~c\n#include <x>\n~~~\nthen PR\n## License\nx",
+                true,
+                &["Contributing"],
+                "## Contributing\nrun:\n```bash\n# Install dependencies\nnpm i\n```\n~~~c\n#include <x>\n~~~\nthen PR",
+            ),
+            (
+                "Tool\n====\nintro\n\nContributing\n------------\nPRs welcome\n\nLicense\n-------\nMIT",
+                true,
+                &["Contributing"],
+                "Contributing\n------------\nPRs welcome",
+            ),
+            (
+                "=====\nnumpy\n=====\nintro\n\nContributing\n============\nsee guide\n\nSub\n---\nmore\n\n=======\nLicense\n=======\nBSD",
+                false,
+                &["Contributing"],
+                "Contributing\n============\nsee guide\n\nSub\n---\nmore",
+            ),
+            (
+                "<h1 align=\"center\">X</h1>\n<h2>Contributing</h2>\nsend PRs\n<h2>License</h2>\nMIT",
+                true,
+                &["Contributing"],
+                "<h2>Contributing</h2>\nsend PRs",
+            ),
+            (
+                "# T\n  ## Contributing\nok\n    ## not a heading\nstill\n## Next",
+                true,
+                &["Contributing"],
+                "  ## Contributing\nok\n    ## not a heading\nstill",
+            ),
+            ("# 项目\n## 贡献\n欢迎\n## 许可\nMIT", true, &["贡献"], "## 贡献\n欢迎"),
+            (
+                "# T\n## Contributing\nx\n### AI use\ny\n## License\nz",
+                true,
+                &["Contributing"],
+                "## Contributing\nx\n### AI use\ny",
+            ),
+            (
+                "# T\n## AI Policy\nno AI\n## Install\nx\n## Contributing\nPRs\n",
+                true,
+                &["AI Policy", "Contributing"],
+                "## AI Policy\nno AI\n\n## Contributing\nPRs",
+            ),
+            ("# Tool\n#hashtag contributing\n", true, &[], ""),
+            ("# T\n## Install\nx", true, &[], ""),
+        ];
+        for (readme, markdown, matched, text) in cases {
+            let parts = readme_sections(readme, *markdown);
+            assert_eq!(parts.matched, *matched, "{readme}");
+            assert_eq!(parts.text, *text, "{readme}");
+        }
+        // Badges and link targets are not part of a heading's text.
+        assert_eq!(
+            readme_sections(
+                "# pugixml [![Actions Status](https://x/badge.svg)](https://x) [x\n## [Contributing](CONTRIBUTING.md)",
+                true
+            )
+            .headings,
+            ["pugixml [x", "Contributing"]
+        );
+        // Every heading is listed, matched or not, fenced lines excluded.
+        assert_eq!(
+            readme_sections("# T\n## Install\nx", true).headings,
+            ["T", "Install"]
+        );
+        assert_eq!(
+            readme_sections(cases[3].0, true).headings,
+            ["Contributing", "License"]
+        );
+    }
+
+    fn links_of(text: &str, path: &str, known: &[&str]) -> Vec<String> {
+        let known: HashSet<String> = known.iter().map(|k| (*k).to_owned()).collect();
+        let repo: Repo = "o/r".parse().unwrap();
+        let mut out: Vec<String> = Vec::new();
+        for (raw, written) in raw_links(text) {
+            let target = match classify(&raw, written, path, &repo, &known) {
+                Some(Link::Repo(p) | Link::Web(p)) => p,
+                None => continue,
+            };
+            if !out.contains(&target) {
+                out.push(target);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn collects_links() {
+        // (text, file it is in, expected targets)
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "See [guide](docs/contributing/README.md) and [site](https://dev.example.com/cla \"t\"), \
+                 <https://dev.example.com/cla>, [top](#top), [mail](mailto:a@b.c), https://x.org/a.",
+                "CONTRIBUTING.md",
+                &["docs/contributing/README.md", "https://dev.example.com/cla", "https://x.org/a"],
+            ),
+            // Images and badges are not links.
+            (
+                "![logo](docs/logo.png) [![CI](https://img.shields.io/x.svg)](https://ci.example.com/x) \
+                 <img src=\"https://example.com/a\"> https://badgen.net/x",
+                "README.md",
+                &[],
+            ),
+            // Parentheses inside a URL.
+            (
+                "[m](https://en.wikipedia.org/wiki/Magic_number_(programming)) and \
+                 (see https://en.wikipedia.org/wiki/Foo_(bar)).",
+                "README.md",
+                &[
+                    "https://en.wikipedia.org/wiki/Magic_number_(programming)",
+                    "https://en.wikipedia.org/wiki/Foo_(bar)",
+                ],
+            ),
+            // A URL inside another one is not a second link.
+            (
+                "https://web.archive.org/web/2020/https://example.com/x",
+                "README.md",
+                &["https://web.archive.org/web/2020/https://example.com/x"],
+            ),
+            // Reference definitions; relative targets against the file's folder.
+            (
+                "Read [the guide][g] and [disclosure](../AI_GUIDELINES.md#22-disclosure).\n\n[g]: ./AI_GUIDELINES.md",
+                ".github/PULL_REQUEST_TEMPLATE.md",
+                &["AI_GUIDELINES.md", ".github/AI_GUIDELINES.md"],
+            ),
+            (
+                "[x](docs/ai.md) [y](/docs/ai.md?plain=1) <a href=\"HACKING.md\">h</a> \
+                 [z](https://github.com/O/R/blob/main/docs/z.md#a)",
+                ".github/CONTRIBUTING.md",
+                &[".github/docs/ai.md", "docs/ai.md", ".github/HACKING.md", "docs/z.md"],
+            ),
+            // Backticked repository documentation paths.
+            (
+                "Read `./AGENT_POLICY.md` and `docs/devel/llm-usage.rst`, run `cargo test`, \
+                 see `SubmittingPatches`, `Makefile` and `pyproject.toml`, not `*.md`.\n```\n`docs/x.md`\n```",
+                "docs/AGENTS.md",
+                &["docs/AGENT_POLICY.md", "docs/devel/llm-usage.rst", "SubmittingPatches"],
+            ),
+            // Plain-text paths count only when they name a listed file.
+            (
+                "you MUST read:\n\n* Documentation/process/coding-assistants.rst\n\nand not src/main.rs or a/b.",
+                "README",
+                &["Documentation/process/coding-assistants.rst"],
+            ),
+        ];
+        let known = [
+            "SubmittingPatches",
+            "pyproject.toml",
+            "Documentation/process/coding-assistants.rst",
+        ];
+        for (text, path, expected) in cases {
+            assert_eq!(links_of(text, path, &known), *expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn cleans_paths() {
+        for (path, clean) in [
+            ("./X.md", "X.md"),
+            ("/docs/a.md", "docs/a.md"),
+            ("docs/../AI.md#rules", "AI.md"),
+            ("../../a//b/./c.md", "a/b/c.md"),
+            ("docs/", "docs"),
+        ] {
+            assert_eq!(clean_path(path), clean, "{path}");
+        }
+    }
+
+    // --- policy_files against a fake GitHub that answers by alias and path
+
+    struct Fake {
+        listing: Value,
+        /// (repository name, path, object)
+        files: Vec<(&'static str, String, Value)>,
+        queries: RefCell<Vec<String>>,
+    }
+
+    impl Api for Fake {
+        fn rest_get(&self, _path: &str, _params: &[(&str, String)]) -> Result<Value> {
+            bail!("no REST here")
+        }
+        fn graphql(&self, query: &str, _vars: &Value) -> Result<(Value, Vec<GraphqlError>)> {
+            self.queries.borrow_mut().push(query.to_owned());
+            if query.contains("nameWithOwner") {
+                return Ok((self.listing.clone(), Vec::new()));
+            }
+            let mut data = serde_json::Map::new();
+            for (k, part) in query
+                .split("repository(owner: $owner, name: ")
+                .enumerate()
+                .skip(1)
+            {
+                let name = part.split('"').nth(1).unwrap_or_default();
+                let path = part
+                    .split("\"HEAD:")
+                    .nth(1)
+                    .and_then(|p| p.split('"').next())
+                    .unwrap_or_default();
+                let object = self
+                    .files
+                    .iter()
+                    .find(|(n, p, _)| *n == name && p == path)
+                    .map_or(Value::Null, |f| f.2.clone());
+                data.insert(format!("f{}", k - 1), json!({ "object": object }));
+            }
+            Ok((Value::Object(data), Vec::new()))
+        }
+    }
+
+    fn blob(name: &str) -> Value {
+        json!({ "name": name, "type": "blob", "mode": 33188 })
+    }
+
+    fn symlink(name: &str) -> Value {
+        json!({ "name": name, "type": "blob", "mode": 40960 })
+    }
+
+    fn folder(name: &str, children: Vec<Value>) -> Value {
+        json!({ "name": name, "type": "tree", "mode": 16384, "object": { "entries": children } })
+    }
+
+    fn text(text: &str) -> Value {
+        json!({ "text": text, "byteSize": text.len(), "isBinary": false })
+    }
+
+    fn listing(root: Vec<Value>, github: Vec<Value>, docs: Vec<Value>) -> Value {
+        json!({
+            "repository": {
+                "nameWithOwner": "o/r", "isArchived": false, "pushedAt": "2026-01-01T00:00:00Z",
+                "isFork": false, "parent": null,
+                "root": { "entries": root }, "github": { "entries": github },
+                "docs": { "entries": docs }, "doc": null, "documentation": null,
+            },
+            "org": null,
+        })
+    }
+
+    fn fake(listing: Value, files: &[(&str, Value)]) -> Fake {
+        Fake {
+            listing,
+            files: files
+                .iter()
+                .map(|(path, object)| ("r", (*path).to_owned(), object.clone()))
+                .collect(),
+            queries: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn run(api: &Fake, extra: &[&str]) -> Value {
+        let extra: Vec<String> = extra.iter().map(|p| (*p).to_owned()).collect();
+        policy_files(api, &"o/r".parse().unwrap(), &extra).unwrap()
+    }
+
+    fn paths(out: &Value) -> Vec<&str> {
+        out["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["path"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn symlinks_point_at_their_target() {
+        // torvalds/linux: AGENTS.md -> README, whose rule sits under a setext heading.
+        let readme = "Linux kernel\n============\n\nAI Coding Assistant\n-------------------\n\nAn LLM MUST read \
+                      Documentation/process/coding-assistants.rst.\n\nOther\n-----\nx";
+        let api = fake(
+            listing(
+                vec![
+                    blob("README"),
+                    symlink("AGENTS.md"),
+                    symlink("CLAUDE.md"),
+                    blob("GEMINI.md"),
+                ],
+                vec![symlink("copilot-instructions.md")],
+                vec![],
+            ),
+            &[
+                ("README", text(readme)),
+                ("AGENTS.md", text("README")),
+                ("CLAUDE.md", text("GEMINI.md")),
+                ("GEMINI.md", text("Be careful.")),
+                (
+                    ".github/copilot-instructions.md",
+                    text("../docs/agents/rules.md"),
+                ),
+            ],
+        );
+        let out = run(&api, &[]);
+        let files = out["files"].as_array().unwrap();
+        assert_eq!(files[0]["path"], "README");
+        assert_eq!(files[0]["section"], "AI Coding Assistant");
+        assert!(files[0]["text"].as_str().unwrap().contains("MUST read"));
+        assert_eq!(
+            files[1],
+            json!({ "source": "o/r", "path": "AGENTS.md", "symlink_to": "README" })
+        );
+        assert_eq!(files[2]["symlink_to"], "GEMINI.md");
+        assert_eq!(files[3]["text"], "Be careful.");
+        assert_eq!(files[4]["symlink_to"], "docs/agents/rules.md");
+        // Only the target that is not in the answer is named as unread.
+        assert_eq!(out["not_read"], json!(["docs/agents/rules.md"]));
+        assert_eq!(
+            out["readme_headings"],
+            json!(["Linux kernel", "AI Coding Assistant", "Other"])
+        );
+    }
+
+    #[test]
+    fn symlink_to_a_readme_without_sections_brings_the_whole_readme() {
+        let api = fake(
+            listing(
+                vec![blob("README.md"), symlink("AGENTS.md")],
+                vec![],
+                vec![],
+            ),
+            &[
+                ("README.md", text("# T\nUse tabs.")),
+                ("AGENTS.md", text("README.md")),
+            ],
+        );
+        let out = run(&api, &[]);
+        assert_eq!(out["files"][0]["text"], "# T\nUse tabs.");
+        assert_eq!(out["files"][0]["section"], Value::Null);
+        assert_eq!(out["not_read"], json!([]));
+    }
+
+    #[test]
+    fn a_readme_that_is_a_symlink_is_reported_as_one() {
+        let api = fake(
+            listing(vec![symlink("README.md")], vec![], vec![]),
+            &[("README.md", text("docs/README.md"))],
+        );
+        let out = run(&api, &[]);
+        assert_eq!(
+            out["files"],
+            json!([{ "source": "o/r", "path": "README.md", "symlink_to": "docs/README.md" }])
+        );
+        assert_eq!(out["not_read"], json!(["docs/README.md"]));
+    }
+
+    #[test]
+    fn identical_files_are_printed_once() {
+        let api = fake(
+            listing(vec![blob("AGENTS.md"), blob("CLAUDE.md")], vec![], vec![]),
+            &[
+                ("AGENTS.md", text("same rules")),
+                ("CLAUDE.md", text("same rules")),
+            ],
+        );
+        let out = run(&api, &[]);
+        assert_eq!(out["files"][0]["text"], "same rules");
+        assert_eq!(
+            out["files"][1],
+            json!({ "source": "o/r", "path": "CLAUDE.md", "same_as": "AGENTS.md" })
+        );
+    }
+
+    #[test]
+    fn reads_template_and_policy_folders_one_level_down() {
+        let api = fake(
+            listing(
+                vec![blob("README.md"), folder("src", vec![blob("AGENTS.md")])],
+                vec![
+                    folder(
+                        "PULL_REQUEST_TEMPLATE",
+                        vec![blob("pr.md"), blob("logo.png")],
+                    ),
+                    folder("workflows", vec![blob("ci.yml")]),
+                ],
+                vec![
+                    folder("contributing", vec![blob("README.md"), blob("testing.md")]),
+                    folder("devel", vec![blob("llm-usage.rst"), blob("build.md")]),
+                    folder(".agents", vec![blob("AGENTS.md")]),
+                    blob("guide.md"),
+                ],
+            ),
+            &[
+                (
+                    ".github/PULL_REQUEST_TEMPLATE/pr.md",
+                    text("- [ ] I did not use AI"),
+                ),
+                ("docs/contributing/README.md", text("How to contribute")),
+                ("docs/devel/llm-usage.rst", text("No LLM output")),
+            ],
+        );
+        let out = run(&api, &[]);
+        assert_eq!(
+            paths(&out),
+            [
+                ".github/PULL_REQUEST_TEMPLATE/pr.md",
+                "docs/contributing/README.md",
+                "docs/devel/llm-usage.rst"
+            ]
+        );
+        assert!(!api.queries.borrow()[1].contains("src/AGENTS.md"));
+    }
+
+    #[test]
+    fn reads_at_most_twelve_files_and_names_the_rest() {
+        let mut docs: Vec<Value> = (0..8)
+            .map(|i| blob(&format!("contributing-{i}.md")))
+            .collect();
+        docs.push(blob("ai-policy.md"));
+        let root = vec![blob("CONTRIBUTING.md"), blob("AGENTS.md")];
+        let github = vec![folder(
+            "PULL_REQUEST_TEMPLATE",
+            vec![blob("a.md"), blob("b.md"), blob("c.md"), blob("d.md")],
+        )];
+        let api = fake(listing(root, github, docs), &[]);
+        let out = run(&api, &["docs/contributing-7.md"]);
+        let read = api.queries.borrow()[1]
+            .matches("object(expression:")
+            .count();
+        assert_eq!(read, 13, "12 policy files and the --path file");
+        let not_read: Vec<&str> = out["not_read"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p.as_str().unwrap())
+            .collect();
+        // Root first, then AI files, then the rest in listing order; the
+        // --path file is read whatever the bound.
+        assert_eq!(
+            not_read,
+            [
+                ".github/PULL_REQUEST_TEMPLATE/c.md",
+                ".github/PULL_REQUEST_TEMPLATE/d.md",
+            ]
+        );
+        assert!(api.queries.borrow()[1].contains("HEAD:docs/ai-policy.md"));
+        // The missing --path file says so; unread policy files do not.
+        assert_eq!(
+            out["files"],
+            json!([{ "source": "o/r", "path": "docs/contributing-7.md", "missing": true }])
+        );
+    }
+
+    #[test]
+    fn reads_at_most_three_files_of_one_folder() {
+        let agents: Vec<Value> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|n| blob(&format!("{n}.agent.md")))
+            .collect();
+        let api = fake(listing(vec![], vec![folder("agents", agents)], vec![]), &[]);
+        let out = run(&api, &[]);
+        assert_eq!(
+            api.queries.borrow()[1]
+                .matches("object(expression:")
+                .count(),
+            3
+        );
+        assert_eq!(
+            out["not_read"],
+            json!([".github/agents/d.agent.md", ".github/agents/e.agent.md"])
+        );
+    }
+
+    #[test]
+    fn explicit_paths_are_cleaned_and_typed() {
+        let api = fake(
+            listing(vec![], vec![], vec![]),
+            &[
+                ("docs/x.md", text("rules")),
+                (
+                    "docs",
+                    json!({ "entries": [{ "name": "x.md", "type": "blob" }, { "name": "sub", "type": "tree" }] }),
+                ),
+                (
+                    "logo.bin",
+                    json!({ "text": null, "byteSize": 9, "isBinary": true }),
+                ),
+            ],
+        );
+        let out = run(
+            &api,
+            &[
+                "./docs/x.md#top",
+                "/docs/x.md",
+                "docs/",
+                "logo.bin",
+                "gone.md",
+            ],
+        );
+        assert_eq!(
+            out["files"],
+            json!([
+                { "source": "o/r", "path": "docs/x.md", "section": null, "file_bytes": 5, "truncated": false, "text": "rules" },
+                { "source": "o/r", "path": "docs", "is_directory": true, "entries": ["x.md", "sub/"] },
+                { "source": "o/r", "path": "logo.bin", "binary": true, "file_bytes": 9 },
+                { "source": "o/r", "path": "gone.md", "missing": true },
+            ])
+        );
+    }
+
+    #[test]
+    fn reports_forks_and_renames() {
+        let mut data = listing(vec![], vec![], vec![]);
+        data["repository"]["nameWithOwner"] = json!("New/R");
+        data["repository"]["isFork"] = json!(true);
+        data["repository"]["parent"] = json!({ "nameWithOwner": "Up/R" });
+        let out = run(&fake(data, &[]), &[]);
+        assert_eq!(out["fork_of"], "up/r");
+        assert_eq!(out["moved_to"], "new/r");
+        let out = run(&fake(listing(vec![], vec![], vec![]), &[]), &[]);
+        assert_eq!(out["fork_of"], Value::Null);
+        assert_eq!(out["moved_to"], Value::Null);
+    }
+
+    #[test]
+    fn a_dot_github_repository_is_listed_once() {
+        let mut data = listing(vec![blob("CONTRIBUTING.md")], vec![], vec![]);
+        data["repository"]["nameWithOwner"] = json!("o/.github");
+        let api = Fake {
+            listing: data,
+            files: vec![(".github", "CONTRIBUTING.md".to_owned(), text("be kind"))],
+            queries: RefCell::new(Vec::new()),
+        };
+        let out = policy_files(&api, &"o/.github".parse().unwrap(), &[]).unwrap();
+        assert!(!api.queries.borrow()[0].contains("org:"));
+        assert_eq!(paths(&out), ["CONTRIBUTING.md"]);
+        assert!(!out["searched"]
+            .as_str()
+            .unwrap()
+            .contains("o/.github: the same"));
+    }
+
+    #[test]
+    fn org_files_link_to_github_and_other_docs_are_named() {
+        let mut data = listing(
+            vec![
+                blob("SECURITY.md"),
+                blob("BUILDING.md"),
+                blob("LICENSE.md"),
+                blob("CHANGELOG.md"),
+                blob("CODE_OF_CONDUCT.md"),
+                blob("MAINTAINERS"),
+            ],
+            vec![],
+            vec![blob("guide.md"), blob("SECURITY.md")],
+        );
+        data["org"] = json!({ "root": null, "github": { "entries": [blob("CONTRIBUTING.md")] } });
+        let api = Fake {
+            listing: data,
+            files: vec![(
+                ".github",
+                ".github/CONTRIBUTING.md".to_owned(),
+                text("[ai](./AI.md) https://github.com/o/r/blob/main/docs/AI.md"),
+            )],
+            queries: RefCell::new(Vec::new()),
+        };
+        let out = run(&api, &[]);
+        assert_eq!(out["files"][0]["source"], "o/.github");
+        // Relative links stay in `o/.github`; a URL to this repository stays as written.
+        assert_eq!(
+            out["links"],
+            json!([
+                "https://github.com/o/.github/blob/HEAD/.github/AI.md",
+                "https://github.com/o/r/blob/main/docs/AI.md"
+            ])
+        );
+        assert_eq!(
+            out["other_docs"],
+            json!([
+                "SECURITY.md",
+                "CODE_OF_CONDUCT.md",
+                "MAINTAINERS",
+                "docs/SECURITY.md",
+                "BUILDING.md"
+            ])
+        );
+    }
+
+    #[test]
+    fn links_are_ordered_and_capped() {
+        let many: String = (0..45).map(|i| format!("https://x.org/{i} ")).collect();
+        let api = fake(
+            listing(
+                vec![blob("CONTRIBUTING.md"), blob("AGENTS.md")],
+                vec![],
+                vec![],
+            ),
+            &[
+                (
+                    "CONTRIBUTING.md",
+                    text(&format!("{many} [a](AGENTS.md) [d](docs/a.md)")),
+                ),
+                (
+                    "AGENTS.md",
+                    text("https://ai.example/policy and [b](docs/b.md)"),
+                ),
+            ],
+        );
+        let out = run(&api, &[]);
+        let links = out["links"].as_array().unwrap();
+        assert_eq!(links.len(), MAX_LINKS);
+        assert_eq!(out["links_truncated"], true);
+        // AI file first (paths, then URLs), then the rest; never a file already read.
+        assert_eq!(links[0], "docs/b.md");
+        assert_eq!(links[1], "https://ai.example/policy");
+        assert_eq!(links[2], "docs/a.md");
+        assert_eq!(links[3], "https://x.org/0");
+        assert!(!links.contains(&json!("AGENTS.md")));
+    }
+
+    #[test]
+    fn readme_without_rules_still_lists_its_headings() {
+        let api = fake(
+            listing(
+                vec![blob("README.cross"), blob("readme.rst")],
+                vec![],
+                vec![],
+            ),
+            &[(
+                "readme.rst",
+                text("Tool\n====\n\nInstall\n-------\npip install"),
+            )],
+        );
+        let out = run(&api, &[]);
+        assert_eq!(out["files"], json!([]));
+        assert_eq!(out["readme_headings"], json!(["Tool", "Install"]));
+        assert_eq!(out["links_truncated"], false);
+    }
+}
