@@ -462,12 +462,14 @@ fn query_marks(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Res
     Ok(marks)
 }
 
-/// For an issue: when the newest cached copy of it an agent could have been
+/// For an issue: when the oldest cached copy of it an agent could have been
 /// served was fetched (its own entry or its repository's issue list, keyed
-/// as in `main.rs`), at most `now`. A copy past its lifetime is not served
-/// any more, so it says nothing about what the marker read: then, and when
-/// nothing is cached, `now`. `None` for a repository, whose marks are not
-/// lifted by updates.
+/// as in `main.rs`), at most `now`. The tool does not know which copy the
+/// marker read, and the oldest errs towards showing an update once more
+/// rather than hiding one. A copy past its lifetime is not served any more,
+/// so it says nothing about what the marker read: then, and when nothing is
+/// cached, `now`. `None` for a repository, whose marks are not lifted by
+/// updates.
 fn seen_at(conn: &Connection, target: &Target, now: i64) -> Result<Option<i64>> {
     let Target::Issue(repo, _) = target else {
         return Ok(None);
@@ -477,7 +479,7 @@ fn seen_at(conn: &Connection, target: &Target, now: i64) -> Result<Option<i64>> 
             .saturating_sub(i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX))
     };
     let fetched: Option<i64> = conn.query_row(
-        "SELECT MAX(fetched_at) FROM cache
+        "SELECT MIN(fetched_at) FROM cache
          WHERE (key = ?1 AND fetched_at >= ?2) OR (key = ?3 AND fetched_at >= ?4)",
         params![
             format!("issue:{target}"),

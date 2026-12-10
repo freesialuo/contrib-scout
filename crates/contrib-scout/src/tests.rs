@@ -600,6 +600,44 @@ fn a_copy_too_old_to_be_served_does_not_date_a_new_mark() {
     assert!(out["changed_since_marked"].as_array().unwrap().is_empty());
 }
 
+#[test]
+fn a_mark_is_dated_by_the_oldest_copy_still_served() {
+    let path = db_path("oldest-copy");
+    let mut store = Store::open(&path).unwrap();
+    let now = Utc::now().timestamp_millis();
+    let minutes = |n: i64| now - n * 60_000;
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let put = |key: &str, fetched_at: i64| {
+        conn.execute(
+            "INSERT OR REPLACE INTO cache (key, value, fetched_at) VALUES (?1, '{}', ?2)",
+            rusqlite::params![key, fetched_at],
+        )
+        .unwrap();
+    };
+    let seen = |store: &mut Store| {
+        let target: Target = "o/r#1".parse().unwrap();
+        store
+            .set_marks(
+                std::slice::from_ref(&target),
+                Status::Skip,
+                "taken",
+                &[],
+                "a",
+                false,
+            )
+            .unwrap();
+        store.mark(&target).unwrap().unwrap().seen_at.unwrap()
+    };
+    // The agent may have read the issue's own copy, eight minutes old, and
+    // not the list another agent fetched a minute ago.
+    put("issue:o/r#1", minutes(8));
+    put("issues:o/r", minutes(1));
+    assert_eq!(seen(&mut store).timestamp(), minutes(8) / 1000);
+    // A copy past its lifetime (ten minutes for an issue) is not counted.
+    put("issue:o/r#1", minutes(11));
+    assert_eq!(seen(&mut store).timestamp(), minutes(1) / 1000);
+}
+
 fn marks_query(targets: &[&str], by: Option<&str>, status: Option<Status>) -> Command {
     Command::Marks {
         targets: targets.iter().map(|t| t.parse().unwrap()).collect(),
