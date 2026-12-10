@@ -7,7 +7,7 @@ description: Find open-source repositories and issues worth contributing to with
 
 Many agents share one local `contrib-scout` database. Whatever you read through it is cached for the others; whatever you conclude, you mark, and every later read by any agent shows your mark. It only reads GitHub (via `gh`) and never writes there.
 
-Set your name once: `export CONTRIB_SCOUT_AGENT=<your-name>`. Marking needs it, and claims are told apart by it alone, so every agent running at the same time needs its own name (two workers sharing one name both "win" every claim). Every command prints JSON; an error prints `{"error": ...}` and exits 1.
+Set your name once: `export CONTRIB_SCOUT_AGENT=<your-name>`. Marking needs it, and claims are told apart by it alone, so every agent running at the same time needs its own name (two workers sharing one name both "win" every claim). Every command prints JSON; an error prints `{"error": ...}` and exits 1, or 2 when the command line itself could not be read.
 
 The tool informs and never decides. It tells you what it read and what it could not see; the judgment is yours.
 

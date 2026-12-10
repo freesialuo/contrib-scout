@@ -256,7 +256,7 @@ fn escape_search_words(args: Vec<OsString>) -> Vec<OsString> {
 
 fn main() -> ExitCode {
     let result = match Cli::try_parse_from(escape_search_words(std::env::args_os().collect())) {
-        Ok(cli) => run(cli),
+        Ok(cli) => run(cli).map_err(|error| (error, ExitCode::FAILURE)),
         Err(error)
             if matches!(
                 error.kind(),
@@ -265,7 +265,9 @@ fn main() -> ExitCode {
         {
             error.exit()
         }
-        Err(error) => Err(anyhow::anyhow!(usage_error(&error))),
+        // A command line that could not be read exits 2, as clap itself
+        // does: the call was wrong, not the read.
+        Err(error) => Err((anyhow::anyhow!(usage_error(&error)), ExitCode::from(2))),
     };
     let (text, code) = match result {
         Ok(Value::String(text)) => (text, ExitCode::SUCCESS),
@@ -273,10 +275,7 @@ fn main() -> ExitCode {
             serde_json::to_string_pretty(&value).unwrap_or_default(),
             ExitCode::SUCCESS,
         ),
-        Err(error) => (
-            json!({ "error": format!("{error:#}") }).to_string(),
-            ExitCode::FAILURE,
-        ),
+        Err((error, code)) => (json!({ "error": format!("{error:#}") }).to_string(), code),
     };
     // A reader that stops early (`| head`) is not an error worth a panic.
     let mut stdout = std::io::stdout().lock();

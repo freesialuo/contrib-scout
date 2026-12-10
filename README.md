@@ -56,7 +56,7 @@ contrib-scout marks --tag ai:banned
 contrib-scout tags                            # tags in use, to reuse rather than invent synonyms
 ```
 
-Everything prints JSON (`policy --text` prints plain text); an error prints `{"error": ...}` and exits 1. Global options: `--agent`, `--db` (or `CONTRIB_SCOUT_DB`), and `--refresh` (ask GitHub again even if the cache is fresh). Cache lifetimes: searches 6 h, policy files 24 h, issue lists 30 min, single issues 10 min.
+Everything prints JSON (`policy --text` prints plain text); an error prints `{"error": ...}` and exits 1, or 2 when the command line itself could not be read. Global options: `--agent`, `--db` (or `CONTRIB_SCOUT_DB`), and `--refresh` (ask GitHub again even if the cache is fresh). Cache lifetimes: searches 6 h, policy files 24 h, issue lists 30 min, single issues 10 min.
 
 ## Upgrading from 0.2
 
