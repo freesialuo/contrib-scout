@@ -1177,7 +1177,7 @@ fn underline(line: &str) -> Option<char> {
 
 /// ATX (`## x`), underlined and `<h2>` headings outside fenced code.
 /// Underline levels follow the order the characters first appear in (in
-/// Markdown `=` is 1 and `-` is 2).
+/// Markdown only `=`, level 1, and `-`, level 2, underline).
 fn headings(lines: &[&str], markdown: bool) -> Vec<Heading> {
     let mut found = Vec::new();
     let mut fence: Option<(char, usize)> = None;
@@ -1197,7 +1197,10 @@ fn headings(lines: &[&str], markdown: bool) -> Vec<Heading> {
         if indented || text.is_empty() {
             continue;
         }
-        if text.starts_with("```") || text.starts_with("~~~") {
+        // Not a one-line code span: "```x```".
+        if (text.starts_with("```") && !text.trim_start_matches('`').contains('`'))
+            || text.starts_with("~~~")
+        {
             let mark = text.chars().next().unwrap_or('`');
             fence = Some((mark, text.len() - text.trim_start_matches(mark).len()));
             continue;
@@ -1211,6 +1214,7 @@ fn headings(lines: &[&str], markdown: bool) -> Vec<Heading> {
             continue;
         }
         let next = lines.get(i).and_then(|next| underline(next));
+        let next = next.filter(|mark| !markdown || matches!(mark, '=' | '-'));
         if let (None, Some(mark)) = (underline(line), next) {
             let level = match underlines.iter().position(|&c| c == mark) {
                 Some(position) => position + 1,
@@ -1230,29 +1234,51 @@ fn headings(lines: &[&str], markdown: bool) -> Vec<Heading> {
     found
 }
 
-/// Whether a README heading introduces contribution or AI rules.
-fn heading_matches(text: &str) -> bool {
+/// Whether a README heading introduces contribution or AI rules: an AI word
+/// counts only next to a rule word (`AI policy`, `AI Coding Assistant`) and
+/// never in the title or a level-1 heading (`title`), which name the project.
+/// A heading that is just `Contributors` heads a list of people.
+fn heading_matches(text: &str, title: bool) -> bool {
+    const AI: &[&str] = &[
+        "ai",
+        "genai",
+        "llm",
+        "llms",
+        "agent",
+        "agents",
+        "copilot",
+        "generative",
+    ];
+    const RULE: &[&str] = &[
+        "policy",
+        "policies",
+        "usage",
+        "use",
+        "generated",
+        "assisted",
+        "assistant",
+        "assistants",
+        "disclosure",
+        "guidelines",
+        "llm",
+        "llms",
+    ];
+    let words = words(text);
+    let ai = words.iter().position(|w| AI.contains(&w.as_str()));
     ["贡献", "貢獻", "貢献"].iter().any(|w| text.contains(w))
-        || words(text).iter().any(|w| {
-            (w.starts_with("contribu") && w != "contributor" && w != "contributors")
-                || matches!(
-                    w.as_str(),
-                    "ai" | "llm"
-                        | "llms"
-                        | "genai"
-                        | "agent"
-                        | "agents"
-                        | "copilot"
-                        | "generative"
-                        | "hacking"
-                )
+        || words.iter().any(|w| w == "hacking")
+        || (words.iter().any(|w| w.starts_with("contribu"))
+            && !matches!(squash(text).as_str(), "contributor" | "contributors"))
+        || ai.is_some_and(|i| {
+            !title && (words.iter().enumerate()).any(|(j, w)| j != i && RULE.contains(&w.as_str()))
         })
 }
 
 struct Readme {
     /// Texts of the headings whose sections were kept.
     matched: Vec<String>,
-    /// Those sections, each up to the next heading of the same or a higher level.
+    /// Those sections, each up to the next heading of the same or a higher
+    /// level, or the next match.
     text: String,
     /// Every heading text (up to [`MAX_HEADINGS`]).
     headings: Vec<String>,
@@ -1261,17 +1287,23 @@ struct Readme {
 fn readme_sections(readme: &str, markdown: bool) -> Readme {
     let lines: Vec<&str> = readme.lines().collect();
     let found = headings(&lines, markdown);
+    let matching: Vec<usize> = (0..found.len())
+        .filter(|&k| heading_matches(&found[k].text, k == 0 || found[k].level == 1))
+        .collect();
     let mut matched = Vec::new();
     let mut parts = Vec::new();
-    let mut covered = 0;
-    for (k, heading) in found.iter().enumerate() {
-        if heading.line < covered || !heading_matches(&heading.text) {
-            continue;
-        }
-        let end = found[k + 1..]
+    // End of the section being read; a match inside it starts a part of its own.
+    let mut until = 0;
+    for (n, &k) in matching.iter().enumerate() {
+        let heading = &found[k];
+        until = found[k + 1..]
             .iter()
             .find(|next| next.level <= heading.level)
-            .map_or(lines.len(), |next| next.line);
+            .map_or(lines.len(), |next| next.line)
+            .max(until);
+        let end = matching
+            .get(n + 1)
+            .map_or(until, |&next| found[next].line.min(until));
         let mut section = &lines[heading.line..end];
         // Blank lines and the next heading's overline.
         while let [rest @ .., last] = section {
@@ -1282,7 +1314,6 @@ fn readme_sections(readme: &str, markdown: bool) -> Readme {
         }
         parts.push(section.join("\n"));
         matched.push(heading.text.clone());
-        covered = end;
     }
     Readme {
         matched,
@@ -1655,7 +1686,10 @@ impl Listing {
         // `README.md`, `readme.rst`, `README`; not `README.cross`. A README
         // that is a symbolic link is reported as one, with its target.
         let root_readme = !org && dir.is_empty() && stem == "readme" && is_text_file(name);
-        let readme = root_readme && !symlink && self.readme.is_none();
+        // With `README` and `README.md`, the one with an extension.
+        let readme = root_readme
+            && !symlink
+            && (self.readme.as_ref()).is_none_or(|old| !old.contains('.') && name.contains('.'));
         let policy = (root_readme && symlink)
             || match folder {
                 Some(Folder::Templates) => is_text_file(name),
@@ -1667,6 +1701,7 @@ impl Listing {
                 None => is_policy_file(name, !matches!(dir, "" | ".github")),
             };
         if readme {
+            self.wanted.retain(|w| !w.readme);
             self.readme = Some(path.clone());
         } else if !policy {
             if !org && folder.is_none() && is_other_doc(name, dir) {
@@ -2287,12 +2322,42 @@ mod tests {
                 "  ## Contributing\nok\n    ## not a heading\nstill",
             ),
             ("# 项目\n## 贡献\n欢迎\n## 许可\nMIT", true, &["贡献"], "## 贡献\n欢迎"),
+            // A match inside another one is a part of its own, not skipped.
             (
-                "# T\n## Contributing\nx\n### AI use\ny\n## License\nz",
+                "# T\n## Contributing\nx\n### AI use\ny\n### Tests\nt\n## License\nz",
+                true,
+                &["Contributing", "AI use"],
+                "## Contributing\nx\n\n### AI use\ny\n### Tests\nt",
+            ),
+            (
+                "# Contributing\nintro\n## AI policy\nno AI\n## Style\ntabs",
+                true,
+                &["Contributing", "AI policy"],
+                "# Contributing\nintro\n\n## AI policy\nno AI\n## Style\ntabs",
+            ),
+            // An AI word in the title or a level-1 heading names the project
+            // (ai-agents-for-beginners); without a rule word it is not a rule (lsd).
+            (
+                "# AI Agents for Beginners - A Course\nintro\n## Lessons\nx\n## Contributing\nPRs\n## Trademarks\nt",
                 true,
                 &["Contributing"],
-                "## Contributing\nx\n### AI use\ny",
+                "## Contributing\nPRs",
             ),
+            (
+                "# LSD\n### Pochi is an AI agent designed for software development.\nsponsor\n# AI usage\nx\n# Contributing\nyes",
+                true,
+                &["Contributing"],
+                "# Contributing\nyes",
+            ),
+            (
+                "# T\n## Contributors Guide\na\n## For Contributors\nb\n## Contributors ✨\nc",
+                true,
+                &["Contributors Guide", "For Contributors"],
+                "## Contributors Guide\na\n\n## For Contributors\nb",
+            ),
+            // A one-line code span opens no fence; `~~~` under a line opens one.
+            ("# T\n```x```\n## Contributing\nok", true, &["Contributing"], "## Contributing\nok"),
+            ("# T\nContributing\n~~~\ncode\n~~~\n## Hacking\nh", true, &["Hacking"], "## Hacking\nh"),
             (
                 "# T\n## AI Policy\nno AI\n## Install\nx\n## Contributing\nPRs\n",
                 true,
@@ -3022,9 +3087,10 @@ mod tests {
 
     #[test]
     fn readme_without_rules_still_lists_its_headings() {
+        // systemd: `README` and `README.md`; the one with an extension is read.
         let api = fake(
             listing(
-                vec![blob("README.cross"), blob("readme.rst")],
+                vec![blob("README"), blob("README.cross"), blob("readme.rst")],
                 vec![],
                 vec![],
             ),
