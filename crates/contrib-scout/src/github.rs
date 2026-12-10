@@ -1070,8 +1070,9 @@ fn normalize(path: &str) -> String {
     parts.join("/")
 }
 
-/// A `--path` as a repository path: no `./`, leading `/`, `..` or `#anchor`.
-/// [`policy_files`] applies it; the cache key may too.
+/// A `--path` written as a path, as a repository path: no `./`, leading `/`,
+/// `..` or `#anchor`. The caller of [`policy_files`] applies it; a path taken
+/// from a URL ([`own_path`]) keeps a `#` that is part of a file's name.
 pub fn clean_path(path: &str) -> String {
     normalize(path.trim().split('#').next().unwrap_or_default())
 }
@@ -1848,7 +1849,7 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
         ..
     } = listing;
     let mut extras: Vec<String> = Vec::new();
-    for path in extra.iter().map(|p| clean_path(p)) {
+    for path in extra.iter().map(|p| normalize(p.trim())) {
         if !extras.contains(&path) {
             extras.push(path);
         }
@@ -2973,6 +2974,7 @@ mod tests {
             listing(vec![], vec![], vec![]),
             &[
                 ("docs/x.md", text("rules")),
+                ("docs/#1 x.md", text("spec")),
                 (
                     "docs",
                     json!({ "entries": [{ "name": "x.md", "type": "blob" }, { "name": "sub", "type": "tree" }] }),
@@ -2986,8 +2988,10 @@ mod tests {
         let out = run(
             &api,
             &[
-                "./docs/x.md#top",
+                "./docs/x.md",
                 "/docs/x.md",
+                // The caller cuts a written `#anchor`; here `#` is in the name.
+                "docs/#1 x.md",
                 "docs/",
                 "logo.bin",
                 "gone.md",
@@ -2997,6 +3001,7 @@ mod tests {
             out["files"],
             json!([
                 { "source": "o/r", "path": "docs/x.md", "section": null, "file_bytes": 5, "truncated": false, "text": "rules" },
+                { "source": "o/r", "path": "docs/#1 x.md", "section": null, "file_bytes": 4, "truncated": false, "text": "spec" },
                 { "source": "o/r", "path": "docs", "is_directory": true, "entries": ["x.md", "sub/"] },
                 { "source": "o/r", "path": "logo.bin", "binary": true, "file_bytes": 9 },
                 { "source": "o/r", "path": "gone.md", "missing": true },

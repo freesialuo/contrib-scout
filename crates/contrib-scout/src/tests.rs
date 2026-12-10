@@ -1120,4 +1120,14 @@ fn policy_says_what_github_says_and_reads_only_the_paths_asked_for() {
     // Anything else on the web is not a file of this repository.
     let error = policy(&["https://example.com/rules".to_owned()], false).unwrap_err();
     assert!(error.to_string().contains("open it yourself"), "{error}");
+
+    // A URL's escapes are read: `%23` is a `#` in the file's name, not an anchor.
+    api.graphql.borrow_mut().extend([
+        readme_listing(),
+        json!({"data": { "f0": file("the spec") }}),
+    ]);
+    let url = "https://github.com/o/r/blob/main/docs/%231%20Style.md#L3".to_owned();
+    let out = policy(&[url], false).unwrap();
+    assert_eq!(out["files"][0]["path"], "docs/#1 Style.md", "{out}");
+    assert_eq!(out["files"][0]["text"], "the spec");
 }
