@@ -947,3 +947,51 @@ fn policy_text_shows_what_the_json_knows() {
     assert!(text.contains("==> o/r/README.md <== (only its Contributing section)\n"));
     assert!(text.contains("==> o/r/CONTRIBUTING.md <== (truncated)\n"));
 }
+
+#[test]
+fn list_and_search_pass_on_what_github_said_about_the_answer() {
+    let mut store = store("answer-facts");
+    let api = FakeApi::default();
+    // Three open issues, one listed, under a repository that has since moved.
+    api.graphql
+        .borrow_mut()
+        .push(json!({"data": {"repository": {
+            "nameWithOwner": "New/Name", "isArchived": false, "hasIssuesEnabled": true,
+            "issues": {
+                "totalCount": 3,
+                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                "nodes": [issue_node(1, "2020-01-01T00:00:00Z")],
+            },
+        }}}));
+    let out = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .issues(&"o/r".parse().unwrap(), 20)
+    .unwrap();
+    assert_eq!(out["capped"], json!(true));
+    assert_eq!(out["order"], json!("updated_at desc"));
+    assert_eq!(out["issues_enabled"], json!(true));
+    assert_eq!(out["moved_to"], json!("new/name"));
+
+    api.rest
+        .borrow_mut()
+        .push(json!({"total_count": 9, "incomplete_results": true, "items": []}));
+    let out = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .search(
+        SearchArgs {
+            query: vec!["q".into()],
+            limit: 30,
+            sort: None,
+            hide_marked: false,
+        },
+        true,
+    )
+    .unwrap();
+    assert_eq!(out["incomplete"], json!(true));
+}

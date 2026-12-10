@@ -591,13 +591,18 @@ impl App<'_> {
             }
             items.push(item);
         }
-        Ok(json!({
+        let mut out = json!({
             "query": query,
             "total": fetched.value["total"],
             "hidden_marked": hidden,
             "items": items,
             "meta": meta(&fetched),
-        }))
+        });
+        // GitHub timed out part of the search: the items are not the whole answer.
+        if fetched.value["incomplete"] == json!(true) {
+            out["incomplete"] = json!(true);
+        }
+        Ok(out)
     }
 
     fn policy(self, repo: &Repo, paths: &[String], text: bool) -> Result<Value> {
@@ -745,18 +750,27 @@ impl App<'_> {
         if limit > 0 {
             unmarked.truncate(limit);
         }
-        Ok(json!({
+        let mut out = json!({
             "repo": repo,
             "repo_mark": self.repo_mark(repo)?,
             "archived": fetched.value["archived"],
+            "issues_enabled": fetched.value["issues_enabled"],
             "open_issues": fetched.value["open_issues"],
             "listed": listed.len(),
+            // More open issues than were listed: `order` says which were kept.
+            "capped": fetched.value["capped"],
+            "order": fetched.value["order"],
             "unmarked_total": unmarked_total,
             "unmarked": unmarked,
             "changed_since_marked": changed,
             "marked": marked,
             "meta": meta(&fetched),
-        }))
+        });
+        // The repository was renamed: marks and cache stay under the name asked for.
+        if let Some(moved) = fetched.value.get("moved_to") {
+            out["moved_to"] = moved.clone();
+        }
+        Ok(out)
     }
 
     fn issue(self, target: &Target) -> Result<Value> {
