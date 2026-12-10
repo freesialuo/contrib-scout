@@ -1485,6 +1485,45 @@ fn is_image(target: &str) -> bool {
         .is_some_and(|ext| IMAGE_EXTENSIONS.contains(&ext.as_str()))
 }
 
+/// A URL path with its `%XX` escapes read (`AI%20Policy.md` names
+/// `AI Policy.md`). Left as written when that gives no text or a control
+/// character.
+fn percent_decode(path: &str) -> String {
+    let hex = |byte: Option<&u8>| byte.and_then(|b| char::from(*b).to_digit(16));
+    let bytes = path.as_bytes();
+    let (mut out, mut at) = (Vec::with_capacity(bytes.len()), 0);
+    while let Some(&byte) = bytes.get(at) {
+        match (byte, hex(bytes.get(at + 1)), hex(bytes.get(at + 2))) {
+            (b'%', Some(high), Some(low)) => {
+                out.push(u8::try_from(high * 16 + low).unwrap_or(b'%'));
+                at += 3;
+            }
+            _ => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8(out)
+        .ok()
+        .filter(|decoded| !decoded.contains(char::is_control))
+        .unwrap_or_else(|| path.to_owned())
+}
+
+/// A repository path as the path of a URL: the reverse of [`percent_decode`]
+/// for the ASCII characters a URL cannot carry as they are.
+fn percent_encode(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        if !c.is_ascii() || c.is_ascii_alphanumeric() || "/-._~".contains(c) {
+            out.push(c);
+        } else {
+            out.push_str(&format!("%{:02X}", u32::from(c)));
+        }
+    }
+    out
+}
+
 /// The path of a `https://github.com/{repo}/blob|tree/{ref}/{path}` URL.
 pub fn own_path(url: &str, repo: &Repo) -> Option<String> {
     let mut parts = url.split_once("://")?.1.splitn(6, '/');
@@ -1496,7 +1535,9 @@ pub fn own_path(url: &str, repo: &Repo) -> Option<String> {
         parts.next()?,
         parts.next()?,
     );
-    let path = normalize(path.split(['#', '?']).next().unwrap_or_default());
+    let path = normalize(&percent_decode(
+        path.split(['#', '?']).next().unwrap_or_default(),
+    ));
     (matches!(
         host.to_ascii_lowercase().as_str(),
         "github.com" | "www.github.com"
@@ -1561,6 +1602,13 @@ fn classify(
         return None;
     }
     let target = raw.split(['#', '?']).next().unwrap_or_default();
+    // A Markdown destination is a URL; a plain token is a path as written.
+    let decoded = if plain {
+        target.to_owned()
+    } else {
+        percent_decode(target)
+    };
+    let target = decoded.as_str();
     let resolved = if let Some(rooted) = target.strip_prefix('/') {
         normalize(rooted)
     } else if plain && !target.starts_with("./") && !target.starts_with("../") {
@@ -1829,7 +1877,11 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
     }
     let shown = |org: bool, path: &str| {
         if org {
-            format!("https://github.com/{}/.github/blob/HEAD/{path}", repo.owner)
+            format!(
+                "https://github.com/{}/.github/blob/HEAD/{}",
+                repo.owner,
+                percent_encode(path)
+            )
         } else {
             path.to_owned()
         }
@@ -2323,6 +2375,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_pasted_url_names_the_file_it_shows() {
+        let repo: Repo = "o/r".parse().unwrap();
+        let path = |url: &str| own_path(url, &repo);
+        assert_eq!(
+            path("https://github.com/o/r/blob/main/docs/AI%20Policy.md").as_deref(),
+            Some("docs/AI Policy.md")
+        );
+        assert_eq!(
+            path("https://github.com/o/r/blob/main/docs/%E6%96%87.md#L3").as_deref(),
+            Some("docs/文.md")
+        );
+        // An escaped `..` leaves the path no more than a written one does.
+        assert_eq!(
+            path("https://github.com/o/r/blob/main/docs/%2E%2E/%2E%2E/x.md").as_deref(),
+            path("https://github.com/o/r/blob/main/docs/../../x.md").as_deref()
+        );
+        // Not an escape, not text, a control character: as written.
+        for same in ["100%.md", "a%2", "a%ZZb.md", "a%FFb.md", "a%00b.md"] {
+            assert_eq!(percent_decode(same), same);
+        }
+    }
+
     fn links_of(text: &str, path: &str, known: &[&str]) -> Vec<String> {
         let known: HashSet<String> = known.iter().map(|k| (*k).to_owned()).collect();
         let repo: Repo = "o/r".parse().unwrap();
@@ -2398,6 +2473,13 @@ mod tests {
                  [z](https://github.com/O/R/blob/main/docs/z.md#a)",
                 ".github/CONTRIBUTING.md",
                 &[".github/docs/ai.md", "docs/ai.md", ".github/HACKING.md", "docs/z.md"],
+            ),
+            // A destination is a URL: `%20` is a space in the file's name.
+            (
+                "[p](docs/AI%20Policy.md) [u](https://github.com/o/r/blob/main/docs/AI%20Policy.md?plain=1) \
+                 [w](docs/100%25.md) [odd](docs/a%ZZb.md)",
+                "README.md",
+                &["docs/AI Policy.md", "docs/100%.md", "docs/a%ZZb.md"],
             ),
             // Paths, backticked or not, count only when they name a listed file.
             (
@@ -2974,7 +3056,9 @@ mod tests {
             files: vec![(
                 ".github",
                 ".github/CONTRIBUTING.md".to_owned(),
-                text("[ai](./AI.md) https://github.com/o/r/blob/main/docs/AI.md"),
+                text(
+                    "[ai](./AI.md) [c](./C%23%20AI.md) https://github.com/o/r/blob/main/docs/AI.md",
+                ),
             )],
             queries: RefCell::new(Vec::new()),
         };
@@ -2985,6 +3069,7 @@ mod tests {
             out["links"],
             json!([
                 "https://github.com/o/.github/blob/HEAD/.github/AI.md",
+                "https://github.com/o/.github/blob/HEAD/.github/C%23%20AI.md",
                 "https://github.com/o/r/blob/main/docs/AI.md"
             ])
         );
