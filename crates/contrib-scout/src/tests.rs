@@ -555,6 +555,51 @@ fn update_after_the_cached_copy_counts_as_changed() {
     assert_eq!(out["changed_since_marked"].as_array().unwrap().len(), 1);
 }
 
+#[test]
+fn a_copy_too_old_to_be_served_does_not_date_a_new_mark() {
+    let path = db_path("stale-row");
+    let mut store = Store::open(&path).unwrap();
+    let api = FakeApi::default();
+    // Updated yesterday; the only cached list is five days old.
+    let updated = (Utc::now() - chrono::TimeDelta::days(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let page = || issues_page(vec![issue_node(1, &updated)], None);
+    api.graphql.borrow_mut().extend([page(), page()]);
+    let repo: Repo = "o/r".parse().unwrap();
+    let app = |store: &mut Store| {
+        App {
+            store,
+            api: &api,
+            refresh: false,
+        }
+        .issues(&repo, 20)
+        .unwrap()
+    };
+    app(&mut store);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE cache SET fetched_at = ?1",
+            [Utc::now().timestamp_millis() - 5 * 86_400_000],
+        )
+        .unwrap();
+    // Marked today (say from a search result), without a fresh list.
+    store
+        .set_marks(
+            &["o/r#1".parse().unwrap()],
+            Status::Skip,
+            "taken",
+            &[],
+            "a",
+            false,
+        )
+        .unwrap();
+    let out = app(&mut store);
+    assert_eq!(api.calls.get(), 2, "the old list was fetched again");
+    assert_eq!(out["marked"][0]["number"], 1, "{out}");
+    assert!(out["changed_since_marked"].as_array().unwrap().is_empty());
+}
+
 fn marks_query(targets: &[&str], by: Option<&str>, status: Option<Status>) -> Command {
     Command::Marks {
         targets: targets.iter().map(|t| t.parse().unwrap()).collect(),

@@ -29,7 +29,7 @@
 
 agent 之间只靠名字区分：打标记必须有非空的名字，同时运行的每个 agent 要用各自的名字。
 
-issue 列表里的 `last_human_comment` / `maintainer_replied` 忽略 bot 评论（自动分析、CI 报告），因为有些仓库每个 issue 都有 bot 的长评论，评论数因此失真。bot 的判断是：GitHub 的 Bot 类型、以 `[bot]` 结尾，或登录名以 `bot` / `robot` 结尾（`k8s-triage-robot`、`llvmbot` 这类账号是普通用户类型，其中有的还是组织成员）。列表看最近 10 条评论，`issue` 看取回的整串评论（最多 100 条）。`linked_prs` 的每一条带 `repo`：fork 或别的仓库里的同号 PR 不是本仓库的修复。
+issue 列表里的 `last_human_comment` / `maintainer_replied` 忽略 bot 评论（自动分析、CI 报告），因为有些仓库每个 issue 都有 bot 的长评论，评论数因此失真。bot 的判断是：GitHub 的 Bot 类型、以 `[bot]` 结尾，或登录名以 `bot` / `robot` 结尾、含有 `-bot-`（`k8s-triage-robot`、`llvmbot` 这类账号是普通用户类型，其中有的还是组织成员）。列表看最近 10 条评论，`issue` 看取回的整串评论（最多 100 条）。`linked_prs` 的每一条带 `repo`：fork 或别的仓库里的同号 PR 不是本仓库的修复。
 
 ## 标记
 
@@ -47,7 +47,7 @@ issue 列表里的 `last_human_comment` / `maintainer_replied` 忽略 bot 评论
 
 新标签不拦截：`mark` 照常写入从未出现过的标签；只有当已有标签看起来是同一个意思时（同命名空间，并且有相同或前 5 个字符相同的词，`required`、`needs`、`no` 这类泛词不算），才在输出的 `new_tags` 里列出来作为提示。没有相似标签就没有提示。
 
-“变更”规则只有一条：GitHub 上 issue 的 `updated_at` 晚于标记所依据的那份数据（`seen_at`；没有时退回标记时间），就视为标记过时，issue 回到 `changed_since_marked` 里重新给人看。用 `seen_at` 而不是标记时间，是因为 agent 判断时看的可能是 30 分钟前的缓存（搜索是 6 小时），缓存之后、标记之前的更新否则永远不会被提示。仓库标记不会因为有新 push 而失效。
+“变更”规则只有一条：GitHub 上 issue 的 `updated_at` 晚于标记所依据的那份数据（`seen_at`；没有时退回标记时间），就视为标记过时，issue 回到 `changed_since_marked` 里重新给人看。用 `seen_at` 而不是标记时间，是因为 agent 判断时看的可能是最多 30 分钟前的缓存，缓存之后、标记之前的更新否则永远不会被提示。只认仍在有效期内的缓存行（issue 10 分钟、列表 30 分钟）：过期的行已经不会再被读到，不能代表标记者看到的内容，这时用标记时间。从搜索结果直接打的标记也用标记时间。仓库标记不会因为有新 push 而失效。
 
 ## 命令
 
@@ -66,4 +66,4 @@ v0.2 的门禁（gate start / gate pr）、本地 claim 租约、配额预留与
 
 缓存窗口（issue 列表最多 30 分钟）有意保留：不为消除它增加请求，需要最新数据时用 `--refresh`。
 
-`mark` 不校验目标是否存在，也不拒绝 PR 链接（`search issues` 的结果里本来就有 PR）；最终标记不强制要求备注。这些都交给 agent 自己判断。不为极端工况加固：超大编号、只读数据库文件、上百 KB 的备注、读操作不是快照等。
+`mark` 不校验目标是否存在，也不拒绝 PR 链接（`search issues` 的结果里本来就有 PR）；除 `skip` 必须带备注（否则后来者无从知道为什么跳过）外，备注不强制。这些都交给 agent 自己判断。不为极端工况加固：超大编号、只读数据库文件、上百 KB 的备注、读操作不是快照等。

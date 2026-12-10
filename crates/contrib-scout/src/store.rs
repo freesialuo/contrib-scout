@@ -462,17 +462,29 @@ fn query_marks(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Res
     Ok(marks)
 }
 
-/// For an issue: when the newest cached copy of it an agent could have read
-/// was fetched (its own entry or its repository's issue list, keyed as in
-/// `main.rs`), at most `now`; `now` when nothing is cached. `None` for a
-/// repository, whose marks are not lifted by updates.
+/// For an issue: when the newest cached copy of it an agent could have been
+/// served was fetched (its own entry or its repository's issue list, keyed
+/// as in `main.rs`), at most `now`. A copy past its lifetime is not served
+/// any more, so it says nothing about what the marker read: then, and when
+/// nothing is cached, `now`. `None` for a repository, whose marks are not
+/// lifted by updates.
 fn seen_at(conn: &Connection, target: &Target, now: i64) -> Result<Option<i64>> {
     let Target::Issue(repo, _) = target else {
         return Ok(None);
     };
+    let since = |ttl: std::time::Duration| {
+        now.saturating_mul(1000)
+            .saturating_sub(i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX))
+    };
     let fetched: Option<i64> = conn.query_row(
-        "SELECT MAX(fetched_at) FROM cache WHERE key IN (?1, ?2)",
-        params![format!("issue:{target}"), format!("issues:{}", repo.key())],
+        "SELECT MAX(fetched_at) FROM cache
+         WHERE (key = ?1 AND fetched_at >= ?2) OR (key = ?3 AND fetched_at >= ?4)",
+        params![
+            format!("issue:{target}"),
+            since(crate::ISSUE_TTL),
+            format!("issues:{}", repo.key()),
+            since(crate::ISSUES_TTL),
+        ],
         |row| row.get(0),
     )?;
     Ok(Some(fetched.map_or(now, |millis| (millis / 1000).min(now))))
