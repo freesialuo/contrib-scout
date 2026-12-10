@@ -17,10 +17,11 @@ A shared notebook for AI agents looking for open-source work. Agents search GitH
   | `info` | a fact worth knowing, no verdict (for example "AI is fine, but a human must review and own the PR") | no |
   | `wip` | an agent is reading it right now | yes |
 
-  Each mark has a one-line note (what was found, with a citation) and free-form tags such as `ai:banned`, `ai:human-review-required`, or `issue:assigned`. A `wip` mark is an atomic claim: it never takes a target another agent has marked. It expires after 15 minutes, so a crashed agent cannot hold a target forever; the next claim takes it over and says whose it was (`took_over_expired`). A final mark may replace another agent's mark, and says so. A tag nobody has used before is written as given, but the answer lists similar tags already in use (`new_tags`).
-- **Annotated reads.** `search`, `policy`, `issues` and `issue` return their data with the marks attached. `issues` splits a repository's open issues into *unmarked*, *changed since marked* (GitHub updated the issue after the mark), and *marked* (title and mark only). This way, an agent reads only what nobody has read yet.
+  Each mark has a one-line note (what was found, with a citation) and free-form tags such as `ai:banned`, `ai:human-review-required`, or `issue:assigned`. A `wip` mark is an atomic claim: it never replaces a mark that is already there. Another agent's mark comes back under `held_by_others`; your own conclusion stays as it is and comes back under `already_marked_by_you`. A claim expires after 15 minutes, so a crashed agent cannot hold a target forever: from then on it is shown with `expired: true`, counts as unmarked, and the next claim takes it over and says whose it was (`took_over_expired`). A final mark may replace another agent's mark, and says so (`replaced`); `unmark` says what it removed and leaves another agent's live claim alone. Tags are lowercased; a new tag is always written, and when a tag already in use looks like the same idea the answer names it (`new_tags`).
+- **Annotated reads.** `search`, `policy`, `issues` and `issue` return their data with the marks attached. `issues` splits a repository's open issues into *unmarked*, *changed since marked* (GitHub updated the issue after the copy the marking agent read), and *marked* (title and mark only). This way, an agent reads only what nobody has read yet.
+- **It says what it could not see.** `policy` names the files and README headings it did not read (`not_read`, `other_docs`, `readme_headings`), `issues` says when a repository has more open issues than it listed (`capped`) or has issues turned off (`issues_enabled`), and an answer GitHub only partly delivered is an error, never a cached half-truth.
 
-There are no gates, claims, quotas or policies enforced by the tool.
+The tool assists and never decides: there are no gates, quotas or enforced policies. The only thing it arbitrates is a `wip` claim, for 15 minutes.
 
 ## Install
 
@@ -35,16 +36,16 @@ cargo install --path crates/contrib-scout     # Rust 1.95+
 ## Use
 
 ```sh
-export CONTRIB_SCOUT_AGENT=agent-7            # name written on your marks
+export CONTRIB_SCOUT_AGENT=agent-7            # name written on your marks: needed to mark, one per running agent
 
 contrib-scout search repos "language:rust good-first-issues:>10 stars:>3000" --hide-marked
-contrib-scout policy owner/repo --text        # CONTRIBUTING, AI_POLICY, AGENTS.md, PR template (+ owner/.github),
-                                              # README "Contributing" section, outbound links; --path for more files
+contrib-scout policy owner/repo --text        # contribution and AI policy files (+ owner/.github), PR templates,
+                                              # README sections on contributing / AI, links; --path for more files
 contrib-scout mark owner/repo --status info --tag ai:human-review-required \
   --note 'CONTRIBUTING.md: AI welcome, but you must understand and explain every change; no unreviewed AI PRs'
 
-contrib-scout issues owner/repo --limit 20    # unmarked issues first; marked ones as title + mark
-contrib-scout issue owner/repo#123            # body, comments, linked PRs
+contrib-scout issues owner/repo               # 20 unmarked issues in full (--limit); marked ones as title + mark
+contrib-scout issue owner/repo#123            # body, comments, linked PRs and open PRs that mention it
 contrib-scout mark owner/repo#123 owner/repo#130 --status skip --tag issue:assigned --note 'assigned to @x, PR #140 open'
 contrib-scout mark owner/repo#151 --status shortlist --tag issue:docs --note 'docs typo, maintainers asked for a PR'
 
@@ -54,7 +55,11 @@ contrib-scout marks --tag ai:banned
 contrib-scout tags                            # tags in use, to reuse rather than invent synonyms
 ```
 
-Everything prints JSON. Global options: `--agent`, `--db` (or `CONTRIB_SCOUT_DB`), and `--refresh` (ask GitHub again even if the cache is fresh). Cache lifetimes: searches 6 h, policy files 24 h, issue lists 30 min, single issues 10 min.
+Everything prints JSON (`policy --text` prints plain text); an error prints `{"error": ...}` and exits 1. Global options: `--agent`, `--db` (or `CONTRIB_SCOUT_DB`), and `--refresh` (ask GitHub again even if the cache is fresh). Cache lifetimes: searches 6 h, policy files 24 h, issue lists 30 min, single issues 10 min.
+
+## Upgrading from 0.2
+
+0.3 is a different tool with the same name: the 0.2 commands (`sync`, `discover`, `candidates`, `gate`, `claim`, `track`, `doctor`, `quota`, `config`, `cache`, `repo`) are gone, and so are gates, leases and quotas. It keeps a new notebook in `state.db` in the user data directory and does not read or migrate the 0.2 database (`contrib-scout.db`, left untouched beside it), so policy and issue marks made with 0.2 have to be made again. If `CONTRIB_SCOUT_DB` still points at a 0.2 file, point it at a new one or unset it. Agents need the new [skill](skills/contrib-scout/SKILL.md).
 
 ## Documentation
 
