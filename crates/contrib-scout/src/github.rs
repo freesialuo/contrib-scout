@@ -827,8 +827,6 @@ use std::collections::{HashMap, HashSet};
 const AI_WORDS: &[&str] = &[
     "ai",
     "genai",
-    "llm",
-    "llms",
     "agent",
     "agents",
     "claude",
@@ -836,6 +834,14 @@ const AI_WORDS: &[&str] = &[
     "copilot",
     "cursorrules",
 ];
+
+/// Name words that make an AI word, or `llm`, a policy: `AI_POLICY`, `llm-usage`.
+const POLICY_WORDS: &[&str] = &["policy", "policies", "guidelines", "usage", "disclosure"];
+
+/// Stems, as written, of agent instructions: the only AI names enough on
+/// their own in `docs/`, `doc/` and `Documentation/`, whose product
+/// documentation (`docs/agent.md`, `docs/agents.md`) is full of AI words.
+const AGENT_FILES: &[&str] = &["AGENTS", "CLAUDE", "GEMINI", "copilot-instructions"];
 
 /// Whole stems (lowercase, `-` read as `_`) of policy files whose words say
 /// nothing on their own.
@@ -972,15 +978,22 @@ fn is_ai_name(name: &str) -> bool {
         .any(|w| AI_WORDS.contains(&w.as_str()))
 }
 
-/// Whether a file stem or folder name reads like a contribution / AI policy.
-/// A list of people (`CONTRIBUTORS`) does not.
-fn policy_name(stem: &str) -> bool {
-    let squashed = squash(stem);
+/// Whether a file or folder name reads like a contribution / AI policy (in
+/// a plain docs directory, `in_docs`, an AI word needs a policy word or must
+/// be an agent instructions file). A list of people (`CONTRIBUTORS`) does not.
+fn policy_name(name: &str, in_docs: bool) -> bool {
+    let stem = stem(name);
+    let words = words(&stem);
+    let any = |set: &[&str]| words.iter().any(|w| set.contains(&w.as_str()));
     POLICY_STEMS.contains(&stem.replace('-', "_").as_str())
-        || (!matches!(squashed.as_str(), "contributor" | "contributors")
-            && words(stem)
-                .iter()
-                .any(|w| AI_WORDS.contains(&w.as_str()) || w.starts_with("contribut")))
+        || (words.iter().any(|w| w.starts_with("contribut"))
+            && !matches!(squash(&stem).as_str(), "contributor" | "contributors"))
+        || (any(POLICY_WORDS) && (any(AI_WORDS) || any(&["llm", "llms"])))
+        || if in_docs {
+            AGENT_FILES.contains(&name.split('.').next().unwrap_or_default())
+        } else {
+            any(AI_WORDS)
+        }
 }
 
 fn is_text_file(name: &str) -> bool {
@@ -989,8 +1002,8 @@ fn is_text_file(name: &str) -> bool {
         .is_none_or(|ext| TEXT_EXTENSIONS.contains(&ext.as_str()))
 }
 
-fn is_policy_file(name: &str) -> bool {
-    is_text_file(name) && policy_name(&stem(name))
+fn is_policy_file(name: &str, in_docs: bool) -> bool {
+    is_text_file(name) && policy_name(name, in_docs)
 }
 
 /// What is read inside a folder looked into.
@@ -1010,9 +1023,10 @@ fn policy_folder(name: &str) -> Option<Folder> {
         None
     } else if lower.replace('-', "_") == "pull_request_template" {
         Some(Folder::Templates)
-    } else if words(&lower).iter().any(|w| w.starts_with("contribut")) && policy_name(&lower) {
+    } else if words(&lower).iter().any(|w| w.starts_with("contribut")) && policy_name(&lower, false)
+    {
         Some(Folder::Contributing)
-    } else if policy_name(&lower) || POLICY_FOLDERS.contains(&lower.as_str()) {
+    } else if policy_name(&lower, false) || POLICY_FOLDERS.contains(&lower.as_str()) {
         Some(Folder::Other)
     } else {
         None
@@ -1646,10 +1660,11 @@ impl Listing {
             || match folder {
                 Some(Folder::Templates) => is_text_file(name),
                 Some(Folder::Contributing) => {
-                    is_policy_file(name)
+                    is_policy_file(name, false)
                         || (is_text_file(name) && matches!(stem.as_str(), "readme" | "index"))
                 }
-                _ => is_policy_file(name),
+                Some(Folder::Other) => is_policy_file(name, false),
+                None => is_policy_file(name, !matches!(dir, "" | ".github")),
             };
         if readme {
             self.readme = Some(path.clone());
@@ -1846,16 +1861,22 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
     };
 
     // At most MAX_FILES policy files, MAX_FOLDER_FILES of them from any one
-    // folder looked into: the root's before deeper ones, AI files before the
-    // rest; the others are named under `not_read`.
+    // folder looked into: the root's before deeper ones; at one depth
+    // contributing guides and PR templates, then AI files, then the rest;
+    // the others are named under `not_read`.
     let mut ranked: Vec<usize> = (0..wanted.len())
         .filter(|&i| !wanted[i].readme && !wanted[i].extra)
         .collect();
     ranked.sort_by_key(|&i| {
+        let w = &wanted[i];
+        let name = w.path.rsplit('/').next().unwrap_or_default();
+        let first =
+            stem(name).starts_with("contribut") || squash(&w.path).contains("pullrequesttemplate");
         (
-            wanted[i].path.matches('/').count(),
-            !wanted[i].ai,
-            wanted[i].org,
+            w.path.matches('/').count(),
+            !first,
+            !is_ai_name(name),
+            w.org,
         )
     });
     let mut dropped: HashSet<usize> = HashSet::new();
@@ -2136,11 +2157,9 @@ mod tests {
             "SubmittingPatches",
             "CONTRIBUTOR_GUIDE.md",
             "ai_policy_old_notes",
-            "llms.txt",
-            // Known false positive, accepted.
-            "PASSWORD_AGENTS.md",
+            "llm-usage.rst",
         ] {
-            assert!(is_policy_file(name), "{name}");
+            assert!(is_policy_file(name, false), "{name}");
         }
         for name in [
             "README.md",
@@ -2155,8 +2174,37 @@ mod tests {
             // Not text: an image or source file is never a policy.
             "agents-of-change.png",
             "agent.go",
+            // `llm` alone is an index for models, not a rule.
+            "llms.txt",
+            "llms-full.txt",
         ] {
-            assert!(!is_policy_file(name), "{name}");
+            assert!(!is_policy_file(name, false), "{name}");
+        }
+        // In docs/ an AI word alone is product documentation (pydantic-ai,
+        // openai-agents-python, systemd).
+        for name in [
+            "AGENTS.md",
+            "CLAUDE.md",
+            "GEMINI.md",
+            "copilot-instructions.md",
+            "AI_POLICY.md",
+            "ai-usage.md",
+            "GENAI_GUIDELINES.md",
+            "contributing.md",
+            "CONTRIBUTE.md",
+            "SubmittingPatches",
+        ] {
+            assert!(is_policy_file(name, true), "{name}");
+        }
+        for name in [
+            "agent.md",
+            "agents.md",
+            "running_agents.md",
+            "multi_agent.md",
+            "PASSWORD_AGENTS.md",
+            "version-policy.md",
+        ] {
+            assert!(!is_policy_file(name, true), "{name}");
         }
         assert!(is_ai_name("AI_GUIDELINES.md") && is_ai_name(".cursorrules"));
         assert!(!is_ai_name("CONTRIBUTING.md"));
@@ -2693,16 +2741,73 @@ mod tests {
     }
 
     #[test]
+    fn product_docs_do_not_crowd_out_the_contributing_guide() {
+        // pydantic-ai: CONTRIBUTING.md -> docs/contributing.md among AI product docs.
+        let mut docs: Vec<Value> = [
+            "agent.md",
+            "agents.md",
+            "running_agents.md",
+            "llms-full.txt",
+            "PASSWORD_AGENTS.md",
+            "AGENTS.md",
+            "ai-usage.md",
+            "contributing.md",
+        ]
+        .iter()
+        .map(|n| blob(n))
+        .collect();
+        docs.extend((0..12).map(|i| blob(&format!("ai-guidelines-{i}.md"))));
+        let api = fake(
+            listing(
+                vec![symlink("CONTRIBUTING.md"), blob("AGENTS.md")],
+                vec![blob("pull_request_template.md")],
+                docs,
+            ),
+            &[
+                ("CONTRIBUTING.md", text("docs/contributing.md")),
+                ("docs/contributing.md", text("How to contribute")),
+            ],
+        );
+        let out = run(&api, &[]);
+        let read = &api.queries.borrow()[1];
+        for path in [
+            "CONTRIBUTING.md",
+            ".github/pull_request_template.md",
+            "docs/contributing.md",
+            "docs/AGENTS.md",
+            "docs/ai-usage.md",
+        ] {
+            assert!(read.contains(&format!("\"HEAD:{path}\"")), "{path}");
+        }
+        for path in [
+            "agent.md",
+            "agents.md",
+            "running_agents.md",
+            "llms-full",
+            "PASSWORD",
+        ] {
+            assert!(!read.contains(&format!("\"HEAD:docs/{path}")), "{path}");
+        }
+        assert_eq!(paths(&out), ["CONTRIBUTING.md", "docs/contributing.md"]);
+        assert_eq!(out["files"][0]["symlink_to"], "docs/contributing.md");
+        assert!(!out["not_read"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("docs/contributing.md")));
+    }
+
+    #[test]
     fn reads_at_most_twelve_files_and_names_the_rest() {
-        let mut docs: Vec<Value> = (0..8)
-            .map(|i| blob(&format!("contributing-{i}.md")))
-            .collect();
-        docs.push(blob("ai-policy.md"));
+        let mut docs: Vec<Value> = vec![blob("ai-policy.md"), blob("AGENTS.md")];
+        docs.extend((0..8).map(|i| blob(&format!("contributing-{i}.md"))));
         let root = vec![blob("CONTRIBUTING.md"), blob("AGENTS.md")];
-        let github = vec![folder(
-            "PULL_REQUEST_TEMPLATE",
-            vec![blob("a.md"), blob("b.md"), blob("c.md"), blob("d.md")],
-        )];
+        let github = vec![
+            blob("pull_request_template.md"),
+            folder(
+                "PULL_REQUEST_TEMPLATE",
+                vec![blob("a.md"), blob("b.md"), blob("c.md"), blob("d.md")],
+            ),
+        ];
         let api = fake(listing(root, github, docs), &[]);
         let out = run(&api, &[]);
         let read = api.queries.borrow()[2]
@@ -2715,10 +2820,13 @@ mod tests {
             .iter()
             .map(|p| p.as_str().unwrap())
             .collect();
-        // Root first, then AI files, then the rest in listing order.
+        // Root first; at one depth contributing guides and PR templates,
+        // then AI files, then the rest, in listing order.
         assert_eq!(
             not_read,
             [
+                "docs/AGENTS.md",
+                ".github/PULL_REQUEST_TEMPLATE/a.md",
                 ".github/PULL_REQUEST_TEMPLATE/b.md",
                 ".github/PULL_REQUEST_TEMPLATE/c.md",
                 ".github/PULL_REQUEST_TEMPLATE/d.md",
