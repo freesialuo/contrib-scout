@@ -359,7 +359,7 @@ fn tag_hints(tags: &[String], counts: &BTreeMap<String, usize>) -> Vec<Value> {
                 .map(|(existing, &count)| (existing, count))
                 .collect();
             // The most used first.
-            similar.sort_by(|a, b| b.1.cmp(&a.1));
+            similar.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
             let similar: Vec<&String> = similar.iter().take(5).map(|(t, _)| *t).collect();
             (!similar.is_empty()).then(|| json!({ "tag": tag, "similar": similar }))
         })
