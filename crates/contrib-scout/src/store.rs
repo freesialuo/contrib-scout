@@ -18,7 +18,13 @@ use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const SCHEMA_VERSION: i64 = 1;
+/// Starts at 10, above every `user_version` the 0.1 / 0.2 layouts wrote, so a
+/// larger number can only mean a newer schema of this layout. Version 1 was
+/// this layout before `seen_at`, upgraded in place.
+const SCHEMA_VERSION: i64 = 10;
+
+/// A table both 0.1 and 0.2 databases have and this layout never will.
+const OLD_LAYOUT_TABLE: &str = "policy_marks";
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS cache (
@@ -67,9 +73,24 @@ impl Store {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
-        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let mut conn =
+            Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         conn.busy_timeout(Duration::from_secs(30))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        // Checked before anything is written, so an old file stays as it was.
+        let old_layout: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [OLD_LAYOUT_TABLE],
+            |row| row.get(0),
+        )?;
+        if old_layout {
+            let default = crate::default_db()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "the default".to_owned());
+            bail!(
+                "{} is a contrib-scout 0.2 (or older) database, which this version does not read: point --db / CONTRIB_SCOUT_DB at a new file, or unset it to use {default}",
+                path.display()
+            );
+        }
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version > SCHEMA_VERSION {
             bail!(
@@ -77,8 +98,15 @@ impl Store {
                 path.display()
             );
         }
-        conn.execute_batch(SCHEMA)?;
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        if version < SCHEMA_VERSION {
+            // A new file, or this layout at an older version: one writer
+            // upgrades it, the others see the result.
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(SCHEMA)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
+        }
         let mut lock_dir = path.as_os_str().to_owned();
         lock_dir.push(".locks");
         Ok(Self {
@@ -532,6 +560,71 @@ mod tests {
             ["a/b#7"]
         );
         assert!(store.mark(&issue).unwrap().is_none());
+    }
+
+    #[test]
+    fn old_layouts_are_refused_and_left_alone() {
+        for (name, version) in [("v01", 1), ("v02", 3)] {
+            let (_, path) = temp_store(name);
+            fs::remove_file(&path).unwrap();
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE policy_marks (repo TEXT); CREATE TABLE meta (k TEXT);",
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", version).unwrap();
+            drop(conn);
+            let error = Store::open(&path).err().unwrap().to_string();
+            assert!(
+                error.contains("is a contrib-scout 0.2 (or older) database"),
+                "{error}"
+            );
+            let conn = Connection::open(&path).unwrap();
+            let tables: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(tables, 2, "nothing added to the old file");
+        }
+        let (store, path) = temp_store("newer");
+        store
+            .conn
+            .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        drop(store);
+        let error = Store::open(&path).err().unwrap().to_string();
+        assert!(error.contains("newer contrib-scout"), "{error}");
+    }
+
+    #[test]
+    fn version_one_layout_is_upgraded_in_place() {
+        let (_, path) = temp_store("v1-layout");
+        fs::remove_file(&path).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE cache (key TEXT PRIMARY KEY, value TEXT NOT NULL, fetched_at INTEGER NOT NULL);
+             CREATE TABLE marks (repo TEXT NOT NULL, number INTEGER NOT NULL, status TEXT NOT NULL,
+               note TEXT NOT NULL, tags TEXT NOT NULL DEFAULT '[]', agent TEXT NOT NULL,
+               marked_at INTEGER NOT NULL, PRIMARY KEY (repo, number));
+             INSERT INTO marks VALUES ('o/r', 4, 'skip', 'kept', '[]', 'a', 1000);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        drop(conn);
+        let store = Store::open(&path).unwrap();
+        let version: i64 = store
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let mark = store.mark(&"o/r#4".parse().unwrap()).unwrap().unwrap();
+        assert_eq!((mark.note.as_str(), mark.agent.as_str()), ("kept", "a"));
+        drop(store);
+        // Opening again changes nothing.
+        assert!(Store::open(&path).is_ok());
     }
 
     #[test]

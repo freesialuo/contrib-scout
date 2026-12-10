@@ -178,7 +178,18 @@ fn default_db() -> Result<PathBuf> {
 fn run(cli: Cli) -> Result<Value> {
     let path = match cli.db {
         Some(path) => path,
-        None => default_db()?,
+        None => {
+            let path = default_db()?;
+            // Said once: from the next run on, state.db exists.
+            let old = path.with_file_name("contrib-scout.db");
+            if !path.exists() && old.exists() {
+                eprintln!(
+                    "note: {} is a contrib-scout 0.2 database; this version keeps a new notebook in state.db and does not read the old one",
+                    old.display()
+                );
+            }
+            path
+        }
     };
     let mut store = Store::open(&path)?;
     let gh_program = std::env::var_os("CONTRIB_SCOUT_GH").unwrap_or_else(|| "gh".into());
