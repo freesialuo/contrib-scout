@@ -140,6 +140,7 @@ struct SearchArgs {
     /// Words may start with `-` (GitHub negation, e.g. -label:bug).
     #[arg(required = true, num_args = 1..)]
     query: Vec<String>,
+    /// Most results to return (1-100).
     #[arg(long, default_value_t = 30)]
     limit: u32,
     /// GitHub sort key (repos: stars, forks, updated, help-wanted-issues;
@@ -531,9 +532,10 @@ impl App<'_> {
         let query = args.query.join(" ");
         let sort = args.sort.as_deref();
         let kind = if issues { "issues" } else { "repos" };
+        // The request asks for 1-100 results: key on what is sent.
         let key = format!(
             "search:{kind}:{}:{}:{query}",
-            args.limit,
+            args.limit.clamp(1, 100),
             sort.unwrap_or("")
         );
         let fetched = self.store.fetch(&key, SEARCH_TTL, self.refresh, || {

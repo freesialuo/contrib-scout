@@ -808,6 +808,37 @@ fn usage_errors_are_one_json_message() {
 }
 
 #[test]
+fn search_cache_key_uses_the_limit_sent() {
+    let mut store = store("search-key");
+    let api = FakeApi::default();
+    api.rest
+        .borrow_mut()
+        .push(json!({"total_count": 0, "items": []}));
+    for limit in [100, 500] {
+        App {
+            store: &mut store,
+            api: &api,
+            refresh: false,
+        }
+        .search(
+            SearchArgs {
+                query: vec!["q".into()],
+                limit,
+                sort: None,
+                hide_marked: false,
+            },
+            true,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        api.calls.get(),
+        1,
+        "--limit 500 sends what --limit 100 sent"
+    );
+}
+
+#[test]
 fn marks_limit_keeps_the_total() {
     let mut store = store("marks-limit");
     let api = FakeApi::default();
