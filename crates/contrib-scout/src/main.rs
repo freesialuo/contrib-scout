@@ -83,8 +83,9 @@ enum Command {
         target: Target,
     },
     /// Mark repositories or issues for every agent. `--status wip` is a
-    /// claim: it never takes a target another agent has marked, and lists
-    /// those under `held_by_others`.
+    /// claim: it never takes a target another agent has marked (listed under
+    /// `held_by_others`) nor replaces your own final mark (listed under
+    /// `already_marked_by_you`).
     Mark {
         /// owner/repo or owner/repo#123 (several allowed).
         #[arg(required = true)]
@@ -296,6 +297,7 @@ impl App<'_> {
                     "agent": agent,
                     "replaced": outcome.replaced,
                     "held_by_others": outcome.held_by_others,
+                    "already_marked_by_you": outcome.already_marked_by_you,
                     "took_over_expired": outcome.took_over_expired,
                 });
                 if !hints.is_empty() {

@@ -176,9 +176,10 @@ impl Store {
 
     /// Sets (or replaces) the marks on `targets` in one transaction.
     ///
-    /// With `claim_only`, a target that already carries another agent's mark
-    /// is left alone; checking and writing happen under one write lock, so
-    /// two agents can never both claim the same target.
+    /// With `claim_only`, a target that already carries another agent's live
+    /// mark, or the caller's own final mark, is left alone; checking and
+    /// writing happen under one write lock, so two agents can never both
+    /// claim the same target.
     pub fn set_marks(
         &mut self,
         targets: &[Target],
@@ -196,8 +197,15 @@ impl Store {
         let mut outcome = MarkOutcome::default();
         for target in targets {
             let (repo, number) = columns(target);
-            let previous = mark_in(&tx, target)?.filter(|m| m.agent != agent);
-            if let Some(previous) = previous {
+            let previous = mark_in(&tx, target)?;
+            // A claim never erases a conclusion, not even the caller's own.
+            if let Some(own) = previous.as_ref().filter(|m| m.agent == agent) {
+                if claim_only && own.status != Status::Wip {
+                    outcome.already_marked_by_you.push(own.clone());
+                    continue;
+                }
+            }
+            if let Some(previous) = previous.filter(|m| m.agent != agent) {
                 if !previous.is_live(now) {
                     // A claim left behind by an agent that stopped: anyone may take it.
                     outcome.took_over_expired.push(previous);
@@ -282,6 +290,8 @@ pub struct MarkOutcome {
     pub replaced: Vec<Mark>,
     /// Other agents' marks that stopped a claim (`claim_only`).
     pub held_by_others: Vec<Mark>,
+    /// The caller's own final marks that stopped a claim (`claim_only`).
+    pub already_marked_by_you: Vec<Mark>,
     /// Other agents' `wip` claims older than [`WIP_TTL_SECS`], taken over.
     pub took_over_expired: Vec<Mark>,
 }
@@ -489,7 +499,8 @@ mod tests {
             .unwrap();
         assert!(claim.marked.is_empty());
         assert_eq!(claim.held_by_others[0].agent, "z");
-        // The owner may re-claim; a final mark over another's is reported.
+        // The owner's claim keeps its own conclusion; a final mark over
+        // another's is reported.
         assert_eq!(
             store
                 .set_marks(
@@ -501,7 +512,7 @@ mod tests {
                     true
                 )
                 .unwrap()
-                .marked
+                .already_marked_by_you
                 .len(),
             1
         );
@@ -521,6 +532,60 @@ mod tests {
             ["a/b#7"]
         );
         assert!(store.mark(&issue).unwrap().is_none());
+    }
+
+    #[test]
+    fn claim_never_erases_a_conclusion() {
+        let (mut store, _) = temp_store("own-claim");
+        let issue: Target = "o/r#1".parse().unwrap();
+        let one = std::slice::from_ref(&issue);
+        store
+            .set_marks(one, Status::Skip, "assigned", &[], "a", false)
+            .unwrap();
+        // Agent a's own conclusion survives a claim by a.
+        let own = store
+            .set_marks(one, Status::Wip, "", &[], "a", true)
+            .unwrap();
+        assert!(own.marked.is_empty());
+        assert_eq!(own.already_marked_by_you[0].note, "assigned");
+        let kept = store.mark(&issue).unwrap().unwrap();
+        assert_eq!(
+            (kept.status, kept.note.as_str()),
+            (Status::Skip, "assigned")
+        );
+        // Another agent is still told whose mark holds it.
+        let other = store
+            .set_marks(one, Status::Wip, "", &[], "b", true)
+            .unwrap();
+        assert!(other.marked.is_empty() && other.already_marked_by_you.is_empty());
+        assert_eq!(other.held_by_others[0].agent, "a");
+        // A new final mark still revises the conclusion.
+        store
+            .set_marks(one, Status::Shortlist, "freed", &[], "a", false)
+            .unwrap();
+        assert_eq!(
+            store.mark(&issue).unwrap().unwrap().status,
+            Status::Shortlist
+        );
+        // Re-claiming one's own live wip refreshes it.
+        let wip: Target = "o/r#2".parse().unwrap();
+        let wip_one = std::slice::from_ref(&wip);
+        store
+            .set_marks(wip_one, Status::Wip, "", &[], "a", true)
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE marks SET marked_at = marked_at - 60 WHERE number = 2",
+                [],
+            )
+            .unwrap();
+        let again = store
+            .set_marks(wip_one, Status::Wip, "", &[], "a", true)
+            .unwrap();
+        assert_eq!(again.marked.len(), 1);
+        let refreshed = store.mark(&wip).unwrap().unwrap().marked_at.timestamp();
+        assert!(Utc::now().timestamp() - refreshed < 60);
     }
 
     #[test]
