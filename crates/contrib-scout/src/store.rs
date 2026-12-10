@@ -329,7 +329,7 @@ impl Store {
         match repo {
             Some(repo) => self.query_marks(
                 "SELECT repo, number, status, note, agent, marked_at, tags, seen_at FROM marks
-                 WHERE repo = ?1 ORDER BY number",
+                 WHERE repo = ?1 ORDER BY marked_at DESC, number",
                 params![repo.key()],
             ),
             None => self.query_marks(
@@ -589,10 +589,18 @@ mod tests {
             (repo_mark.status, repo_mark.tags),
             (Status::Skip, vec!["ai:banned".to_owned()])
         );
+        // Newest first, also for one repository.
+        store
+            .conn
+            .execute(
+                "UPDATE marks SET marked_at = marked_at - 10 WHERE number = 0",
+                [],
+            )
+            .unwrap();
         let all = store.marks(Some(&"a/b".parse().unwrap())).unwrap();
         assert_eq!(
             all.iter().map(|m| m.target.as_str()).collect::<Vec<_>>(),
-            ["a/b", "a/b#7"]
+            ["a/b#7", "a/b"]
         );
         store
             .set_marks(
