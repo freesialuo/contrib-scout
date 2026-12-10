@@ -182,7 +182,14 @@ impl Api for Gh {
         let output = self.run(&args, Some(body))?;
         // gh exits 1 when the body carries `errors`, even with usable `data`.
         let Ok(response) = serde_json::from_slice::<Value>(&output.stdout) else {
-            bail!("gh api graphql: {}", output.stderr_text());
+            let stderr = output.stderr_text();
+            // GitHub answers a query that ran too long with 502 / 504.
+            let hint = if stderr.contains("HTTP 50") {
+                " (GitHub's side: nothing was cached, run it again)"
+            } else {
+                ""
+            };
+            bail!("gh api graphql: {stderr}{hint}");
         };
         let (data, errors) = split_graphql(response).map_err(|error| {
             if output.success {
