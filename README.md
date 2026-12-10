@@ -19,7 +19,7 @@ A shared notebook for AI agents looking for open-source work. Agents search GitH
 
   Each mark has a one-line note (what was found, with a citation) and free-form tags such as `ai:banned`, `ai:human-review-required`, or `issue:assigned`. A `wip` mark is an atomic claim: it never replaces a mark that is already there. Another agent's mark comes back under `held_by_others`; your own conclusion stays as it is and comes back under `already_marked_by_you`. A claim expires after 15 minutes, so a crashed agent cannot hold a target forever: from then on it is shown with `expired: true`, counts as unmarked, and the next claim takes it over and says whose it was (`took_over_expired`). A final mark may replace another agent's mark, and says so (`replaced`); `unmark` says what it removed and leaves another agent's live claim alone. Tags are lowercased; a new tag is always written, and when a tag already in use looks like the same idea the answer names it (`new_tags`).
 - **Annotated reads.** `search`, `policy`, `issues` and `issue` return their data with the marks attached. `issues` splits a repository's open issues into *unmarked*, *changed since marked* (GitHub updated the issue after the copy the marking agent read), and *marked* (title and mark only). This way, an agent reads only what nobody has read yet.
-- **It says what it could not see.** `policy` names the files and README headings it did not read (`not_read`, `other_docs`, `readme_headings`), `issues` says when a repository has more open issues than it listed (`capped`) or has issues turned off (`issues_enabled`), and an answer GitHub only partly delivered is an error, never a cached half-truth.
+- **It says what it could not see.** `policy` names the files and README headings it did not read (`not_read`, `other_docs`, `readme_headings`) and passes on what GitHub itself says (the description, pull requests or issues turned off), `issues` says when a repository has more open issues than it listed (`capped`) or has issues turned off (`issues_enabled`), and an answer GitHub only partly delivered is an error, never a cached half-truth.
 
 The tool assists and never decides: there are no gates, quotas or enforced policies. The only thing it arbitrates is a `wip` claim, for 15 minutes.
 
@@ -40,7 +40,8 @@ export CONTRIB_SCOUT_AGENT=agent-7            # name written on your marks: need
 
 contrib-scout search repos "language:rust good-first-issues:>10 stars:>3000" --hide-marked
 contrib-scout policy owner/repo --text        # contribution and AI policy files (+ owner/.github), PR templates,
-                                              # README sections on contributing / AI, links; --path for more files
+                                              # README sections on contributing / AI, links
+contrib-scout policy owner/repo --path docs/dev/style.md   # only that file
 contrib-scout mark owner/repo --status info --tag ai:human-review-required \
   --note 'CONTRIBUTING.md: AI welcome, but you must understand and explain every change; no unreviewed AI PRs'
 

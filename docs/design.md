@@ -54,7 +54,7 @@ issue 列表里的 `last_human_comment` / `maintainer_replied` 忽略 bot 评论
 | 命令 | 请求 |
 |---|---|
 | `search repos|issues <query>` | 1 次 REST 搜索，最多 100 条（缓存 6h）；GitHub 只返回部分结果时带 `incomplete` |
-| `policy owner/repo [--path f] [--text]` | 2 次 GraphQL：列出根目录、`.github/`、`docs/`、`doc/`、`Documentation/` 及其下一层（含 `owner/.github`），再读文件名像贡献或 AI 政策的文件（按文件名分词匹配，最多 12 个）、PR 模板目录、README 里所有标题与贡献或 AI 有关的小节和 `--path` 指定的文件；输出文件里的链接（仓库内的解析成可直接传给 `--path` 的路径）。没读的也列出来：`not_read`（匹配但超出数量的文件）、`other_docs`（行为准则、安全、治理等文档）、`readme_headings`（README 的全部标题）；符号链接标 `symlink_to`，内容相同的副本标 `same_as`，fork 和改名标 `fork_of` / `moved_to`（缓存 24h） |
+| `policy owner/repo [--path f] [--text]` | 2 次 GraphQL：列出根目录、`.github/`、`docs/`、`doc/`、`Documentation/` 及其下一层（含 `owner/.github`），再读文件名像贡献或 AI 政策的文件（按文件名分词匹配，最多 12 个）、PR 模板目录、README 里所有标题与贡献或 AI 有关的小节和 `--path` 指定的文件；输出文件里的链接（仓库内的解析成可直接传给 `--path` 的路径）。`--path` 只返回所要的文件（否则每次都重复整份 policy）。GitHub 自己的事实也带上：仓库描述、`pull_requests`（`disabled` / `collaborators_only` / `enabled`）、`issues_enabled`（镜像仓库的决定性信息往往只在这里）。没读的也列出来：`not_read`（匹配但超出数量的文件）、`other_docs`（行为准则、安全、治理等文档）、`readme_headings`（README 的全部标题）；符号链接标 `symlink_to`，内容相同的副本标 `same_as`，fork 和改名标 `fork_of` / `moved_to`（缓存 24h） |
 | `issues owner/repo [--limit n]` | 每 100 个开放 issue 1 次 GraphQL，最多 1000 个（缓存 30min）；带关联 PR、指派人、标签、正文摘要、作者身份；默认完整输出 20 个未标记的。超过 1000 个时 `capped: true`，保留最近更新的；`issues_enabled: false` 表示仓库关闭了 issue |
 | `issue owner/repo#n` | 1 次 GraphQL：正文、最近 100 条评论、关联 PR，以及提到它但没写关闭关键字的开放 PR（`mentioned_in_prs`）（缓存 10min） |
 | `mark` / `unmark` / `marks` / `tags` | 0 |

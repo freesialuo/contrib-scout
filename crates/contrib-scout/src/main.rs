@@ -57,8 +57,9 @@ enum Command {
     /// the README's Contributing section), with the links they point to.
     Policy {
         repo: Repo,
-        /// Also read this repository file (repeatable), e.g. a guide the
-        /// policy links to: --path docs/contributing/README.md
+        /// Read only this repository file or folder (repeatable; a path or
+        /// its GitHub URL), e.g. a guide the policy links to:
+        /// --path docs/contributing/README.md
         #[arg(long = "path")]
         paths: Vec<String>,
         /// Print the files as plain text instead of JSON.
@@ -606,8 +607,20 @@ impl App<'_> {
     }
 
     fn policy(self, repo: &Repo, paths: &[String], text: bool) -> Result<Value> {
-        // `./X.md`, `/X.md` and `X.md#section` are one file and one cache entry.
-        let mut paths: Vec<String> = paths.iter().map(|p| github::clean_path(p)).collect();
+        // `./X.md`, `/X.md`, `X.md#section` and the file's GitHub URL are
+        // one file and one cache entry.
+        let mut cleaned = Vec::new();
+        for path in paths {
+            let lower = path.to_ascii_lowercase();
+            if !lower.starts_with("https://") && !lower.starts_with("http://") {
+                cleaned.push(github::clean_path(path));
+            } else if let Some(own) = github::own_path(path, repo) {
+                cleaned.push(own);
+            } else {
+                bail!("--path reads files of {repo}; {path} is not one of them: open it yourself");
+            }
+        }
+        let mut paths = cleaned;
         paths.sort();
         paths.dedup();
         let key = format!(
@@ -649,11 +662,43 @@ impl App<'_> {
         if let Some(moved) = fetched.value["moved_to"].as_str() {
             next += &format!(" The repository moved to {moved}: read and mark it under that name.");
         }
+        // GitHub's own switches say more than any file when they are off.
+        let pull_requests = match fetched.value["pull_requests"].as_str() {
+            Some("disabled") => Some("pull requests are turned off on GitHub"),
+            Some("collaborators_only") => Some("only collaborators can open pull requests"),
+            _ => None,
+        };
+        if let Some(fact) = pull_requests {
+            next += &format!(" Note: {fact} for this repository; the description and the files say where changes go instead.");
+        }
         if text {
             let mut out = format!(
                 "# {repo}\narchived: {}, pushed_at: {}\n",
                 fetched.value["archived"],
                 fetched.value["pushed_at"].as_str().unwrap_or("unknown")
+            );
+            if let Some(about) = fetched.value["description"]
+                .as_str()
+                .filter(|d| !d.is_empty())
+            {
+                out += &format!("description: {about}\n");
+            }
+            if let Some(fact) = pull_requests {
+                out += &format!("{fact}\n");
+            }
+            if fetched.value["issues_enabled"] == json!(false) {
+                out += "issues are turned off on GitHub\n";
+            }
+            out += &format!(
+                "fetched: {}{}\n",
+                fetched
+                    .fetched_at
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                if fetched.cached {
+                    " (from the shared cache; --refresh asks GitHub again)"
+                } else {
+                    ""
+                }
             );
             if let Some(mark) = &mark {
                 let expired = if mark.is_live(Utc::now().timestamp()) {
@@ -735,8 +780,11 @@ impl App<'_> {
         out.insert("repo".into(), json!(repo));
         out.insert("mark".into(), json!(mark));
         for field in [
+            "description",
             "archived",
             "pushed_at",
+            "issues_enabled",
+            "pull_requests",
             "fork_of",
             "moved_to",
             "searched",

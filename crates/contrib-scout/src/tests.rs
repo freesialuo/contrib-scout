@@ -1004,3 +1004,53 @@ fn list_and_search_pass_on_what_github_said_about_the_answer() {
     .unwrap();
     assert_eq!(out["incomplete"], json!(true));
 }
+
+#[test]
+fn policy_says_what_github_says_and_reads_only_the_paths_asked_for() {
+    let mut store = store("policy-facts");
+    let api = FakeApi::default();
+    let mut listing = readme_listing();
+    listing["data"]["repository"]["description"] = json!("Mirror. Patches go to the list.");
+    listing["data"]["repository"]["hasPullRequestsEnabled"] = json!(false);
+    listing["data"]["repository"]["hasIssuesEnabled"] = json!(false);
+    let file = |text: &str| json!({"object": {"text": text, "byteSize": 9, "isBinary": false}});
+    api.graphql.borrow_mut().extend([
+        listing.clone(),
+        json!({"data": { "f0": file("# R\n## Install\nx"), "f1": file("Send patches.") }}),
+        listing,
+        json!({"data": { "f0": file("the style") }}),
+    ]);
+    let repo: Repo = "o/r".parse().unwrap();
+    let mut policy = |paths: &[String], text: bool| {
+        App {
+            store: &mut store,
+            api: &api,
+            refresh: false,
+        }
+        .policy(&repo, paths, text)
+    };
+    let out = policy(&[], true).unwrap();
+    let text = out.as_str().unwrap();
+    assert!(
+        text.contains("description: Mirror. Patches go to the list.\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("pull requests are turned off on GitHub\n"),
+        "{text}"
+    );
+    assert!(text.contains("issues are turned off on GitHub\n"), "{text}");
+    assert!(text.contains("\nfetched: "), "{text}");
+
+    // The file's own GitHub URL is the file; the answer is that file alone.
+    let url = "https://github.com/O/R/blob/main/docs/style.md#naming".to_owned();
+    let out = policy(&[url], false).unwrap();
+    assert_eq!(out["pull_requests"], "disabled");
+    assert_eq!(out["files"].as_array().unwrap().len(), 1);
+    assert_eq!(out["files"][0]["path"], "docs/style.md");
+    assert_eq!(out["files"][0]["text"], "the style");
+
+    // Anything else on the web is not a file of this repository.
+    let error = policy(&["https://example.com/rules".to_owned()], false).unwrap_err();
+    assert!(error.to_string().contains("open it yourself"), "{error}");
+}

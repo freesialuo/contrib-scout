@@ -183,10 +183,11 @@ fn is_maintainer(comment: &Value) -> bool {
 }
 
 /// From comments (oldest first): the latest one by a human, and whether a
-/// maintainer is among their authors. Bots' comments (automatic analyses,
-/// CI reports, reposts) and deleted accounts (no author) say nothing about
-/// whether anyone is on it.
-fn human_activity(comments: &Value) -> (Value, bool) {
+/// maintainer other than the issue's own `author` is among their authors (a
+/// maintainer adding to an issue they filed has not answered anyone). Bots'
+/// comments (automatic analyses, CI reports, reposts) and deleted accounts
+/// (no author) say nothing about whether anyone is on it.
+fn human_activity(comments: &Value, author: &Value) -> (Value, bool) {
     let humans: Vec<&Value> = comments
         .as_array()
         .into_iter()
@@ -196,7 +197,10 @@ fn human_activity(comments: &Value) -> (Value, bool) {
     let last = humans.last().map_or(Value::Null, |c| {
         json!({ "author": c["author"]["login"], "association": c["authorAssociation"], "at": c["createdAt"] })
     });
-    (last, humans.iter().any(|c| is_maintainer(c)))
+    let replied = humans
+        .iter()
+        .any(|c| is_maintainer(c) && c["author"]["login"] != author["login"]);
+    (last, replied)
 }
 
 /// A pull request as `linked_prs` and `mentioned_in_prs` show it; `repo` is
@@ -309,6 +313,11 @@ pub fn list_issues(api: &dyn Api, repo: &Repo) -> Result<Value> {
                 "total": connection["totalCount"],
             })
         });
+        // Ten pages take most of a minute: say so once, on stderr.
+        let total = connection["totalCount"].as_u64().unwrap_or(0);
+        if after.is_null() && total > 300 {
+            eprintln!("contrib-scout: {repo} has {total} open issues; reading them takes up to a minute once, then every agent gets them from the cache");
+        }
         let nodes = connection["nodes"]
             .as_array()
             .map(Vec::as_slice)
@@ -322,7 +331,7 @@ pub fn list_issues(api: &dyn Api, repo: &Repo) -> Result<Value> {
                 EXCERPT_CHARS,
             );
             let (last_human, maintainer_replied) =
-                human_activity(&issue["recentComments"]["nodes"]);
+                human_activity(&issue["recentComments"]["nodes"], &issue["author"]);
             let mut item = issue_summary(issue);
             item["comments"] = issue["comments"]["totalCount"].clone();
             item["last_human_comment"] = last_human;
@@ -424,7 +433,7 @@ pub fn issue(api: &dyn Api, repo: &Repo, number: u64) -> Result<Value> {
             })
         })
         .collect();
-    let (last_human, maintainer_replied) = human_activity(thread);
+    let (last_human, maintainer_replied) = human_activity(thread, &issue["author"]);
     let mut out = issue_summary(issue);
     // Open pull requests that reference the issue without closing it.
     let mut mentioned: Vec<Value> = Vec::new();
@@ -459,6 +468,27 @@ pub fn issue(api: &dyn Api, repo: &Repo, number: u64) -> Result<Value> {
         out["moved_to"] = json!(moved);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    #[test]
+    fn a_reporter_adding_to_their_own_issue_has_not_replied() {
+        let comment = |login: &str, association: &str| {
+            json!({ "author": { "login": login, "__typename": "User" },
+                    "authorAssociation": association, "createdAt": "2026-01-01T00:00:00Z" })
+        };
+        let reporter = json!({ "login": "maint" });
+        let own = json!([comment("maint", "COLLABORATOR")]);
+        let (last, replied) = human_activity(&own, &reporter);
+        assert_eq!(last["author"], "maint");
+        assert!(!replied);
+        let answered = json!([comment("maint", "COLLABORATOR"), comment("other", "MEMBER")]);
+        assert!(human_activity(&answered, &reporter).1);
+        assert!(human_activity(&own, &json!({ "login": "user" })).1);
+    }
 }
 
 #[cfg(test)]
@@ -1462,7 +1492,7 @@ fn is_image(target: &str) -> bool {
 }
 
 /// The path of a `https://github.com/{repo}/blob|tree/{ref}/{path}` URL.
-fn own_path(url: &str, repo: &Repo) -> Option<String> {
+pub fn own_path(url: &str, repo: &Repo) -> Option<String> {
     let mut parts = url.split_once("://")?.1.splitn(6, '/');
     let host = parts.next()?;
     let (owner, name, kind, _ref, path) = (
@@ -1505,7 +1535,17 @@ fn classify(
         if let Some(path) = own_path(raw, repo) {
             return Some(Link::Repo(path));
         }
-        let host = lower.split("://").nth(1)?.split(['/', '?', '#']).next()?;
+        let page = lower.split("://").nth(1)?;
+        let front = format!("github.com/{}", repo.key());
+        if page
+            .trim_start_matches("www.")
+            .split(['?', '#'])
+            .next()
+            .is_some_and(|p| p.trim_end_matches('/') == front)
+        {
+            return None;
+        }
+        let host = page.split(['/', '?', '#']).next()?;
         let badge = BADGE_HOSTS
             .iter()
             .any(|b| host == *b || host.ends_with(&format!(".{b}")));
@@ -1541,10 +1581,12 @@ fn classify(
     let listed = known.contains(&resolved);
     let keep = match written {
         Written::Link => true,
+        // `docs/dev/style.md` is a path; `output.txt` is one only if listed.
         Written::Code => {
-            split_name(name)
-                .1
-                .is_some_and(|ext| DOC_PATH_EXTENSIONS.contains(&ext.as_str()))
+            (resolved.contains('/')
+                && split_name(name)
+                    .1
+                    .is_some_and(|ext| DOC_PATH_EXTENSIONS.contains(&ext.as_str())))
                 || (listed && is_text_file(name))
         }
         Written::Plain => listed,
@@ -1682,7 +1724,7 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
     };
     let query = format!(
         "query($owner: String!, $name: String!) {{
-          repository(owner: $owner, name: $name) {{ nameWithOwner isArchived pushedAt isFork parent {{ nameWithOwner }} {trees} }}
+          repository(owner: $owner, name: $name) {{ nameWithOwner description isArchived pushedAt hasIssuesEnabled hasPullRequestsEnabled pullRequestCreationPolicy isFork parent {{ nameWithOwner }} {trees} }}
           {org}
         }}"
     );
@@ -1731,6 +1773,12 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
                 symlink: symlinks.contains(path),
             }),
         }
+    }
+    // Asked for by path: answer with those files only. The plain call has
+    // the rest, and repeating it would bury the file that was asked for.
+    let only_paths = !extras.is_empty();
+    if only_paths {
+        wanted.retain(|w| w.extra);
     }
     let shown = |org: bool, path: &str| {
         if org {
@@ -1961,7 +2009,7 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
     let docs: Vec<String> = rule_docs
         .into_iter()
         .chain(other_docs)
-        .take(MAX_OTHER_DOCS)
+        .take(if only_paths { 0 } else { MAX_OTHER_DOCS })
         .collect();
     let mut searched = format!(
         "{}: /, .github/, docs/, doc/, Documentation/ (and one level into PR-template, contributing, AI and process folders)",
@@ -1971,7 +2019,18 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
         searched += &format!("; {}/.github: the same", repo.owner);
     }
     searched += "; README sections on contributing / AI";
+    if only_paths {
+        searched = "only the paths asked for with --path".to_owned();
+    }
     let meta = &data["repository"];
+    // GitHub's own switches: a mirror that takes patches elsewhere has them off.
+    let pull_requests = if meta["hasPullRequestsEnabled"] == json!(false) {
+        "disabled"
+    } else if meta["pullRequestCreationPolicy"] == "COLLABORATORS_ONLY" {
+        "collaborators_only"
+    } else {
+        "enabled"
+    };
     let fork_of = if meta["isFork"] == json!(true) {
         json!(meta["parent"]["nameWithOwner"]
             .as_str()
@@ -1984,8 +2043,11 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
         .map(str::to_ascii_lowercase)
         .filter(|name| *name != repo.key());
     Ok(json!({
+        "description": meta["description"],
         "archived": meta["isArchived"],
         "pushed_at": meta["pushedAt"],
+        "issues_enabled": meta["hasIssuesEnabled"],
+        "pull_requests": pull_requests,
         "fork_of": fork_of,
         "moved_to": moved_to,
         "searched": searched,
@@ -2190,6 +2252,17 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn file_names_in_prose_and_the_front_page_are_not_links() {
+        // ruffle: "writes `flashlog.txt`"; pyo3: a link to its own front page.
+        let text = "Writes `flashlog.txt`; see `docs/dev/style.md`, `NOTES.txt` and \
+                    [license](https://github.com/O/R#license) or [us](https://github.com/o/r/).";
+        assert_eq!(
+            links_of(text, "CONTRIBUTING.md", &["NOTES.txt"]),
+            ["docs/dev/style.md", "NOTES.txt"]
+        );
     }
 
     #[test]
@@ -2517,32 +2590,45 @@ mod tests {
             vec![blob("a.md"), blob("b.md"), blob("c.md"), blob("d.md")],
         )];
         let api = fake(listing(root, github, docs), &[]);
-        let out = run(&api, &["docs/contributing-7.md"]);
+        let out = run(&api, &[]);
         let read = api.queries.borrow()[1]
             .matches("object(expression:")
             .count();
-        assert_eq!(read, 13, "12 policy files and the --path file");
+        assert_eq!(read, 12);
         let not_read: Vec<&str> = out["not_read"]
             .as_array()
             .unwrap()
             .iter()
             .map(|p| p.as_str().unwrap())
             .collect();
-        // Root first, then AI files, then the rest in listing order; the
-        // --path file is read whatever the bound.
+        // Root first, then AI files, then the rest in listing order.
         assert_eq!(
             not_read,
             [
+                ".github/PULL_REQUEST_TEMPLATE/b.md",
                 ".github/PULL_REQUEST_TEMPLATE/c.md",
                 ".github/PULL_REQUEST_TEMPLATE/d.md",
             ]
         );
         assert!(api.queries.borrow()[1].contains("HEAD:docs/ai-policy.md"));
-        // The missing --path file says so; unread policy files do not.
+        // Unread policy files are not reported missing.
+        assert!(out["files"].as_array().unwrap().is_empty());
+
+        // Asked for by path: that file alone, whatever the bound, and a
+        // missing one says so.
+        let out = run(&api, &["docs/contributing-7.md"]);
+        assert_eq!(
+            api.queries.borrow()[3]
+                .matches("object(expression:")
+                .count(),
+            1
+        );
         assert_eq!(
             out["files"],
             json!([{ "source": "o/r", "path": "docs/contributing-7.md", "missing": true }])
         );
+        assert_eq!(out["not_read"], json!([]));
+        assert_eq!(out["searched"], "only the paths asked for with --path");
     }
 
     #[test]
