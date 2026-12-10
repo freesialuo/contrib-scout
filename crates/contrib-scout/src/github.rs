@@ -35,6 +35,30 @@ fn names(nodes: &Value, field: &str) -> Value {
 
 // --- search -------------------------------------------------------------
 
+/// The `items` of a search answer. Anything else (a GitHub error object, an
+/// unexpected shape) is a failed read, not an empty result to cache.
+fn search_items<'a>(body: &'a Value, what: &str) -> Result<&'a Vec<Value>> {
+    match body["items"].as_array() {
+        Some(items) => Ok(items),
+        None => {
+            let why = body["message"]
+                .as_str()
+                .unwrap_or("the answer has no `items`");
+            bail!("search {what}: unexpected answer from GitHub: {why}")
+        }
+    }
+}
+
+/// `total` and `items`, and `incomplete: true` when GitHub says it gave up
+/// on part of the search (its `incomplete_results`).
+fn search_result(body: &Value, items: Vec<Value>) -> Value {
+    let mut out = json!({ "total": body["total_count"], "items": items });
+    if body["incomplete_results"] == json!(true) {
+        out["incomplete"] = json!(true);
+    }
+    out
+}
+
 pub fn search_repos(api: &dyn Api, query: &str, limit: u32, sort: Option<&str>) -> Result<Value> {
     let mut params = vec![
         ("q", query.to_owned()),
@@ -44,29 +68,24 @@ pub fn search_repos(api: &dyn Api, query: &str, limit: u32, sort: Option<&str>) 
         params.push(("sort", sort.to_owned()));
     }
     let body = api.rest_get("search/repositories", &params)?;
-    let items: Vec<Value> = body["items"]
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .map(|item| {
-                    json!({
-                        "repo": item["full_name"],
-                        "description": item["description"],
-                        "stars": item["stargazers_count"],
-                        "language": item["language"],
-                        "topics": item["topics"],
-                        "open_issues": item["open_issues_count"],
-                        "pushed_at": item["pushed_at"],
-                        "archived": item["archived"],
-                        "fork": item["fork"],
-                        "license": item["license"]["spdx_id"],
-                    })
-                })
-                .collect()
+    let items: Vec<Value> = search_items(&body, "repos")?
+        .iter()
+        .map(|item| {
+            json!({
+                "repo": item["full_name"],
+                "description": item["description"],
+                "stars": item["stargazers_count"],
+                "language": item["language"],
+                "topics": item["topics"],
+                "open_issues": item["open_issues_count"],
+                "pushed_at": item["pushed_at"],
+                "archived": item["archived"],
+                "fork": item["fork"],
+                "license": item["license"]["spdx_id"],
+            })
         })
-        .unwrap_or_default();
-    Ok(json!({ "total": body["total_count"], "items": items }))
+        .collect();
+    Ok(search_result(&body, items))
 }
 
 pub fn search_issues(api: &dyn Api, query: &str, limit: u32, sort: Option<&str>) -> Result<Value> {
@@ -78,34 +97,29 @@ pub fn search_issues(api: &dyn Api, query: &str, limit: u32, sort: Option<&str>)
         params.push(("sort", sort.to_owned()));
     }
     let body = api.rest_get("search/issues", &params)?;
-    let items: Vec<Value> = body["items"]
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .map(|item| {
-                    // repository_url: https://api.github.com/repos/{owner}/{repo}
-                    let repo = item["repository_url"]
-                        .as_str()
-                        .and_then(|url| url.split("/repos/").nth(1))
-                        .unwrap_or_default();
-                    json!({
-                        "repo": repo,
-                        "number": item["number"],
-                        "title": item["title"],
-                        "url": item["html_url"],
-                        "state": item["state"],
-                        "is_pr": item.get("pull_request").is_some(),
-                        "labels": names(&item["labels"], "name"),
-                        "assignees": logins(&item["assignees"]),
-                        "comments": item["comments"],
-                        "updated_at": item["updated_at"],
-                    })
-                })
-                .collect()
+    let items: Vec<Value> = search_items(&body, "issues")?
+        .iter()
+        .map(|item| {
+            // repository_url: https://api.github.com/repos/{owner}/{repo}
+            let repo = item["repository_url"]
+                .as_str()
+                .and_then(|url| url.split("/repos/").nth(1))
+                .unwrap_or_default();
+            json!({
+                "repo": repo,
+                "number": item["number"],
+                "title": item["title"],
+                "url": item["html_url"],
+                "state": item["state"],
+                "is_pr": item.get("pull_request").is_some(),
+                "labels": names(&item["labels"], "name"),
+                "assignees": logins(&item["assignees"]),
+                "comments": item["comments"],
+                "updated_at": item["updated_at"],
+            })
         })
-        .unwrap_or_default();
-    Ok(json!({ "total": body["total_count"], "items": items }))
+        .collect();
+    Ok(search_result(&body, items))
 }
 
 // --- issues -------------------------------------------------------------
