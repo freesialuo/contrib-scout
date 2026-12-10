@@ -912,7 +912,6 @@ const NOT_RULE_DOCS: &[&str] = &[
 /// Policy files read per answer (besides the README and `--path` files),
 /// and folders looked into.
 const MAX_FILES: usize = 12;
-const MAX_FOLDERS: usize = 12;
 
 /// Unread documentation files named per answer.
 const MAX_OTHER_DOCS: usize = 30;
@@ -1020,10 +1019,9 @@ fn policy_folder(name: &str) -> Option<Folder> {
         None
     } else if lower.replace('-', "_") == "pull_request_template" {
         Some(Folder::Templates)
-    } else if words(&lower).iter().any(|w| w.starts_with("contribut")) && policy_name(&lower, false)
-    {
+    } else if words(&lower).iter().any(|w| w.starts_with("contribut")) && policy_name(name, false) {
         Some(Folder::Contributing)
-    } else if policy_name(&lower, false) || POLICY_FOLDERS.contains(&lower.as_str()) {
+    } else if policy_name(name, false) || POLICY_FOLDERS.contains(&lower.as_str()) {
         Some(Folder::Other)
     } else {
         None
@@ -1236,38 +1234,18 @@ fn headings(lines: &[&str], markdown: bool) -> Vec<Heading> {
 /// never in the title or a level-1 heading (`title`), which name the project.
 /// A heading that is just `Contributors` heads a list of people.
 fn heading_matches(text: &str, title: bool) -> bool {
-    const AI: &[&str] = &[
-        "ai",
-        "genai",
-        "llm",
-        "llms",
-        "agent",
-        "agents",
-        "copilot",
-        "generative",
-    ];
-    const RULE: &[&str] = &[
-        "policy",
-        "policies",
-        "usage",
-        "use",
-        "generated",
-        "assisted",
-        "assistant",
-        "assistants",
-        "disclosure",
-        "guidelines",
-        "llm",
-        "llms",
-    ];
+    const AI: &str = " ai genai llm llms agent agents copilot generative ";
+    const RULE: &str = " policy policies usage use generated assisted assistant assistants \
+                        disclosure guidelines llm llms ";
     let words = words(text);
-    let ai = words.iter().position(|w| AI.contains(&w.as_str()));
+    let is = |list: &str, w: &str| list.contains(&format!(" {w} "));
+    let ai = words.iter().position(|w| is(AI, w));
     ["贡献", "貢獻", "貢献"].iter().any(|w| text.contains(w))
         || words.iter().any(|w| w == "hacking")
         || (words.iter().any(|w| w.starts_with("contribu"))
             && !matches!(squash(text).as_str(), "contributor" | "contributors"))
         || ai.is_some_and(|i| {
-            !title && (words.iter().enumerate()).any(|(j, w)| j != i && RULE.contains(&w.as_str()))
+            !title && (words.iter().enumerate()).any(|(j, w)| j != i && is(RULE, w))
         })
 }
 
@@ -1398,22 +1376,13 @@ fn at_line_start(text: &str, at: usize) -> bool {
     line.len() <= 3 && line.chars().all(|c| c == ' ')
 }
 
-/// How a link target was written.
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Written {
-    /// A Markdown / HTML link, reference definition or bare URL.
-    Link,
-    /// A plain-text (or backticked) token with a `/`, kept only when it
-    /// names a listed file.
-    Plain,
-}
-
 /// Link targets in `text`, in order: Markdown links (not images or
 /// badges), reference definitions (not footnotes), HTML `href`s, bare URLs
-/// (not those inside another link) and tokens with a `/`.
-fn raw_links(text: &str) -> Vec<(String, Written)> {
+/// (not those inside another link), and plain (or backticked) tokens with a
+/// `/`, marked `true`: kept only when they name a listed file.
+fn raw_links(text: &str) -> Vec<(String, bool)> {
     let bytes = text.as_bytes();
-    let mut found: Vec<(usize, String, Written)> = Vec::new();
+    let mut found: Vec<(usize, String, bool)> = Vec::new();
     // Byte ranges already read as a link target.
     let mut taken: Vec<(usize, usize)> = Vec::new();
     for (open, _) in text.match_indices('[') {
@@ -1430,7 +1399,7 @@ fn raw_links(text: &str) -> Vec<(String, Written)> {
                 let label = text[open + 1..close].trim();
                 let badge = label.starts_with("![") && label.ends_with(')');
                 if !image && !badge {
-                    found.push((open, target.to_owned(), Written::Link));
+                    found.push((open, target.to_owned(), false));
                 }
             }
             Some(b':') if !image && at_line_start(text, open) && bytes[open + 1] != b'^' => {
@@ -1438,7 +1407,7 @@ fn raw_links(text: &str) -> Vec<(String, Written)> {
                 let line = &rest[..rest.find('\n').unwrap_or(rest.len())];
                 if let Some(target) = line.split_whitespace().next() {
                     taken.push((close + 2, close + 2 + line.len()));
-                    found.push((open, target.to_owned(), Written::Link));
+                    found.push((open, target.to_owned(), false));
                 }
             }
             _ => {}
@@ -1459,11 +1428,7 @@ fn raw_links(text: &str) -> Vec<(String, Written)> {
             };
             taken.push((start + 1, start + 1 + len));
             if attribute == "href=" {
-                found.push((
-                    at,
-                    text[start + 1..start + 1 + len].to_owned(),
-                    Written::Link,
-                ));
+                found.push((at, text[start + 1..start + 1 + len].to_owned(), false));
             }
         }
     }
@@ -1479,7 +1444,7 @@ fn raw_links(text: &str) -> Vec<(String, Written)> {
         }
         let end = url_end(text, start);
         taken.push((start, end));
-        found.push((start, text[start..end].to_owned(), Written::Link));
+        found.push((start, text[start..end].to_owned(), false));
     }
     let mut at = 0;
     for token in text.split([' ', '\t', '\n']) {
@@ -1488,14 +1453,14 @@ fn raw_links(text: &str) -> Vec<(String, Written)> {
             && !token.contains("://")
             && !taken.iter().any(|&(from, to)| from <= at && at < to)
         {
-            found.push((at, path.to_owned(), Written::Plain));
+            found.push((at, path.to_owned(), true));
         }
         at += token.len() + 1;
     }
     found.sort_by_key(|(at, _, _)| *at);
     found
         .into_iter()
-        .map(|(_, target, written)| (target, written))
+        .map(|(_, target, plain)| (target, plain))
         .collect()
 }
 
@@ -1538,12 +1503,12 @@ pub fn own_path(url: &str, repo: &Repo) -> Option<String> {
 
 /// A raw target found in the file at `path`: external URLs as they are,
 /// repository targets resolved against the file's directory, without
-/// `#anchor` or `?query`. Plain tokens are read from the root unless they
-/// start with `./` or `../`, and must name a listed file (`known` holds every
-/// listed repository file).
+/// `#anchor` or `?query`. Plain tokens (`plain`) are read from the root
+/// unless they start with `./` or `../`, and must name a listed file (`known`
+/// holds every listed repository file).
 fn classify(
     raw: &str,
-    written: Written,
+    plain: bool,
     path: &str,
     repo: &Repo,
     known: &HashSet<String>,
@@ -1582,7 +1547,6 @@ fn classify(
     {
         return None;
     }
-    let plain = written == Written::Plain;
     if plain
         && !raw
             .chars()
@@ -1631,6 +1595,8 @@ struct Listing {
     /// Every repository file seen, and those that are symbolic links.
     known: HashSet<String>,
     symlinks: HashSet<String>,
+    /// Folders looked into: (JSON pointer of the entry, in `owner/.github`, path).
+    folders: Vec<(String, bool, String)>,
 }
 
 impl Listing {
@@ -1692,7 +1658,7 @@ fn list(data: &Value) -> Listing {
     let mut listing = Listing::default();
     for (org, source) in [(false, "repository"), (true, "org")] {
         for (alias, dir) in POLICY_DIRS {
-            for entry in entries(&data[source][alias]) {
+            for (k, entry) in entries(&data[source][alias]).enumerate() {
                 match entry["type"].as_str() {
                     Some("blob") => listing.file(org, dir, entry, None),
                     Some("tree") => {
@@ -1701,6 +1667,8 @@ fn list(data: &Value) -> Listing {
                             continue;
                         };
                         let path = join(dir, name);
+                        let pointer = format!("/{source}/{alias}/entries/{k}");
+                        listing.folders.push((pointer, org, path.clone()));
                         for child in entries(&entry["object"]) {
                             if child["type"] == "blob" {
                                 listing.file(org, &path, child, Some(folder));
@@ -1719,14 +1687,18 @@ fn list(data: &Value) -> Listing {
 /// as `f0`, `f1`, ...: a file's text or a folder's entries. A missing path is
 /// a null object; any error fails the whole read, since caching the rest
 /// would hide a file for a day.
-fn read_objects(api: &dyn Api, repo: &Repo, paths: &[(bool, &str)], what: &str) -> Result<Value> {
+fn read_objects<'a>(
+    api: &dyn Api,
+    repo: &Repo,
+    paths: impl Iterator<Item = (bool, &'a str)>,
+    what: &str,
+) -> Result<Value> {
     let parts: Vec<String> = paths
-        .iter()
         .enumerate()
         .map(|(i, (org, path))| {
             format!(
                 "f{i}: repository(owner: $owner, name: {}) {{ object(expression: {}) {{ ... on Blob {{ text byteSize isBinary }} ... on Tree {{ entries {{ name type mode }} }} }} }}",
-                serde_json::to_string(if *org { ".github" } else { repo.name.as_str() }).unwrap_or_default(),
+                serde_json::to_string(if org { ".github" } else { repo.name.as_str() }).unwrap_or_default(),
                 serde_json::to_string(&format!("HEAD:{path}")).unwrap_or_default(),
             )
         })
@@ -1782,35 +1754,21 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
             error.message
         );
     }
-    // The folders looked into, listed in one more request and set as their
-    // entries' `object`.
-    let mut folders: Vec<(String, bool, String)> = Vec::new();
-    for (org, source) in [(false, "repository"), (true, "org")] {
-        for (alias, dir) in POLICY_DIRS {
-            for (k, entry) in entries(&data[source][alias]).enumerate() {
-                let name = entry["name"].as_str().unwrap_or_default();
-                if entry["type"] == "tree" && policy_folder(name).is_some() {
-                    folders.push((
-                        format!("/{source}/{alias}/entries/{k}"),
-                        org,
-                        join(dir, name),
-                    ));
-                }
-            }
-        }
-    }
-    folders.truncate(MAX_FOLDERS);
-    if !folders.is_empty() {
-        let paths: Vec<(bool, &str)> = folders
+    let mut listing = list(&data);
+    // The folders looked into: one more request lists them as their entries' `object`.
+    listing.folders.truncate(MAX_FILES);
+    if !listing.folders.is_empty() {
+        let paths = listing
+            .folders
             .iter()
-            .map(|(_, org, path)| (*org, path.as_str()))
-            .collect();
-        let read = read_objects(api, repo, &paths, "listing policy folders")?;
-        for (i, (pointer, _, _)) in folders.iter().enumerate() {
+            .map(|(_, org, path)| (*org, path.as_str()));
+        let read = read_objects(api, repo, paths, "listing policy folders")?;
+        for (i, (pointer, _, _)) in listing.folders.iter().enumerate() {
             if let Some(entry) = data.pointer_mut(pointer) {
                 entry["object"] = read[format!("f{i}")]["object"].clone();
             }
         }
+        listing = list(&data);
     }
 
     let Listing {
@@ -1820,7 +1778,8 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
         other_docs,
         known,
         symlinks,
-    } = list(&data);
+        ..
+    } = listing;
     let mut extras: Vec<String> = Vec::new();
     for path in extra.iter().map(|p| clean_path(p)) {
         if !extras.contains(&path) {
@@ -1913,8 +1872,8 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
     };
     let no_files: HashSet<String> = HashSet::new();
     if !wanted.is_empty() {
-        let paths: Vec<(bool, &str)> = wanted.iter().map(|w| (w.org, w.path.as_str())).collect();
-        let blob_data = read_objects(api, repo, &paths, "reading policy files")?;
+        let paths = wanted.iter().map(|w| (w.org, w.path.as_str()));
+        let blob_data = read_objects(api, repo, paths, "reading policy files")?;
         let object = |i: usize| &blob_data[format!("f{i}")]["object"];
         // Symbolic links: their text is the target path.
         let targets: HashMap<usize, String> = wanted
@@ -1985,8 +1944,8 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
                         continue;
                     }
                     let (text, truncated) = truncate(&parts.text, README_SECTION_CHARS);
-                    for (raw, written) in raw_links(&text) {
-                        found_links.extend(classify(&raw, written, path, repo, &known));
+                    for (raw, plain) in raw_links(&text) {
+                        found_links.extend(classify(&raw, plain, path, repo, &known));
                     }
                     files.push(json!({
                         "source": source,
@@ -2018,8 +1977,8 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
             } else {
                 (repo, &known)
             };
-            for (raw, written) in raw_links(&text) {
-                match classify(&raw, written, path, home, listed) {
+            for (raw, plain) in raw_links(&text) {
+                match classify(&raw, plain, path, home, listed) {
                     Some(Link::Repo(target)) if w.org => {
                         found_links.push(Link::Web(shown(true, &target)));
                     }
@@ -2348,8 +2307,8 @@ mod tests {
         let known: HashSet<String> = known.iter().map(|k| (*k).to_owned()).collect();
         let repo: Repo = "o/r".parse().unwrap();
         let mut out: Vec<String> = Vec::new();
-        for (raw, written) in raw_links(text) {
-            let target = match classify(&raw, written, path, &repo, &known) {
+        for (raw, plain) in raw_links(text) {
+            let target = match classify(&raw, plain, path, &repo, &known) {
                 Some(Link::Repo(p) | Link::Web(p)) => p,
                 None => continue,
             };
