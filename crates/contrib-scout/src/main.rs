@@ -206,21 +206,29 @@ const VALUE_FLAGS: &[&str] = &["--limit", "--sort", "--agent", "--db"];
 /// with `--`, or `-h`) stay in front, in either order on the command line.
 fn escape_search_words(args: Vec<OsString>) -> Vec<OsString> {
     let text = |arg: &OsString| arg.to_string_lossy().into_owned();
-    // The subcommand: the first word that is not a global flag or its value.
-    let mut at = 1;
-    while let Some(arg) = args.get(at).map(text) {
-        if VALUE_FLAGS.contains(&arg.as_str()) {
-            at += 2;
-        } else if arg.starts_with('-') {
-            at += 1;
-        } else {
-            break;
+    // The first word from `at` on that is not a flag or a flag's value.
+    let word_from = |mut at: usize| {
+        while let Some(arg) = args.get(at).map(text) {
+            if VALUE_FLAGS.contains(&arg.as_str()) {
+                at += 2;
+            } else if arg.starts_with('-') {
+                at += 1;
+            } else {
+                break;
+            }
         }
-    }
-    if args.get(at).map(text).as_deref() != Some("search") || args.len() < at + 2 {
+        at
+    };
+    let at = word_from(1);
+    if args.get(at).map(text).as_deref() != Some("search") {
         return args;
     }
-    let (head, tail) = args.split_at(at + 2);
+    // `repos` or `issues`; global flags may come before it.
+    let kind = word_from(at + 1);
+    if kind >= args.len() {
+        return args;
+    }
+    let (head, tail) = args.split_at(kind + 1);
     let (mut flags, mut words) = (Vec::new(), Vec::new());
     let mut tail = tail.iter();
     while let Some(arg) = tail.next() {

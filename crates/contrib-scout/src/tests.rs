@@ -765,6 +765,19 @@ fn search_query_words_may_start_with_a_hyphen() {
     ]);
     assert_eq!(args.query, ["-label:bug", "-is:pr"]);
     assert_eq!((args.limit, cli.db.unwrap()), (7, PathBuf::from("x.db")));
+    // Global flags between `search` and its kind.
+    let (args, cli) = search_args(&[
+        "cs",
+        "search",
+        "--db",
+        "x.db",
+        "--refresh",
+        "issues",
+        "-label:bug",
+        "q",
+    ]);
+    assert_eq!(args.query, ["-label:bug", "q"]);
+    assert!(cli.refresh && cli.db.is_some());
     // An unknown flag is still an error, not a query word; help still works.
     assert!(parse(&["cs", "search", "issues", "q", "--nope"]).is_err());
     let help = parse(&["cs", "search", "issues", "-label:bug", "--help"]).err();
