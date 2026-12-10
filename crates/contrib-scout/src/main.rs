@@ -623,9 +623,12 @@ impl App<'_> {
         let mut paths = cleaned;
         paths.sort();
         paths.dedup();
+        // An answer to --path holds those files alone and must never be
+        // served as the plain answer: `--path .` cleans to the empty path.
         let key = format!(
-            "policy:{}:{}",
+            "policy:{}:{}{}",
             repo.key(),
+            if paths.is_empty() { "" } else { "path:" },
             // A newline cannot appear in a git path, unlike a comma.
             paths.join("\n")
         );

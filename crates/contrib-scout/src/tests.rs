@@ -1052,7 +1052,8 @@ fn list_and_search_pass_on_what_github_said_about_the_answer() {
 
 #[test]
 fn policy_says_what_github_says_and_reads_only_the_paths_asked_for() {
-    let mut store = store("policy-facts");
+    let path = db_path("policy-facts");
+    let mut store = Store::open(&path).unwrap();
     let api = FakeApi::default();
     let mut listing = readme_listing();
     listing["data"]["repository"]["description"] = json!("Mirror. Patches go to the list.");
@@ -1094,6 +1095,27 @@ fn policy_says_what_github_says_and_reads_only_the_paths_asked_for() {
     assert_eq!(out["files"].as_array().unwrap().len(), 1);
     assert_eq!(out["files"][0]["path"], "docs/style.md");
     assert_eq!(out["files"][0]["text"], "the style");
+
+    // `--path .` (the root folder) is not the plain answer and must not
+    // be cached as it.
+    let keys: Vec<String> = {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let mut statement = conn.prepare("SELECT key FROM cache ORDER BY key").unwrap();
+        let rows = statement.query_map([], |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    assert_eq!(keys, ["policy:o/r:", "policy:o/r:path:docs/style.md"]);
+    api.graphql.borrow_mut().push(
+        json!({"data": {"repository": {"nameWithOwner": "o/r", "isArchived": false,
+            "root": {"entries": []}, "github": null, "docs": null}, "org": null}}),
+    );
+    api.graphql.borrow_mut().push(json!({"data": {
+        "f0": {"object": {"entries": [{"name": "README.md", "type": "blob"}]}}
+    }}));
+    let root = policy(&[".".to_owned()], false).unwrap();
+    assert_eq!(root["files"][0]["is_directory"], true, "{root}");
+    let plain = policy(&[], false).unwrap();
+    assert_eq!(plain["files"][0]["path"], "CONTRIBUTING.md", "{plain}");
 
     // Anything else on the web is not a file of this repository.
     let error = policy(&["https://example.com/rules".to_owned()], false).unwrap_err();

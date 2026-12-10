@@ -1013,7 +1013,7 @@ enum Folder {
     Other,
 }
 
-fn policy_folder(name: &str) -> Option<Folder> {
+fn policy_folder(name: &str, in_docs: bool) -> Option<Folder> {
     let lower = name.to_lowercase();
     if name.starts_with('.') {
         None
@@ -1021,7 +1021,7 @@ fn policy_folder(name: &str) -> Option<Folder> {
         Some(Folder::Templates)
     } else if words(&lower).iter().any(|w| w.starts_with("contribut")) && policy_name(name, false) {
         Some(Folder::Contributing)
-    } else if policy_name(name, false) || POLICY_FOLDERS.contains(&lower.as_str()) {
+    } else if policy_name(name, in_docs) || POLICY_FOLDERS.contains(&lower.as_str()) {
         Some(Folder::Other)
     } else {
         None
@@ -1231,19 +1231,25 @@ fn headings(lines: &[&str], markdown: bool) -> Vec<Heading> {
 
 /// Whether a README heading introduces contribution or AI rules: an AI word
 /// counts only next to a rule word (`AI policy`, `AI Coding Assistant`) and
-/// never in the title or a level-1 heading (`title`), which name the project.
-/// A heading that is just `Contributors` heads a list of people.
+/// never in the document's first heading (`title`), which names the project.
+/// `Contributors` heads a list of people unless it is `For contributors` or
+/// comes with `guide`.
 fn heading_matches(text: &str, title: bool) -> bool {
     const AI: &str = " ai genai llm llms agent agents copilot generative ";
     const RULE: &str = " policy policies usage use generated assisted assistant assistants \
                         disclosure guidelines llm llms ";
+    const GUIDE: &str = " guide guides guidelines guidance ";
     let words = words(text);
     let is = |list: &str, w: &str| list.contains(&format!(" {w} "));
+    let people = |w: &str| matches!(w, "contributor" | "contributors");
     let ai = words.iter().position(|w| is(AI, w));
     ["贡献", "貢獻", "貢献"].iter().any(|w| text.contains(w))
         || words.iter().any(|w| w == "hacking")
-        || (words.iter().any(|w| w.starts_with("contribu"))
-            && !matches!(squash(text).as_str(), "contributor" | "contributors"))
+        || words
+            .iter()
+            .any(|w| w.starts_with("contribu") && !people(w))
+        || (words.iter().any(|w| people(w))
+            && (words[0] == "for" || words.iter().any(|w| is(GUIDE, w))))
         || ai.is_some_and(|i| {
             !title && (words.iter().enumerate()).any(|(j, w)| j != i && is(RULE, w))
         })
@@ -1263,7 +1269,7 @@ fn readme_sections(readme: &str, markdown: bool) -> Readme {
     let lines: Vec<&str> = readme.lines().collect();
     let found = headings(&lines, markdown);
     let matching: Vec<usize> = (0..found.len())
-        .filter(|&k| heading_matches(&found[k].text, k == 0 || found[k].level == 1))
+        .filter(|&k| heading_matches(&found[k].text, k == 0))
         .collect();
     let mut matched = Vec::new();
     let mut parts = Vec::new();
@@ -1627,7 +1633,12 @@ impl Listing {
                     is_policy_file(name, false)
                         || (is_text_file(name) && matches!(stem.as_str(), "readme" | "index"))
                 }
-                Some(Folder::Other) => is_policy_file(name, false),
+                // `docs/agents/*.md` are product pages; `.github/agents/` and
+                // a root `agent_docs/` hold instructions.
+                Some(Folder::Other) => is_policy_file(
+                    name,
+                    dir.split_once('/').is_some_and(|(top, _)| top != ".github"),
+                ),
                 None => is_policy_file(name, !matches!(dir, "" | ".github")),
             };
         if readme {
@@ -1663,7 +1674,8 @@ fn list(data: &Value) -> Listing {
                     Some("blob") => listing.file(org, dir, entry, None),
                     Some("tree") => {
                         let name = entry["name"].as_str().unwrap_or_default();
-                        let Some(folder) = policy_folder(name) else {
+                        let in_docs = !matches!(*dir, "" | ".github");
+                        let Some(folder) = policy_folder(name, in_docs) else {
                             continue;
                         };
                         let path = join(dir, name);
@@ -1756,6 +1768,13 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
     }
     let mut listing = list(&data);
     // The folders looked into: one more request lists them as their entries' `object`.
+    listing.folders.sort_by_key(|(_, _, path)| {
+        match policy_folder(path.rsplit('/').next().unwrap_or_default(), false) {
+            Some(Folder::Templates) => 0,
+            Some(Folder::Contributing) => 1,
+            _ => 2,
+        }
+    });
     listing.folders.truncate(MAX_FILES);
     if !listing.folders.is_empty() {
         let paths = listing
@@ -2170,7 +2189,7 @@ mod tests {
             ("src", None),
             ("contributors", None),
         ] {
-            assert!(policy_folder(name) == folder, "{name}");
+            assert!(policy_folder(name, false) == folder, "{name}");
         }
     }
 
@@ -2246,8 +2265,9 @@ mod tests {
                 &["Contributing", "AI policy"],
                 "# Contributing\nintro\n\n## AI policy\nno AI\n## Style\ntabs",
             ),
-            // An AI word in the title or a level-1 heading names the project
-            // (ai-agents-for-beginners); without a rule word it is not a rule (lsd).
+            // An AI word in the title names the project (ai-agents-for-beginners);
+            // without a rule word it is not a rule (lsd). A later level-1
+            // heading is a section like any other.
             (
                 "# AI Agents for Beginners - A Course\nintro\n## Lessons\nx\n## Contributing\nPRs\n## Trademarks\nt",
                 true,
@@ -2257,11 +2277,11 @@ mod tests {
             (
                 "# LSD\n### Pochi is an AI agent designed for software development.\nsponsor\n# AI usage\nx\n# Contributing\nyes",
                 true,
-                &["Contributing"],
-                "# Contributing\nyes",
+                &["AI usage", "Contributing"],
+                "# AI usage\nx\n\n# Contributing\nyes",
             ),
             (
-                "# T\n## Contributors Guide\na\n## For Contributors\nb\n## Contributors ✨\nc",
+                "# T\n## Contributors Guide\na\n## For Contributors\nb\n## Contributors ✨\nc\n## Thanks to our contributors\nd\n## Code Contributors\ne",
                 true,
                 &["Contributors Guide", "For Contributors"],
                 "## Contributors Guide\na\n\n## For Contributors\nb",
