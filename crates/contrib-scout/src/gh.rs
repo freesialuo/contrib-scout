@@ -160,7 +160,16 @@ impl Api for Gh {
         args.push(path.to_owned());
         let output = self.run(&args, None)?;
         if !output.success {
-            bail!("gh api {path}: {}", output.stderr_text());
+            // gh prints only the status line; GitHub's reasons are in the body.
+            let stderr = output.stderr_text();
+            let reasons: Vec<String> = rest_error_reasons(&output.stdout)
+                .into_iter()
+                .filter(|reason| !stderr.contains(reason.as_str()))
+                .collect();
+            if reasons.is_empty() {
+                bail!("gh api {path}: {stderr}");
+            }
+            bail!("gh api {path}: {stderr} ({})", reasons.join("; "));
         }
         serde_json::from_slice(&output.stdout).with_context(|| format!("gh api {path}: bad JSON"))
     }
@@ -173,16 +182,47 @@ impl Api for Gh {
         let output = self.run(&args, Some(body))?;
         // gh exits 1 when the body carries `errors`, even with usable `data`.
         let Ok(response) = serde_json::from_slice::<Value>(&output.stdout) else {
-            bail!("gh api graphql: {}", output.stderr_text());
+            let stderr = output.stderr_text();
+            // GitHub answers a query that ran too long with 502 / 504.
+            let hint = if stderr.contains("HTTP 50") {
+                " (GitHub's side: nothing was cached, run it again)"
+            } else {
+                ""
+            };
+            bail!("gh api graphql: {stderr}{hint}");
         };
-        split_graphql(response).map_err(|error| {
+        let (data, errors) = split_graphql(response).map_err(|error| {
             if output.success {
                 error
             } else {
                 anyhow!("{error} ({})", output.stderr_text())
             }
-        })
+        })?;
+        // A failed exit with nothing in `errors` to say why is still a failure.
+        if !output.success && errors.is_empty() {
+            bail!("gh api graphql: {}", output.stderr_text());
+        }
+        Ok((data, errors))
     }
+}
+
+/// The `message` and `errors[].message` of a REST error body, if any.
+fn rest_error_reasons(stdout: &[u8]) -> Vec<String> {
+    let Ok(body) = serde_json::from_slice::<Value>(stdout) else {
+        return Vec::new();
+    };
+    let mut reasons: Vec<String> = body["message"]
+        .as_str()
+        .map(str::to_owned)
+        .into_iter()
+        .collect();
+    for error in body["errors"].as_array().into_iter().flatten() {
+        // Usually objects with a message; some endpoints list plain strings.
+        if let Some(message) = error["message"].as_str().or(error.as_str()) {
+            reasons.push(message.to_owned());
+        }
+    }
+    reasons
 }
 
 /// Splits a GraphQL response into `data` and its errors.
@@ -237,6 +277,23 @@ mod tests {
     fn fails_without_data() {
         let error = split_graphql(json!({"errors": [{"message": "bad"}]})).unwrap_err();
         assert!(error.to_string().contains("bad"));
+    }
+
+    #[test]
+    fn reads_rest_error_reasons() {
+        let body = br#"{"message": "Validation Failed", "errors": [
+            {"message": "The listed users cannot be searched", "code": "invalid"}, "plain"
+        ], "status": "422"}"#;
+        assert_eq!(
+            rest_error_reasons(body),
+            [
+                "Validation Failed",
+                "The listed users cannot be searched",
+                "plain"
+            ]
+        );
+        assert!(rest_error_reasons(b"not json").is_empty());
+        assert!(rest_error_reasons(b"").is_empty());
     }
 
     #[test]

@@ -18,7 +18,13 @@ use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const SCHEMA_VERSION: i64 = 1;
+/// Starts at 10, above every `user_version` the 0.1 / 0.2 layouts wrote, so a
+/// larger number can only mean a newer schema of this layout. Version 1 was
+/// this layout before `seen_at`, upgraded in place.
+const SCHEMA_VERSION: i64 = 10;
+
+/// A table both 0.1 and 0.2 databases have and this layout never will.
+const OLD_LAYOUT_TABLE: &str = "policy_marks";
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS cache (
@@ -34,6 +40,7 @@ CREATE TABLE IF NOT EXISTS marks (
     tags      TEXT NOT NULL DEFAULT '[]',   -- JSON array of strings
     agent     TEXT NOT NULL,
     marked_at INTEGER NOT NULL,   -- unix seconds
+    seen_at   INTEGER,            -- unix seconds: when the cached issue data was fetched
     PRIMARY KEY (repo, number)
 );
 ";
@@ -52,7 +59,7 @@ pub struct Fetched {
     pub cached: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mark {
     pub target: String,
     pub status: Status,
@@ -60,6 +67,9 @@ pub struct Mark {
     pub tags: Vec<String>,
     pub agent: String,
     pub marked_at: DateTime<Utc>,
+    /// When the data the marking agent read was fetched from GitHub (issue
+    /// marks only): an update after it is news to that agent.
+    pub seen_at: Option<DateTime<Utc>>,
 }
 
 impl Store {
@@ -67,9 +77,24 @@ impl Store {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
-        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let mut conn =
+            Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         conn.busy_timeout(Duration::from_secs(30))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        // Checked before anything is written, so an old file stays as it was.
+        let old_layout: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [OLD_LAYOUT_TABLE],
+            |row| row.get(0),
+        )?;
+        if old_layout {
+            let default = crate::default_db()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "the default".to_owned());
+            bail!(
+                "{} is a contrib-scout 0.2 (or older) database, which this version does not read: point --db / CONTRIB_SCOUT_DB at a new file, or unset it to use {default}",
+                path.display()
+            );
+        }
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version > SCHEMA_VERSION {
             bail!(
@@ -77,8 +102,23 @@ impl Store {
                 path.display()
             );
         }
-        conn.execute_batch(SCHEMA)?;
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        if version < SCHEMA_VERSION {
+            // A new file, or this layout at an older version: one writer
+            // upgrades it, the others see the result.
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(SCHEMA)?;
+            let has_seen_at: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info('marks') WHERE name = 'seen_at')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_seen_at {
+                tx.execute_batch("ALTER TABLE marks ADD COLUMN seen_at INTEGER")?;
+            }
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
+        }
         let mut lock_dir = path.as_os_str().to_owned();
         lock_dir.push(".locks");
         Ok(Self {
@@ -176,9 +216,10 @@ impl Store {
 
     /// Sets (or replaces) the marks on `targets` in one transaction.
     ///
-    /// With `claim_only`, a target that already carries another agent's mark
-    /// is left alone; checking and writing happen under one write lock, so
-    /// two agents can never both claim the same target.
+    /// With `claim_only`, a target that already carries another agent's live
+    /// mark, or the caller's own final mark, is left alone; checking and
+    /// writing happen under one write lock, so two agents can never both
+    /// claim the same target.
     pub fn set_marks(
         &mut self,
         targets: &[Target],
@@ -196,8 +237,16 @@ impl Store {
         let mut outcome = MarkOutcome::default();
         for target in targets {
             let (repo, number) = columns(target);
-            let previous = mark_in(&tx, target)?.filter(|m| m.agent != agent);
-            if let Some(previous) = previous {
+            let seen = seen_at(&tx, target, now)?;
+            let previous = mark_in(&tx, target)?;
+            // A claim never erases a conclusion, not even the caller's own.
+            if let Some(own) = previous.as_ref().filter(|m| m.agent == agent) {
+                if claim_only && own.status != Status::Wip {
+                    outcome.already_marked_by_you.push(own.clone());
+                    continue;
+                }
+            }
+            if let Some(previous) = previous.filter(|m| m.agent != agent) {
                 if !previous.is_live(now) {
                     // A claim left behind by an agent that stopped: anyone may take it.
                     outcome.took_over_expired.push(previous);
@@ -209,12 +258,21 @@ impl Store {
                 }
             }
             tx.execute(
-                "INSERT INTO marks (repo, number, status, note, tags, agent, marked_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "INSERT INTO marks (repo, number, status, note, tags, agent, marked_at, seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(repo, number) DO UPDATE SET status = excluded.status,
                    note = excluded.note, tags = excluded.tags, agent = excluded.agent,
-                   marked_at = excluded.marked_at",
-                params![repo, number, status.as_str(), note, tags_json, agent, now],
+                   marked_at = excluded.marked_at, seen_at = excluded.seen_at",
+                params![
+                    repo,
+                    number,
+                    status.as_str(),
+                    note,
+                    tags_json,
+                    agent,
+                    now,
+                    seen
+                ],
             )?;
             outcome.marked.push(Mark {
                 target: target.to_string(),
@@ -223,28 +281,42 @@ impl Store {
                 tags: tags.to_vec(),
                 agent: agent.to_owned(),
                 marked_at: from_unix(now),
+                seen_at: seen.map(from_unix),
             });
         }
         tx.commit()?;
         Ok(outcome)
     }
 
-    /// Removes the marks on `targets`; returns the ones that existed.
-    pub fn unmark(&mut self, targets: &[Target]) -> Result<Vec<String>> {
-        let tx = self.conn.transaction()?;
-        let mut removed = Vec::new();
+    /// Removes the marks on `targets`, except another agent's live claim (a
+    /// claim belongs to its holder until it expires; with no `agent`, every
+    /// live claim is another's). Checked and deleted under one write lock.
+    pub fn unmark(&mut self, targets: &[Target], agent: &str) -> Result<UnmarkOutcome> {
+        let now = Utc::now().timestamp();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut outcome = UnmarkOutcome::default();
         for target in targets {
+            let Some(previous) = mark_in(&tx, target)? else {
+                continue;
+            };
+            let others_claim = previous.status == Status::Wip
+                && previous.is_live(now)
+                && (agent.is_empty() || previous.agent != agent);
+            if others_claim {
+                outcome.held_by_others.push(previous);
+                continue;
+            }
             let (repo, number) = columns(target);
-            if tx.execute(
+            tx.execute(
                 "DELETE FROM marks WHERE repo = ?1 AND number = ?2",
                 params![repo, number],
-            )? > 0
-            {
-                removed.push(target.to_string());
-            }
+            )?;
+            outcome.removed.push(previous);
         }
         tx.commit()?;
-        Ok(removed)
+        Ok(outcome)
     }
 
     pub fn mark(&self, target: &Target) -> Result<Option<Mark>> {
@@ -256,12 +328,12 @@ impl Store {
     pub fn marks(&self, repo: Option<&Repo>) -> Result<Vec<Mark>> {
         match repo {
             Some(repo) => self.query_marks(
-                "SELECT repo, number, status, note, agent, marked_at, tags FROM marks
-                 WHERE repo = ?1 ORDER BY number",
+                "SELECT repo, number, status, note, agent, marked_at, tags, seen_at FROM marks
+                 WHERE repo = ?1 ORDER BY marked_at DESC, number",
                 params![repo.key()],
             ),
             None => self.query_marks(
-                "SELECT repo, number, status, note, agent, marked_at, tags FROM marks
+                "SELECT repo, number, status, note, agent, marked_at, tags, seen_at FROM marks
                  ORDER BY marked_at DESC, repo, number",
                 params![],
             ),
@@ -282,13 +354,52 @@ pub struct MarkOutcome {
     pub replaced: Vec<Mark>,
     /// Other agents' marks that stopped a claim (`claim_only`).
     pub held_by_others: Vec<Mark>,
+    /// The caller's own final marks that stopped a claim (`claim_only`).
+    pub already_marked_by_you: Vec<Mark>,
     /// Other agents' `wip` claims older than [`WIP_TTL_SECS`], taken over.
     pub took_over_expired: Vec<Mark>,
+}
+
+/// What [`Store::unmark`] did.
+#[derive(Debug, Default, Serialize)]
+pub struct UnmarkOutcome {
+    /// Marks deleted.
+    pub removed: Vec<Mark>,
+    /// Other agents' live `wip` claims, left in place.
+    pub held_by_others: Vec<Mark>,
 }
 
 /// How long a `wip` claim holds. An agent that crashes mid-read must not
 /// lock its targets forever; after this, anyone may claim them again.
 pub const WIP_TTL_SECS: i64 = 15 * 60;
+
+/// Every printed mark goes through here, so an abandoned claim reads the
+/// same everywhere: `"expired": true`.
+impl Serialize for Mark {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Shown<'a> {
+            target: &'a str,
+            status: Status,
+            note: &'a str,
+            tags: &'a [String],
+            agent: &'a str,
+            marked_at: DateTime<Utc>,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            expired: bool,
+        }
+        Shown {
+            target: &self.target,
+            status: self.status,
+            note: &self.note,
+            tags: &self.tags,
+            agent: &self.agent,
+            marked_at: self.marked_at,
+            expired: !self.is_live(Utc::now().timestamp()),
+        }
+        .serialize(serializer)
+    }
+}
 
 impl Mark {
     /// `false` only for a `wip` claim older than [`WIP_TTL_SECS`].
@@ -306,7 +417,7 @@ fn mark_in(conn: &Connection, target: &Target) -> Result<Option<Mark>> {
     let (repo, number) = columns(target);
     Ok(query_marks(
         conn,
-        "SELECT repo, number, status, note, agent, marked_at, tags FROM marks
+        "SELECT repo, number, status, note, agent, marked_at, tags, seen_at FROM marks
          WHERE repo = ?1 AND number = ?2",
         params![repo, number],
     )?
@@ -328,11 +439,12 @@ fn query_marks(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Res
             row.get(4)?,
             row.get::<_, i64>(5)?,
             tags,
+            row.get::<_, Option<i64>>(7)?,
         ))
     })?;
     let mut marks = Vec::new();
     for row in rows {
-        let (repo, number, status, note, agent, at, tags) = row?;
+        let (repo, number, status, note, agent, at, tags, seen) = row?;
         marks.push(Mark {
             target: if number == 0 {
                 repo
@@ -344,9 +456,38 @@ fn query_marks(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Res
             tags: serde_json::from_str(&tags).unwrap_or_default(),
             agent,
             marked_at: from_unix(at),
+            seen_at: seen.map(from_unix),
         });
     }
     Ok(marks)
+}
+
+/// For an issue: when the newest cached copy of it an agent could have been
+/// served was fetched (its own entry or its repository's issue list, keyed
+/// as in `main.rs`), at most `now`. A copy past its lifetime is not served
+/// any more, so it says nothing about what the marker read: then, and when
+/// nothing is cached, `now`. `None` for a repository, whose marks are not
+/// lifted by updates.
+fn seen_at(conn: &Connection, target: &Target, now: i64) -> Result<Option<i64>> {
+    let Target::Issue(repo, _) = target else {
+        return Ok(None);
+    };
+    let since = |ttl: std::time::Duration| {
+        now.saturating_mul(1000)
+            .saturating_sub(i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX))
+    };
+    let fetched: Option<i64> = conn.query_row(
+        "SELECT MAX(fetched_at) FROM cache
+         WHERE (key = ?1 AND fetched_at >= ?2) OR (key = ?3 AND fetched_at >= ?4)",
+        params![
+            format!("issue:{target}"),
+            since(crate::ISSUE_TTL),
+            format!("issues:{}", repo.key()),
+            since(crate::ISSUES_TTL),
+        ],
+        |row| row.get(0),
+    )?;
+    Ok(Some(fetched.map_or(now, |millis| (millis / 1000).min(now))))
 }
 
 fn columns(target: &Target) -> (String, i64) {
@@ -460,10 +601,18 @@ mod tests {
             (repo_mark.status, repo_mark.tags),
             (Status::Skip, vec!["ai:banned".to_owned()])
         );
+        // Newest first, also for one repository.
+        store
+            .conn
+            .execute(
+                "UPDATE marks SET marked_at = marked_at - 10 WHERE number = 0",
+                [],
+            )
+            .unwrap();
         let all = store.marks(Some(&"a/b".parse().unwrap())).unwrap();
         assert_eq!(
             all.iter().map(|m| m.target.as_str()).collect::<Vec<_>>(),
-            ["a/b", "a/b#7"]
+            ["a/b#7", "a/b"]
         );
         store
             .set_marks(
@@ -489,7 +638,8 @@ mod tests {
             .unwrap();
         assert!(claim.marked.is_empty());
         assert_eq!(claim.held_by_others[0].agent, "z");
-        // The owner may re-claim; a final mark over another's is reported.
+        // The owner's claim keeps its own conclusion; a final mark over
+        // another's is reported.
         assert_eq!(
             store
                 .set_marks(
@@ -501,7 +651,7 @@ mod tests {
                     true
                 )
                 .unwrap()
-                .marked
+                .already_marked_by_you
                 .len(),
             1
         );
@@ -516,11 +666,186 @@ mod tests {
             )
             .unwrap();
         assert_eq!(over.replaced[0].agent, "z");
+        // Another agent's final mark may be removed; it is reported.
+        let removed = store.unmark(&[issue.clone(), issue.clone()], "").unwrap();
+        assert_eq!(removed.removed.len(), 1);
         assert_eq!(
-            store.unmark(&[issue.clone(), issue.clone()]).unwrap(),
-            ["a/b#7"]
+            (
+                removed.removed[0].agent.as_str(),
+                removed.removed[0].note.as_str()
+            ),
+            ("w", "taken")
         );
         assert!(store.mark(&issue).unwrap().is_none());
+    }
+
+    #[test]
+    fn old_layouts_are_refused_and_left_alone() {
+        for (name, version) in [("v01", 1), ("v02", 3)] {
+            let (_, path) = temp_store(name);
+            fs::remove_file(&path).unwrap();
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE policy_marks (repo TEXT); CREATE TABLE meta (k TEXT);",
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", version).unwrap();
+            drop(conn);
+            let error = Store::open(&path).err().unwrap().to_string();
+            assert!(
+                error.contains("is a contrib-scout 0.2 (or older) database"),
+                "{error}"
+            );
+            let conn = Connection::open(&path).unwrap();
+            let tables: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(tables, 2, "nothing added to the old file");
+        }
+        let (store, path) = temp_store("newer");
+        store
+            .conn
+            .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        drop(store);
+        let error = Store::open(&path).err().unwrap().to_string();
+        assert!(error.contains("newer contrib-scout"), "{error}");
+    }
+
+    #[test]
+    fn opening_an_up_to_date_file_takes_no_write_lock() {
+        let (store, path) = temp_store("readers");
+        drop(store);
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let read = Store::open(&path).and_then(|s| s.marks(None));
+            let _ = send.send(read.map(|m| m.len()).map_err(|e| e.to_string()));
+        });
+        // Store::open waits up to 30 s for a lock; a regression fails here fast.
+        let read = receive
+            .recv_timeout(Duration::from_secs(5))
+            .expect("open waited behind a writer");
+        assert_eq!(read.unwrap(), 0);
+        writer.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn version_one_layout_is_upgraded_in_place() {
+        let (_, path) = temp_store("v1-layout");
+        fs::remove_file(&path).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE cache (key TEXT PRIMARY KEY, value TEXT NOT NULL, fetched_at INTEGER NOT NULL);
+             CREATE TABLE marks (repo TEXT NOT NULL, number INTEGER NOT NULL, status TEXT NOT NULL,
+               note TEXT NOT NULL, tags TEXT NOT NULL DEFAULT '[]', agent TEXT NOT NULL,
+               marked_at INTEGER NOT NULL, PRIMARY KEY (repo, number));
+             INSERT INTO marks VALUES ('o/r', 4, 'skip', 'kept', '[]', 'a', 1000);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        drop(conn);
+        let store = Store::open(&path).unwrap();
+        let version: i64 = store
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let mark = store.mark(&"o/r#4".parse().unwrap()).unwrap().unwrap();
+        assert_eq!((mark.note.as_str(), mark.agent.as_str()), ("kept", "a"));
+        assert_eq!(mark.seen_at, None, "seen_at added, empty for old marks");
+        drop(store);
+        // Opening again changes nothing.
+        assert!(Store::open(&path).is_ok());
+    }
+
+    #[test]
+    fn stale_unmark_keeps_the_new_holders_claim() {
+        let (mut store, _) = temp_store("stale-unmark");
+        let issue: Target = "o/r#1".parse().unwrap();
+        let one = std::slice::from_ref(&issue);
+        store
+            .set_marks(one, Status::Wip, "", &[], "a", true)
+            .unwrap();
+        store
+            .conn
+            .execute("UPDATE marks SET marked_at = marked_at - 901", [])
+            .unwrap();
+        let taken = store
+            .set_marks(one, Status::Wip, "", &[], "b", true)
+            .unwrap();
+        assert_eq!(taken.took_over_expired[0].agent, "a");
+        // Agent a cleans up its (lost) claim: b's live claim stays.
+        let out = store.unmark(one, "a").unwrap();
+        assert!(out.removed.is_empty());
+        assert_eq!(out.held_by_others[0].agent, "b");
+        assert!(store.unmark(one, "").unwrap().removed.is_empty(), "no name");
+        let third = store
+            .set_marks(one, Status::Wip, "", &[], "c", true)
+            .unwrap();
+        assert!(third.marked.is_empty(), "still b's");
+        // The holder removes its own claim.
+        assert_eq!(store.unmark(one, "b").unwrap().removed[0].agent, "b");
+        assert!(store.mark(&issue).unwrap().is_none());
+    }
+
+    #[test]
+    fn claim_never_erases_a_conclusion() {
+        let (mut store, _) = temp_store("own-claim");
+        let issue: Target = "o/r#1".parse().unwrap();
+        let one = std::slice::from_ref(&issue);
+        store
+            .set_marks(one, Status::Skip, "assigned", &[], "a", false)
+            .unwrap();
+        // Agent a's own conclusion survives a claim by a.
+        let own = store
+            .set_marks(one, Status::Wip, "", &[], "a", true)
+            .unwrap();
+        assert!(own.marked.is_empty());
+        assert_eq!(own.already_marked_by_you[0].note, "assigned");
+        let kept = store.mark(&issue).unwrap().unwrap();
+        assert_eq!(
+            (kept.status, kept.note.as_str()),
+            (Status::Skip, "assigned")
+        );
+        // Another agent is still told whose mark holds it.
+        let other = store
+            .set_marks(one, Status::Wip, "", &[], "b", true)
+            .unwrap();
+        assert!(other.marked.is_empty() && other.already_marked_by_you.is_empty());
+        assert_eq!(other.held_by_others[0].agent, "a");
+        // A new final mark still revises the conclusion.
+        store
+            .set_marks(one, Status::Shortlist, "freed", &[], "a", false)
+            .unwrap();
+        assert_eq!(
+            store.mark(&issue).unwrap().unwrap().status,
+            Status::Shortlist
+        );
+        // Re-claiming one's own live wip refreshes it.
+        let wip: Target = "o/r#2".parse().unwrap();
+        let wip_one = std::slice::from_ref(&wip);
+        store
+            .set_marks(wip_one, Status::Wip, "", &[], "a", true)
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE marks SET marked_at = marked_at - 60 WHERE number = 2",
+                [],
+            )
+            .unwrap();
+        let again = store
+            .set_marks(wip_one, Status::Wip, "", &[], "a", true)
+            .unwrap();
+        assert_eq!(again.marked.len(), 1);
+        let refreshed = store.mark(&wip).unwrap().unwrap().marked_at.timestamp();
+        assert!(Utc::now().timestamp() - refreshed < 60);
     }
 
     #[test]

@@ -60,7 +60,7 @@ jobs:
           $toolchain = $match.Matches[0].Groups[1].Value
           rustup toolchain install $toolchain --profile minimal --no-self-update
           "RUST_TOOLCHAIN=$toolchain" >> $env:GITHUB_ENV
-      # Fixture transport only; the single live smoke test is #[ignore]d and never runs here.
+      # Tests run against a fake GitHub API; nothing here reaches the network.
       - name: Run fixture-based tests
         run: cargo "+$env:RUST_TOOLCHAIN" test --locked --workspace
       - name: Build binary
