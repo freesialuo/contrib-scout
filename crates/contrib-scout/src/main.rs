@@ -280,6 +280,13 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
+/// Each target once, in the order given (`O/R` and its URL are one target).
+fn unique(mut targets: Vec<Target>) -> Vec<Target> {
+    let mut seen = std::collections::HashSet::new();
+    targets.retain(|t| seen.insert(t.clone()));
+    targets
+}
+
 fn meta(fetched: &store::Fetched) -> Value {
     json!({ "fetched_at": fetched.fetched_at, "cached": fetched.cached })
 }
@@ -326,9 +333,9 @@ impl App<'_> {
                 // Read before writing, so the hint compares against others' tags.
                 let hints = tag_hints(&tags, &self.tag_counts()?);
                 let claim = status == Status::Wip;
-                let outcome = self
-                    .store
-                    .set_marks(&targets, status, note, &tags, agent, claim)?;
+                let outcome =
+                    self.store
+                        .set_marks(&unique(targets), status, note, &tags, agent, claim)?;
                 // One line per field, not per target: a batch of 10 stays short.
                 let marked: Vec<&str> = outcome.marked.iter().map(|m| m.target.as_str()).collect();
                 let mut out = json!({
@@ -348,7 +355,7 @@ impl App<'_> {
                 Ok(out)
             }
             Command::Unmark { targets } => {
-                let outcome = self.store.unmark(&targets, agent)?;
+                let outcome = self.store.unmark(&unique(targets), agent)?;
                 let unmarked: Vec<&str> =
                     outcome.removed.iter().map(|m| m.target.as_str()).collect();
                 Ok(json!({
@@ -366,6 +373,7 @@ impl App<'_> {
                 limit,
             } => {
                 let tag = tag.map(|t| model::normalize_tag(&t)).transpose()?;
+                let targets = unique(targets);
                 let wanted: Vec<String> = targets.iter().map(Target::to_string).collect();
                 let mut marks: Vec<Mark> = self
                     .store

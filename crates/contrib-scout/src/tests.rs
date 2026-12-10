@@ -642,6 +642,50 @@ fn filtered_marks_keep_unmarked_truthful() {
 }
 
 #[test]
+fn duplicate_targets_are_processed_once() {
+    let mut store = store("duplicates");
+    let api = FakeApi::default();
+    let targets = || -> Vec<Target> {
+        [
+            "o/r#5",
+            "O/R#5",
+            "https://github.com/o/r/issues/5#issuecomment-1",
+            "o/r",
+        ]
+        .iter()
+        .map(|t| t.parse().unwrap())
+        .collect()
+    };
+    let out = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .dispatch(
+        Command::Mark {
+            targets: targets(),
+            status: Status::Skip,
+            note: "taken".into(),
+            tags: vec![],
+        },
+        "a",
+    )
+    .unwrap();
+    assert_eq!(out["marked"], json!(["o/r#5", "o/r"]));
+    let out = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .dispatch(Command::Unmark { targets: targets() }, "b")
+    .unwrap();
+    assert_eq!(out["unmarked"], json!(["o/r#5", "o/r"]));
+    assert_eq!(out["removed"][0]["agent"], "a");
+    assert_eq!(out["removed"][0]["note"], "taken");
+    assert_eq!(out["held_by_others"], json!([]));
+}
+
+#[test]
 fn marks_limit_keeps_the_total() {
     let mut store = store("marks-limit");
     let api = FakeApi::default();

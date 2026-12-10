@@ -49,14 +49,27 @@ fn valid_segment(segment: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// Strips `https://github.com/` (or `github.com/`) and a trailing `.git` / `/`.
+/// `text` without `prefix`, compared ignoring ASCII case.
+fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &text[prefix.len()..])
+}
+
+/// Strips `https://github.com/` (any case, with or without the scheme or
+/// `www.`), and from such a URL its `?query` and `#fragment`; then a
+/// trailing `/`.
 fn strip_url(input: &str) -> &str {
     let input = input.trim();
-    let input = input
-        .strip_prefix("https://")
-        .or_else(|| input.strip_prefix("http://"))
+    let input = strip_prefix_ci(input, "https://")
+        .or_else(|| strip_prefix_ci(input, "http://"))
         .unwrap_or(input);
-    let input = input.strip_prefix("github.com/").unwrap_or(input);
+    let input = strip_prefix_ci(input, "www.").unwrap_or(input);
+    let input = match strip_prefix_ci(input, "github.com/") {
+        // In a URL, `#` starts a fragment (`#issuecomment-1`, `#readme`).
+        Some(path) => path.split(['?', '#']).next().unwrap_or_default(),
+        None => input,
+    };
     input.trim_end_matches('/')
 }
 
@@ -99,7 +112,8 @@ impl FromStr for Target {
     type Err = anyhow::Error;
 
     /// `owner/repo`, `owner/repo#12`, or the github.com URL of either
-    /// (`.../issues/12` and `.../pull/12` both name number 12).
+    /// (`.../issues/12` and `.../pull/12` both name number 12; a URL's
+    /// `?query` and `#fragment` are ignored).
     fn from_str(input: &str) -> Result<Self> {
         let path = strip_url(input);
         if let Some((repo, number)) = path.split_once('#') {
@@ -198,6 +212,22 @@ mod tests {
         assert_eq!(pr.to_string(), "cli/cli#9");
         let git: Target = "https://github.com/cli/cli.git".parse().unwrap();
         assert_eq!(git.to_string(), "cli/cli");
+        for (pasted, key) in [
+            ("https://github.com/o/r/issues/5#issuecomment-123", "o/r#5"),
+            ("https://github.com/o/r/issues/5?x=1", "o/r#5"),
+            ("https://github.com/o/r/pull/6/?tab=files#top", "o/r#6"),
+            ("https://github.com/o/r#readme", "o/r"),
+            ("HTTPS://GitHub.com/O/R", "o/r"),
+            ("www.github.com/o/r", "o/r"),
+            ("http://www.github.com/o/r/", "o/r"),
+            ("github.com/o/r/issues/5", "o/r#5"),
+            (" o/r#5 ", "o/r#5"),
+        ] {
+            let target: Target = pasted.parse().unwrap();
+            assert_eq!(target.to_string(), key, "{pasted}");
+        }
+        let repo: Repo = "https://github.com/O/R#readme".parse().unwrap();
+        assert_eq!(repo.key(), "o/r");
     }
 
     #[test]
