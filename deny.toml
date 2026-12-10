@@ -35,9 +35,6 @@ version = 2
 # distributing this project as MIT OR Apache-2.0.
 allow = [
     "Apache-2.0",
-    "BSD-3-Clause",
-    "CDLA-Permissive-2.0",
-    "ISC",
     "MIT",
     "MPL-2.0",
     "Unicode-3.0",
@@ -47,13 +44,8 @@ confidence-threshold = 0.93
 
 [bans]
 multiple-versions = "warn"
-# Intended to be "deny". Until both workspace crates set `publish = false` (they ship through the
-# GitHub Release and npm, not crates.io), cargo-deny counts the version-less path dependency
-# contrib-scout -> contrib-scout-core as a wildcard, so this stays "warn" for now. Every
-# crates.io dependency in Cargo.toml has a version requirement.
-wildcards = "warn"
-# Path dependencies of private (publish = false) workspace crates are not wildcards.
-allow-wildcard-paths = true
+# Every crates.io dependency in Cargo.toml has a version requirement.
+wildcards = "deny"
 highlight = "all"
 
 [sources]
