@@ -642,6 +642,25 @@ mod tests {
     }
 
     #[test]
+    fn opening_an_up_to_date_file_takes_no_write_lock() {
+        let (store, path) = temp_store("readers");
+        drop(store);
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let read = Store::open(&path).and_then(|s| s.marks(None));
+            let _ = send.send(read.map(|m| m.len()).map_err(|e| e.to_string()));
+        });
+        // Store::open waits up to 30 s for a lock; a regression fails here fast.
+        let read = receive
+            .recv_timeout(Duration::from_secs(5))
+            .expect("open waited behind a writer");
+        assert_eq!(read.unwrap(), 0);
+        writer.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
     fn version_one_layout_is_upgraded_in_place() {
         let (_, path) = temp_store("v1-layout");
         fs::remove_file(&path).unwrap();
