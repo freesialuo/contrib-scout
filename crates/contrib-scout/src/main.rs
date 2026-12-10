@@ -12,10 +12,12 @@ mod store;
 
 use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
+use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{Parser, Subcommand};
 use model::{Repo, Status, Target};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -30,14 +32,9 @@ const POLICY_TTL: Duration = Duration::from_secs(24 * 3600);
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
 struct Cli {
-    /// Name recorded on the marks you write.
-    #[arg(
-        long,
-        global = true,
-        env = "CONTRIB_SCOUT_AGENT",
-        default_value = "anonymous"
-    )]
-    agent: String,
+    /// Name recorded on the marks you write (required to mark).
+    #[arg(long, global = true, env = "CONTRIB_SCOUT_AGENT")]
+    agent: Option<String>,
     /// Shared database (default: the user data directory).
     #[arg(long, global = true, env = "CONTRIB_SCOUT_DB")]
     db: Option<PathBuf>,
@@ -74,7 +71,7 @@ enum Command {
         repo: Repo,
         /// Most unmarked issues to print in full (0: all). Mark them and run
         /// again for the next ones: the list comes from the cache.
-        #[arg(long, default_value_t = 100)]
+        #[arg(long, default_value_t = 20)]
         limit: usize,
     },
     /// One issue in full: body, comments, linked pull requests, marks.
@@ -83,8 +80,9 @@ enum Command {
         target: Target,
     },
     /// Mark repositories or issues for every agent. `--status wip` is a
-    /// claim: it never takes a target another agent has marked, and lists
-    /// those under `held_by_others`.
+    /// claim: it never takes a target another agent has marked (listed under
+    /// `held_by_others`) nor replaces your own final mark (listed under
+    /// `already_marked_by_you`).
     Mark {
         /// owner/repo or owner/repo#123 (several allowed).
         #[arg(required = true)]
@@ -100,7 +98,8 @@ enum Command {
         #[arg(long = "tag")]
         tags: Vec<String>,
     },
-    /// Remove marks.
+    /// Remove marks. Another agent's live `wip` claim stays (listed under
+    /// `held_by_others`) until it expires.
     Unmark {
         #[arg(required = true)]
         targets: Vec<Target>,
@@ -120,6 +119,9 @@ enum Command {
         /// Only marks carrying this tag.
         #[arg(long)]
         tag: Option<String>,
+        /// Most marks to print (0: all); `total` counts every match.
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
     },
     /// Tags in use, with counts: reuse these before inventing synonyms.
     Tags,
@@ -135,8 +137,10 @@ enum SearchKind {
 
 #[derive(clap::Args)]
 struct SearchArgs {
+    /// Words may start with `-` (GitHub negation, e.g. -label:bug).
     #[arg(required = true, num_args = 1..)]
     query: Vec<String>,
+    /// Most results to return (1-100).
     #[arg(long, default_value_t = 30)]
     limit: u32,
     /// GitHub sort key (repos: stars, forks, updated, help-wanted-issues;
@@ -149,9 +153,120 @@ struct SearchArgs {
     hide_marked: bool,
 }
 
+/// Commands of contrib-scout 0.2 that 0.3 no longer has.
+const REMOVED_COMMANDS: &[&str] = &[
+    "sync",
+    "discover",
+    "candidates",
+    "gate",
+    "claim",
+    "track",
+    "doctor",
+    "quota",
+    "config",
+    "cache",
+    "repo",
+];
+
+/// A usage error as the message of the documented `{"error": ...}`: clap's
+/// text without colors, the usage lines and the help hint.
+fn usage_error(error: &clap::Error) -> String {
+    let rendered = error.render().to_string();
+    if error.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+        // The rendered text is the whole help: keep its usage line.
+        let usage = rendered
+            .lines()
+            .find_map(|line| line.strip_prefix("Usage: "))
+            .unwrap_or("contrib-scout <COMMAND>");
+        return format!("a subcommand is required: {usage} (add --help to list them)");
+    }
+    let rendered = rendered.strip_prefix("error: ").unwrap_or(&rendered);
+    let mut message = rendered
+        .lines()
+        .take_while(|line| !line.starts_with("Usage:") && !line.starts_with("For more information"))
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Some(ContextValue::String(command)) = error.get(ContextKind::InvalidSubcommand) {
+        if REMOVED_COMMANDS.contains(&command.as_str()) {
+            message += " (contrib-scout 0.3 replaced the 0.2 commands; run contrib-scout --help)";
+        }
+    }
+    message
+}
+
+/// Options that take a value, of `search` and global.
+const VALUE_FLAGS: &[&str] = &["--limit", "--sort", "--agent", "--db"];
+
+/// `search` query words may start with `-` (GitHub's negation,
+/// `-label:bug`), which clap would read as flags; and clap's own
+/// `allow_hyphen_values` would turn every flag after the query into a query
+/// word. So the words go behind a `--`, and the flags (anything else starting
+/// with `--`, or `-h`) stay in front, in either order on the command line.
+fn escape_search_words(args: Vec<OsString>) -> Vec<OsString> {
+    let text = |arg: &OsString| arg.to_string_lossy().into_owned();
+    // The first word from `at` on that is not a flag or a flag's value.
+    let word_from = |mut at: usize| {
+        while let Some(arg) = args.get(at).map(text) {
+            if VALUE_FLAGS.contains(&arg.as_str()) {
+                at += 2;
+            } else if arg.starts_with('-') {
+                at += 1;
+            } else {
+                break;
+            }
+        }
+        at
+    };
+    let at = word_from(1);
+    if args.get(at).map(text).as_deref() != Some("search") {
+        return args;
+    }
+    // `repos` or `issues`; global flags may come before it.
+    let kind = word_from(at + 1);
+    if kind >= args.len() {
+        return args;
+    }
+    let (head, tail) = args.split_at(kind + 1);
+    let (mut flags, mut words) = (Vec::new(), Vec::new());
+    let mut tail = tail.iter();
+    while let Some(arg) = tail.next() {
+        let word = text(arg);
+        if word == "--" {
+            words.extend(tail.by_ref().cloned());
+        } else if VALUE_FLAGS.contains(&word.as_str()) {
+            flags.push(arg.clone());
+            flags.extend(tail.next().cloned());
+        } else if word.starts_with("--") || word == "-h" {
+            flags.push(arg.clone());
+        } else {
+            words.push(arg.clone());
+        }
+    }
+    let mut out = head.to_vec();
+    out.extend(flags);
+    if !words.is_empty() {
+        out.push("--".into());
+        out.extend(words);
+    }
+    out
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    let (text, code) = match run(cli) {
+    let result = match Cli::try_parse_from(escape_search_words(std::env::args_os().collect())) {
+        Ok(cli) => run(cli),
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) =>
+        {
+            error.exit()
+        }
+        Err(error) => Err(anyhow::anyhow!(usage_error(&error))),
+    };
+    let (text, code) = match result {
         Ok(Value::String(text)) => (text, ExitCode::SUCCESS),
         Ok(value) => (
             serde_json::to_string_pretty(&value).unwrap_or_default(),
@@ -177,7 +292,18 @@ fn default_db() -> Result<PathBuf> {
 fn run(cli: Cli) -> Result<Value> {
     let path = match cli.db {
         Some(path) => path,
-        None => default_db()?,
+        None => {
+            let path = default_db()?;
+            // Said once: from the next run on, state.db exists.
+            let old = path.with_file_name("contrib-scout.db");
+            if !path.exists() && old.exists() {
+                eprintln!(
+                    "note: {} is a contrib-scout 0.2 database; this version keeps a new notebook in state.db and does not read the old one",
+                    old.display()
+                );
+            }
+            path
+        }
     };
     let mut store = Store::open(&path)?;
     let gh_program = std::env::var_os("CONTRIB_SCOUT_GH").unwrap_or_else(|| "gh".into());
@@ -187,7 +313,7 @@ fn run(cli: Cli) -> Result<Value> {
         api: &api,
         refresh: cli.refresh,
     };
-    app.dispatch(cli.command, &cli.agent)
+    app.dispatch(cli.command, cli.agent.as_deref().unwrap_or_default())
 }
 
 struct App<'a> {
@@ -202,44 +328,78 @@ fn hides(mark: &Mark, updated_at: Option<&str>) -> bool {
     mark.hides(Utc::now().timestamp()) && !changed_since(mark, updated_at)
 }
 
-/// Tags seen for the first time, each with the existing tags it most likely
-/// duplicates: same namespace (`ai:`, `issue:`, ...) and a shared word, else
-/// that namespace's most used tags. Advice only; the new tag is still written.
+/// Words that say nothing about what a tag means.
+const GENERIC_TAG_WORDS: &[&str] = &[
+    "required", "needed", "needs", "need", "no", "not", "has", "have", "first", "only", "the", "a",
+    "to", "is",
+];
+
+/// Tags seen for the first time that plausibly repeat an existing tag: same
+/// namespace (`ai:`, `issue:`, ...) and a shared word, where words match when
+/// equal or sharing a 5-character prefix (`disclosure` ~ `disclose`). Only
+/// those get an entry. Advice only; the new tag is still written.
 fn tag_hints(tags: &[String], counts: &BTreeMap<String, usize>) -> Vec<Value> {
     let split = |tag: &str| -> (String, Vec<String>) {
         let (namespace, rest) = tag.split_once(':').unwrap_or(("", tag));
         let words = rest
-            .split(['-', '_', '.'])
-            .filter(|w| w.len() > 2)
+            .split(['-', '_', '.', ':'])
+            .filter(|w| !w.is_empty() && !GENERIC_TAG_WORDS.contains(w))
             .map(str::to_owned)
             .collect();
         (namespace.to_owned(), words)
     };
+    let same_word = |a: &str, b: &str| {
+        a == b || a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count() >= 5
+    };
     tags.iter()
         .filter(|tag| !counts.contains_key(*tag))
-        .map(|tag| {
+        .filter_map(|tag| {
             let (namespace, words) = split(tag);
-            let mut same: Vec<(&String, usize, bool)> = counts
+            let mut similar: Vec<(&String, usize)> = counts
                 .iter()
-                .filter_map(|(existing, &count)| {
+                .filter(|(existing, _)| {
                     let (ns, existing_words) = split(existing);
-                    let shared = existing_words.iter().any(|w| words.contains(w));
-                    (ns == namespace).then_some((existing, count, shared))
+                    ns == namespace
+                        && existing_words
+                            .iter()
+                            .any(|e| words.iter().any(|w| same_word(e, w)))
                 })
+                .map(|(existing, &count)| (existing, count))
                 .collect();
-            // Shared words first, then the most used.
-            same.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)));
-            let similar: Vec<&String> = same.iter().take(5).map(|(t, ..)| *t).collect();
-            json!({ "tag": tag, "similar": similar })
+            // The most used first.
+            similar.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+            let similar: Vec<&String> = similar.iter().take(5).map(|(t, _)| *t).collect();
+            (!similar.is_empty()).then(|| json!({ "tag": tag, "similar": similar }))
         })
         .collect()
 }
 
-/// The one "changed since marked" rule: GitHub updated the item after the mark.
+/// The one "changed since marked" rule: GitHub updated the item after the
+/// copy the marking agent read was fetched (after the mark, for marks made
+/// before that was recorded).
 fn changed_since(mark: &Mark, updated_at: Option<&str>) -> bool {
+    let seen = mark.seen_at.unwrap_or(mark.marked_at);
     updated_at
         .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
-        .is_some_and(|updated| updated.with_timezone(&Utc) > mark.marked_at)
+        .is_some_and(|updated| updated.with_timezone(&Utc) > seen)
+}
+
+/// Longest note printed in the `marked` part of `issues`.
+const MARKED_NOTE_CHARS: usize = 160;
+
+/// `text` cut to `max` characters, with `…` when something was cut.
+fn clip(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_owned(),
+    }
+}
+
+/// Each target once, in the order given (`O/R` and its URL are one target).
+fn unique(mut targets: Vec<Target>) -> Vec<Target> {
+    let mut seen = std::collections::HashSet::new();
+    targets.retain(|t| seen.insert(t.clone()));
+    targets
 }
 
 fn meta(fetched: &store::Fetched) -> Value {
@@ -247,7 +407,9 @@ fn meta(fetched: &store::Fetched) -> Value {
 }
 
 impl App<'_> {
+    /// `agent` is the caller's name, empty when none was given.
     fn dispatch(self, command: Command, agent: &str) -> Result<Value> {
+        let agent = agent.trim();
         match command {
             Command::Search {
                 what: SearchKind::Repos(args),
@@ -264,8 +426,11 @@ impl App<'_> {
                 note,
                 tags,
             } => {
-                if agent == "anonymous" {
+                if agent.is_empty() {
                     bail!("set CONTRIB_SCOUT_AGENT (or --agent) before marking: claims and marks are told apart by agent name");
+                }
+                if agent.contains(['\n', '\r']) {
+                    bail!("--agent must be one line");
                 }
                 let note = note.trim();
                 if note.contains(['\n', '\r']) {
@@ -283,9 +448,9 @@ impl App<'_> {
                 // Read before writing, so the hint compares against others' tags.
                 let hints = tag_hints(&tags, &self.tag_counts()?);
                 let claim = status == Status::Wip;
-                let outcome = self
-                    .store
-                    .set_marks(&targets, status, note, &tags, agent, claim)?;
+                let outcome =
+                    self.store
+                        .set_marks(&unique(targets), status, note, &tags, agent, claim)?;
                 // One line per field, not per target: a batch of 10 stays short.
                 let marked: Vec<&str> = outcome.marked.iter().map(|m| m.target.as_str()).collect();
                 let mut out = json!({
@@ -296,6 +461,7 @@ impl App<'_> {
                     "agent": agent,
                     "replaced": outcome.replaced,
                     "held_by_others": outcome.held_by_others,
+                    "already_marked_by_you": outcome.already_marked_by_you,
                     "took_over_expired": outcome.took_over_expired,
                 });
                 if !hints.is_empty() {
@@ -303,17 +469,28 @@ impl App<'_> {
                 }
                 Ok(out)
             }
-            Command::Unmark { targets } => Ok(json!({ "unmarked": self.store.unmark(&targets)? })),
+            Command::Unmark { targets } => {
+                let outcome = self.store.unmark(&unique(targets), agent)?;
+                let unmarked: Vec<&str> =
+                    outcome.removed.iter().map(|m| m.target.as_str()).collect();
+                Ok(json!({
+                    "unmarked": unmarked,
+                    "removed": outcome.removed,
+                    "held_by_others": outcome.held_by_others,
+                }))
+            }
             Command::Marks {
                 targets,
                 repo,
                 by,
                 status,
                 tag,
+                limit,
             } => {
                 let tag = tag.map(|t| model::normalize_tag(&t)).transpose()?;
+                let targets = unique(targets);
                 let wanted: Vec<String> = targets.iter().map(Target::to_string).collect();
-                let marks: Vec<Mark> = self
+                let mut marks: Vec<Mark> = self
                     .store
                     .marks(repo.as_ref())?
                     .into_iter()
@@ -322,14 +499,22 @@ impl App<'_> {
                     .filter(|m| status.is_none_or(|s| m.status == s))
                     .filter(|m| tag.as_ref().is_none_or(|t| m.tags.contains(t)))
                     .collect();
-                let unmarked: Vec<&String> = wanted
-                    .iter()
-                    .filter(|w| !marks.iter().any(|m| &m.target == *w))
-                    .collect();
+                // Free targets, whatever the filters: no mark, or an expired claim.
+                let now = Utc::now().timestamp();
+                let mut unmarked = Vec::new();
+                for target in &targets {
+                    if self.store.mark(target)?.is_none_or(|m| !m.is_live(now)) {
+                        unmarked.push(target.to_string());
+                    }
+                }
+                let total = marks.len();
+                if limit > 0 {
+                    marks.truncate(limit);
+                }
                 if wanted.is_empty() {
-                    Ok(json!({ "marks": marks }))
+                    Ok(json!({ "total": total, "marks": marks }))
                 } else {
-                    Ok(json!({ "marks": marks, "unmarked": unmarked }))
+                    Ok(json!({ "total": total, "marks": marks, "unmarked": unmarked }))
                 }
             }
             Command::Tags => Ok(json!({ "tags": self.tag_counts()? })),
@@ -355,9 +540,10 @@ impl App<'_> {
         let query = args.query.join(" ");
         let sort = args.sort.as_deref();
         let kind = if issues { "issues" } else { "repos" };
+        // The request asks for 1-100 results: key on what is sent.
         let key = format!(
             "search:{kind}:{}:{}:{query}",
-            args.limit,
+            args.limit.clamp(1, 100),
             sort.unwrap_or("")
         );
         let fetched = self.store.fetch(&key, SEARCH_TTL, self.refresh, || {
@@ -441,10 +627,19 @@ impl App<'_> {
             "Read the files (and `links` they point to: --path for repository files), then mark the repository: skip (no outside PRs / AI banned / archived), info (accepted with conditions, e.g. ai:human-review-required), or shortlist."
         };
         if text {
-            let mut out = format!("# {repo}\n");
+            let mut out = format!(
+                "# {repo}\narchived: {}, pushed_at: {}\n",
+                fetched.value["archived"],
+                fetched.value["pushed_at"].as_str().unwrap_or("unknown")
+            );
             if let Some(mark) = &mark {
+                let expired = if mark.is_live(Utc::now().timestamp()) {
+                    ""
+                } else {
+                    " (expired)"
+                };
                 out += &format!(
-                    "mark: {} by {} [{}] {}\n",
+                    "mark: {}{expired} by {} [{}] {}\n",
                     mark.status.as_str(),
                     mark.agent,
                     mark.tags.join(", "),
@@ -456,8 +651,15 @@ impl App<'_> {
                 fetched.value["searched"].as_str().unwrap_or("")
             );
             for file in &files {
+                let mut notes = String::new();
+                if file["section"] == json!("contributing") {
+                    notes += " (only its Contributing section)";
+                }
+                if file["truncated"] == json!(true) {
+                    notes += " (truncated)";
+                }
                 out += &format!(
-                    "\n==> {}/{} <==\n",
+                    "\n==> {}/{} <=={notes}\n",
                     file["source"].as_str().unwrap_or(""),
                     file["path"].as_str().unwrap_or("")
                 );
@@ -531,7 +733,8 @@ impl App<'_> {
                     "number": number,
                     "title": issue["title"],
                     "status": mark.status,
-                    "note": mark.note,
+                    // The whole note is in `marks --repo owner/repo`.
+                    "note": clip(&mark.note, MARKED_NOTE_CHARS),
                     "tags": mark.tags,
                     "agent": mark.agent,
                     "marked_at": mark.marked_at,

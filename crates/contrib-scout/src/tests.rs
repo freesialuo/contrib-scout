@@ -21,12 +21,17 @@ impl gh::Api for FakeApi {
     }
 }
 
-fn store(name: &str) -> Store {
+/// A fresh database path; a second connection to it can age rows.
+fn db_path(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("contrib-scout-app-{name}-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("state.db");
     let _ = std::fs::remove_file(&path);
-    Store::open(&path).unwrap()
+    path
+}
+
+fn store(name: &str) -> Store {
+    Store::open(&db_path(name)).unwrap()
 }
 
 fn issue_node(number: u64, updated: &str) -> Value {
@@ -292,18 +297,46 @@ fn skip_needs_a_note() {
 fn marking_needs_an_agent_name() {
     let mut store = store("anon");
     let api = FakeApi::default();
-    let app = App {
-        store: &mut store,
-        api: &api,
-        refresh: false,
-    };
-    let command = Command::Mark {
+    let command = || Command::Mark {
         targets: vec!["o/r".parse().unwrap()],
         status: Status::Wip,
         note: String::new(),
         tags: vec![],
     };
-    assert!(app.dispatch(command, "anonymous").is_err());
+    for bad in ["", "  ", "\t", "a\nb"] {
+        let app = App {
+            store: &mut store,
+            api: &api,
+            refresh: false,
+        };
+        assert!(app.dispatch(command(), bad).is_err(), "{bad:?} accepted");
+    }
+    assert!(store.marks(None).unwrap().is_empty());
+    // Reads need no name; a name is recorded trimmed.
+    let app = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    };
+    assert!(app.dispatch(Command::Tags, "").is_ok());
+    let app = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    };
+    assert_eq!(app.dispatch(command(), " a ").unwrap()["agent"], "a");
+}
+
+#[test]
+fn agent_has_no_default() {
+    let cli = Cli::try_parse_from(["contrib-scout", "--db", "x", "tags"]).unwrap();
+    // Without CONTRIB_SCOUT_AGENT in the test environment there is no name.
+    if std::env::var_os("CONTRIB_SCOUT_AGENT").is_none() {
+        assert_eq!(cli.agent, None);
+    }
+    use clap::CommandFactory;
+    let help = Cli::command().render_help().to_string();
+    assert!(!help.contains("anonymous"), "{help}");
 }
 
 #[test]
@@ -316,10 +349,35 @@ fn new_tags_get_hints_but_are_written() {
     let hints = tag_hints(&tags, &counts);
     assert_eq!(hints.len(), 1, "only the unseen tag gets a hint");
     assert_eq!(hints[0]["tag"], "ai:agent-docs");
+    assert_eq!(hints[0]["similar"], json!(["ai:agent-guide"]));
+
+    let mut counts = BTreeMap::new();
+    for existing in [
+        "ai:disclose",
+        "ai:human-review-required",
+        "ai:banned",
+        "issue:assigned",
+        "issue:needs-postgres",
+    ] {
+        counts.insert(existing.to_owned(), 1);
+    }
+    let hints = tag_hints(&["ai:disclosure-required".to_owned()], &counts);
     assert_eq!(
-        hints[0]["similar"],
-        json!(["ai:agent-guide", "ai:no-policy"])
+        hints,
+        [json!({"tag": "ai:disclosure-required", "similar": ["ai:disclose"]})]
     );
+    for unrelated in [
+        "ai:allowed",
+        "ai:no-policy",
+        "issue:docs",
+        "issue:needs-java-client",
+        "repo:archived",
+    ] {
+        assert!(
+            tag_hints(&[unrelated.to_owned()], &counts).is_empty(),
+            "{unrelated} is not like any existing tag"
+        );
+    }
 
     let mut store = store("hints");
     let api = FakeApi::default();
@@ -444,4 +502,448 @@ fn explicit_readme_path_returns_the_whole_file() {
     assert_eq!(files[0]["path"], "README.md");
     assert_eq!(files[0]["text"], readme);
     assert_eq!(files[0]["section"], Value::Null);
+}
+
+#[test]
+fn update_after_the_cached_copy_counts_as_changed() {
+    let path = db_path("stale-snapshot");
+    let mut store = Store::open(&path).unwrap();
+    let api = FakeApi::default();
+    let updated = (Utc::now() - chrono::TimeDelta::minutes(5))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    api.graphql.borrow_mut().push(issues_page(
+        vec![
+            issue_node(1, &updated),
+            issue_node(2, "2020-01-01T00:00:00Z"),
+        ],
+        None,
+    ));
+    let repo: Repo = "o/r".parse().unwrap();
+    let app = |store: &mut Store| {
+        App {
+            store,
+            api: &api,
+            refresh: false,
+        }
+        .issues(&repo, 20)
+        .unwrap()
+    };
+    app(&mut store);
+    // The list the agent judged was fetched 10 minutes ago, before #1 changed;
+    // the mark itself comes after the change.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE cache SET fetched_at = ?1",
+            [Utc::now().timestamp_millis() - 600_000],
+        )
+        .unwrap();
+    store
+        .set_marks(
+            &["o/r#1".parse().unwrap(), "o/r#2".parse().unwrap()],
+            Status::Skip,
+            "taken",
+            &[],
+            "a",
+            false,
+        )
+        .unwrap();
+    let out = app(&mut store);
+    assert_eq!(api.calls.get(), 1, "same cached list");
+    assert_eq!(out["changed_since_marked"][0]["number"], 1);
+    assert_eq!(out["marked"][0]["number"], 2);
+    assert_eq!(out["changed_since_marked"].as_array().unwrap().len(), 1);
+}
+
+fn marks_query(targets: &[&str], by: Option<&str>, status: Option<Status>) -> Command {
+    Command::Marks {
+        targets: targets.iter().map(|t| t.parse().unwrap()).collect(),
+        repo: None,
+        by: by.map(str::to_owned),
+        status,
+        tag: None,
+        limit: 100,
+    }
+}
+
+#[test]
+fn expired_claims_are_flagged_and_free() {
+    let path = db_path("expired-flag");
+    let mut store = Store::open(&path).unwrap();
+    let api = FakeApi::default();
+    store
+        .set_marks(
+            &["o/a".parse().unwrap(), "o/b".parse().unwrap()],
+            Status::Wip,
+            "",
+            &[],
+            "a",
+            true,
+        )
+        .unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE marks SET marked_at = marked_at - ?1 WHERE repo = 'o/a'",
+            [store::WIP_TTL_SECS + 1],
+        )
+        .unwrap();
+    let out = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .dispatch(marks_query(&["o/a", "o/b", "o/c"], None, None), "")
+    .unwrap();
+    let marks = out["marks"].as_array().unwrap();
+    let a = marks.iter().find(|m| m["target"] == "o/a").unwrap();
+    let b = marks.iter().find(|m| m["target"] == "o/b").unwrap();
+    assert_eq!(a["expired"], true);
+    assert_eq!(b.get("expired"), None, "a live claim carries no flag");
+    assert_eq!(out["unmarked"], json!(["o/a", "o/c"]));
+}
+
+#[test]
+fn filtered_marks_keep_unmarked_truthful() {
+    let mut store = store("filtered-unmarked");
+    let api = FakeApi::default();
+    store
+        .set_marks(
+            &["o/a".parse().unwrap()],
+            Status::Skip,
+            "no PRs",
+            &["pr:not-accepted".into()],
+            "a",
+            false,
+        )
+        .unwrap();
+    for query in [
+        marks_query(&["o/a", "o/b#3"], Some("b"), None),
+        marks_query(&["o/a", "o/b#3"], None, Some(Status::Info)),
+        Command::Marks {
+            targets: vec!["o/a".parse().unwrap(), "o/b#3".parse().unwrap()],
+            repo: Some("o/b".parse().unwrap()),
+            by: None,
+            status: None,
+            tag: Some("ai:banned".into()),
+            limit: 100,
+        },
+    ] {
+        let out = App {
+            store: &mut store,
+            api: &api,
+            refresh: false,
+        }
+        .dispatch(query, "")
+        .unwrap();
+        assert_eq!(out["marks"], json!([]));
+        assert_eq!(out["unmarked"], json!(["o/b#3"]), "o/a is marked by a");
+    }
+}
+
+#[test]
+fn duplicate_targets_are_processed_once() {
+    let mut store = store("duplicates");
+    let api = FakeApi::default();
+    let targets = || -> Vec<Target> {
+        [
+            "o/r#5",
+            "O/R#5",
+            "https://github.com/o/r/issues/5#issuecomment-1",
+            "o/r",
+        ]
+        .iter()
+        .map(|t| t.parse().unwrap())
+        .collect()
+    };
+    let out = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .dispatch(
+        Command::Mark {
+            targets: targets(),
+            status: Status::Skip,
+            note: "taken".into(),
+            tags: vec![],
+        },
+        "a",
+    )
+    .unwrap();
+    assert_eq!(out["marked"], json!(["o/r#5", "o/r"]));
+    let out = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .dispatch(Command::Unmark { targets: targets() }, "b")
+    .unwrap();
+    assert_eq!(out["unmarked"], json!(["o/r#5", "o/r"]));
+    assert_eq!(out["removed"][0]["agent"], "a");
+    assert_eq!(out["removed"][0]["note"], "taken");
+    assert_eq!(out["held_by_others"], json!([]));
+}
+
+/// Parses as `main` does.
+fn parse(argv: &[&str]) -> Result<Cli, clap::Error> {
+    Cli::try_parse_from(escape_search_words(
+        argv.iter().map(OsString::from).collect(),
+    ))
+}
+
+fn search_args(argv: &[&str]) -> (SearchArgs, Cli) {
+    let mut cli = parse(argv).unwrap();
+    let args = match &mut cli.command {
+        Command::Search {
+            what: SearchKind::Issues(args),
+        } => SearchArgs {
+            query: std::mem::take(&mut args.query),
+            limit: args.limit,
+            sort: args.sort.take(),
+            hide_marked: args.hide_marked,
+        },
+        _ => panic!("not search issues"),
+    };
+    (args, cli)
+}
+
+#[test]
+fn search_query_words_may_start_with_a_hyphen() {
+    for argv in [
+        // Flags before the query.
+        [
+            "cs",
+            "--refresh",
+            "search",
+            "issues",
+            "--limit",
+            "5",
+            "--sort",
+            "updated",
+            "--hide-marked",
+            "repo:x/y",
+            "-label:bug",
+            "--agent",
+            "a",
+        ],
+        // Flags after the query.
+        [
+            "cs",
+            "search",
+            "issues",
+            "repo:x/y",
+            "-label:bug",
+            "--limit",
+            "5",
+            "--sort",
+            "updated",
+            "--hide-marked",
+            "--refresh",
+            "--agent",
+            "a",
+        ],
+    ] {
+        let (args, cli) = search_args(&argv);
+        assert_eq!(args.query, ["repo:x/y", "-label:bug"], "{argv:?}");
+        assert_eq!(args.limit, 5);
+        assert_eq!(args.sort.as_deref(), Some("updated"));
+        assert!(args.hide_marked && cli.refresh);
+        assert_eq!(cli.agent.as_deref(), Some("a"));
+    }
+    // Global flags before the subcommand, `=` forms, and an explicit `--`.
+    let (args, cli) = search_args(&[
+        "cs",
+        "--db",
+        "x.db",
+        "search",
+        "issues",
+        "-label:bug",
+        "--limit=7",
+        "--",
+        "-is:pr",
+    ]);
+    assert_eq!(args.query, ["-label:bug", "-is:pr"]);
+    assert_eq!((args.limit, cli.db.unwrap()), (7, PathBuf::from("x.db")));
+    // Global flags between `search` and its kind.
+    let (args, cli) = search_args(&[
+        "cs",
+        "search",
+        "--db",
+        "x.db",
+        "--refresh",
+        "issues",
+        "-label:bug",
+        "q",
+    ]);
+    assert_eq!(args.query, ["-label:bug", "q"]);
+    assert!(cli.refresh && cli.db.is_some());
+    // An unknown flag is still an error, not a query word; help still works.
+    assert!(parse(&["cs", "search", "issues", "q", "--nope"]).is_err());
+    let help = parse(&["cs", "search", "issues", "-label:bug", "--help"]).err();
+    assert_eq!(help.unwrap().kind(), ErrorKind::DisplayHelp);
+    // Other commands are left alone.
+    assert!(parse(&["cs", "marks", "-x"]).is_err());
+}
+
+#[test]
+fn usage_errors_are_one_json_message() {
+    let error = |argv: &[&str]| usage_error(&parse(argv).err().unwrap());
+    let unknown = error(&["cs", "marks", "--nope"]);
+    assert!(
+        unknown.contains("unexpected argument '--nope'"),
+        "{unknown}"
+    );
+    assert!(!unknown.contains("Usage:") && !unknown.contains('\u{1b}'));
+    let status = error(&["cs", "mark", "o/r", "--status", "done"]);
+    assert!(status.contains("invalid value 'done'"), "{status}");
+    let target = error(&["cs", "issue", "nope"]);
+    assert!(target.contains("expected owner/repo"), "{target}");
+    for missing in [&["cs"][..], &["cs", "--db", "x"], &["cs", "search"]] {
+        let message = error(missing);
+        assert!(message.contains("subcommand"), "{message}");
+        assert!(!message.contains("Search GitHub"), "{message}");
+    }
+    let removed = error(&["cs", "sync"]);
+    assert!(
+        removed
+            .ends_with("(contrib-scout 0.3 replaced the 0.2 commands; run contrib-scout --help)"),
+        "{removed}"
+    );
+    assert!(!error(&["cs", "frobnicate"]).contains("0.2 commands"));
+    for shown in [["cs", "--help"], ["cs", "--version"]] {
+        let kind = parse(&shown).err().unwrap().kind();
+        assert!(matches!(
+            kind,
+            ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+        ));
+    }
+}
+
+#[test]
+fn search_cache_key_uses_the_limit_sent() {
+    let mut store = store("search-key");
+    let api = FakeApi::default();
+    api.rest
+        .borrow_mut()
+        .push(json!({"total_count": 0, "items": []}));
+    for limit in [100, 500] {
+        App {
+            store: &mut store,
+            api: &api,
+            refresh: false,
+        }
+        .search(
+            SearchArgs {
+                query: vec!["q".into()],
+                limit,
+                sort: None,
+                hide_marked: false,
+            },
+            true,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        api.calls.get(),
+        1,
+        "--limit 500 sends what --limit 100 sent"
+    );
+}
+
+#[test]
+fn marks_limit_keeps_the_total() {
+    let mut store = store("marks-limit");
+    let api = FakeApi::default();
+    let targets: Vec<Target> = (1..=5)
+        .map(|n| format!("o/r#{n}").parse().unwrap())
+        .collect();
+    store
+        .set_marks(&targets, Status::Shortlist, "", &[], "a", false)
+        .unwrap();
+    let mut query = |limit| {
+        let mut command = marks_query(&[], None, None);
+        if let Command::Marks { limit: l, .. } = &mut command {
+            *l = limit;
+        }
+        App {
+            store: &mut store,
+            api: &api,
+            refresh: false,
+        }
+        .dispatch(command, "")
+        .unwrap()
+    };
+    let two = query(2);
+    assert_eq!(two["total"], 5);
+    assert_eq!(two["marks"].as_array().unwrap().len(), 2);
+    assert_eq!(query(0)["marks"].as_array().unwrap().len(), 5, "0: all");
+}
+
+#[test]
+fn marked_issue_notes_are_clipped_on_a_char_boundary() {
+    let note = "é".repeat(MARKED_NOTE_CHARS + 10);
+    let clipped = clip(&note, MARKED_NOTE_CHARS);
+    assert_eq!(clipped.chars().count(), MARKED_NOTE_CHARS + 1);
+    assert!(clipped.ends_with("é…"));
+    assert_eq!(clip("short", MARKED_NOTE_CHARS), "short");
+
+    let mut store = store("clip");
+    let api = FakeApi::default();
+    api.graphql.borrow_mut().push(issues_page(
+        vec![issue_node(1, "2020-01-01T00:00:00Z")],
+        None,
+    ));
+    store
+        .set_marks(
+            &["o/r#1".parse().unwrap()],
+            Status::Skip,
+            &note,
+            &[],
+            "a",
+            false,
+        )
+        .unwrap();
+    let out = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .issues(&"o/r".parse().unwrap(), 20)
+    .unwrap();
+    assert_eq!(out["marked"][0]["note"], clipped);
+    // The whole note stays in the mark itself.
+    let full = store.mark(&"o/r#1".parse().unwrap()).unwrap().unwrap();
+    assert_eq!(full.note, note);
+}
+
+#[test]
+fn policy_text_shows_what_the_json_knows() {
+    let mut store = store("policy-text");
+    let api = FakeApi::default();
+    let mut listing = readme_listing();
+    listing["data"]["repository"]["isArchived"] = json!(true);
+    listing["data"]["repository"]["pushedAt"] = json!("2021-05-01T00:00:00Z");
+    let long = "y".repeat(github::POLICY_TEXT_CHARS + 1);
+    api.graphql.borrow_mut().extend([
+        listing,
+        json!({"data": {
+            "f0": {"object": {"text": "# Tool\n## Contributing\nPRs welcome\n## Install\nx", "byteSize": 50, "isBinary": false}},
+            "f1": {"object": {"text": long, "byteSize": 100_001, "isBinary": false}},
+        }}),
+    ]);
+    let out = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .policy(&"o/r".parse().unwrap(), &[], true)
+    .unwrap();
+    let text = out.as_str().unwrap();
+    assert!(
+        text.contains("archived: true, pushed_at: 2021-05-01T00:00:00Z\n"),
+        "{text}"
+    );
+    assert!(text.contains("==> o/r/README.md <== (only its Contributing section)\n"));
+    assert!(text.contains("==> o/r/CONTRIBUTING.md <== (truncated)\n"));
 }
