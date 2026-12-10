@@ -2031,19 +2031,13 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
                 }
             }
             let shown_path = shown(w.org, path);
-            if let Some(first) = seen.get(full) {
-                files.push(json!({ "source": source, "path": path, "same_as": first }));
-                if !w.org {
-                    answered.insert(path.clone());
-                }
-                continue;
-            }
-            seen.insert(full, shown_path);
             if !w.org {
                 answered.insert(path.clone());
             }
             let (text, truncated) = truncate(full, POLICY_TEXT_CHARS);
-            // A file of `owner/.github` links within that repository.
+            // A file of `owner/.github` links within that repository. A copy
+            // of a file already shown has links of its own: relative ones
+            // start from where the copy is.
             let (home, listed) = if w.org {
                 (&org_repo, &no_files)
             } else {
@@ -2058,6 +2052,11 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
                     None => {}
                 }
             }
+            if let Some(first) = seen.get(full) {
+                files.push(json!({ "source": source, "path": path, "same_as": first }));
+                continue;
+            }
+            seen.insert(full, shown_path);
             files.push(json!({
                 "source": source,
                 "path": path,
@@ -2755,6 +2754,24 @@ mod tests {
             out["files"][1],
             json!({ "source": "o/r", "path": "CLAUDE.md", "same_as": "AGENTS.md" })
         );
+    }
+
+    #[test]
+    fn a_copy_of_a_file_keeps_the_links_from_where_it_is() {
+        let api = fake(
+            listing(
+                vec![blob("CONTRIBUTING.md")],
+                vec![],
+                vec![blob("CONTRIBUTING.md")],
+            ),
+            &[
+                ("CONTRIBUTING.md", text("[rules](./rules.md)")),
+                ("docs/CONTRIBUTING.md", text("[rules](./rules.md)")),
+            ],
+        );
+        let out = run(&api, &[]);
+        assert_eq!(out["files"][1]["same_as"], "CONTRIBUTING.md", "{out}");
+        assert_eq!(out["links"], json!(["rules.md", "docs/rules.md"]));
     }
 
     #[test]
