@@ -619,7 +619,11 @@ impl App<'_> {
             "Read the files (and `links` they point to: --path for repository files), then mark the repository: skip (no outside PRs / AI banned / archived), info (accepted with conditions, e.g. ai:human-review-required), or shortlist."
         };
         if text {
-            let mut out = format!("# {repo}\n");
+            let mut out = format!(
+                "# {repo}\narchived: {}, pushed_at: {}\n",
+                fetched.value["archived"],
+                fetched.value["pushed_at"].as_str().unwrap_or("unknown")
+            );
             if let Some(mark) = &mark {
                 let expired = if mark.is_live(Utc::now().timestamp()) {
                     ""
@@ -639,8 +643,15 @@ impl App<'_> {
                 fetched.value["searched"].as_str().unwrap_or("")
             );
             for file in &files {
+                let mut notes = String::new();
+                if file["section"] == json!("contributing") {
+                    notes += " (only its Contributing section)";
+                }
+                if file["truncated"] == json!(true) {
+                    notes += " (truncated)";
+                }
                 out += &format!(
-                    "\n==> {}/{} <==\n",
+                    "\n==> {}/{} <=={notes}\n",
                     file["source"].as_str().unwrap_or(""),
                     file["path"].as_str().unwrap_or("")
                 );

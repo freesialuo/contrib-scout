@@ -903,3 +903,34 @@ fn marked_issue_notes_are_clipped_on_a_char_boundary() {
     let full = store.mark(&"o/r#1".parse().unwrap()).unwrap().unwrap();
     assert_eq!(full.note, note);
 }
+
+#[test]
+fn policy_text_shows_what_the_json_knows() {
+    let mut store = store("policy-text");
+    let api = FakeApi::default();
+    let mut listing = readme_listing();
+    listing["data"]["repository"]["isArchived"] = json!(true);
+    listing["data"]["repository"]["pushedAt"] = json!("2021-05-01T00:00:00Z");
+    let long = "y".repeat(github::POLICY_TEXT_CHARS + 1);
+    api.graphql.borrow_mut().extend([
+        listing,
+        json!({"data": {
+            "f0": {"object": {"text": "# Tool\n## Contributing\nPRs welcome\n## Install\nx", "byteSize": 50, "isBinary": false}},
+            "f1": {"object": {"text": long, "byteSize": 100_001, "isBinary": false}},
+        }}),
+    ]);
+    let out = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .policy(&"o/r".parse().unwrap(), &[], true)
+    .unwrap();
+    let text = out.as_str().unwrap();
+    assert!(
+        text.contains("archived: true, pushed_at: 2021-05-01T00:00:00Z\n"),
+        "{text}"
+    );
+    assert!(text.contains("==> o/r/README.md <== (only its Contributing section)\n"));
+    assert!(text.contains("==> o/r/CONTRIBUTING.md <== (truncated)\n"));
+}
