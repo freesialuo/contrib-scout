@@ -338,10 +338,14 @@ impl App<'_> {
                     .filter(|m| status.is_none_or(|s| m.status == s))
                     .filter(|m| tag.as_ref().is_none_or(|t| m.tags.contains(t)))
                     .collect();
-                let unmarked: Vec<&String> = wanted
-                    .iter()
-                    .filter(|w| !marks.iter().any(|m| &m.target == *w))
-                    .collect();
+                // Free targets, whatever the filters: no mark, or an expired claim.
+                let now = Utc::now().timestamp();
+                let mut unmarked = Vec::new();
+                for target in &targets {
+                    if self.store.mark(target)?.is_none_or(|m| !m.is_live(now)) {
+                        unmarked.push(target.to_string());
+                    }
+                }
                 if wanted.is_empty() {
                     Ok(json!({ "marks": marks }))
                 } else {
@@ -459,8 +463,13 @@ impl App<'_> {
         if text {
             let mut out = format!("# {repo}\n");
             if let Some(mark) = &mark {
+                let expired = if mark.is_live(Utc::now().timestamp()) {
+                    ""
+                } else {
+                    " (expired)"
+                };
                 out += &format!(
-                    "mark: {} by {} [{}] {}\n",
+                    "mark: {}{expired} by {} [{}] {}\n",
                     mark.status.as_str(),
                     mark.agent,
                     mark.tags.join(", "),

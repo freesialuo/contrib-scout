@@ -501,3 +501,87 @@ fn update_after_the_cached_copy_counts_as_changed() {
     assert_eq!(out["marked"][0]["number"], 2);
     assert_eq!(out["changed_since_marked"].as_array().unwrap().len(), 1);
 }
+
+fn marks_query(targets: &[&str], by: Option<&str>, status: Option<Status>) -> Command {
+    Command::Marks {
+        targets: targets.iter().map(|t| t.parse().unwrap()).collect(),
+        repo: None,
+        by: by.map(str::to_owned),
+        status,
+        tag: None,
+    }
+}
+
+#[test]
+fn expired_claims_are_flagged_and_free() {
+    let path = db_path("expired-flag");
+    let mut store = Store::open(&path).unwrap();
+    let api = FakeApi::default();
+    store
+        .set_marks(
+            &["o/a".parse().unwrap(), "o/b".parse().unwrap()],
+            Status::Wip,
+            "",
+            &[],
+            "a",
+            true,
+        )
+        .unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE marks SET marked_at = marked_at - ?1 WHERE repo = 'o/a'",
+            [store::WIP_TTL_SECS + 1],
+        )
+        .unwrap();
+    let out = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .dispatch(marks_query(&["o/a", "o/b", "o/c"], None, None), "")
+    .unwrap();
+    let marks = out["marks"].as_array().unwrap();
+    let a = marks.iter().find(|m| m["target"] == "o/a").unwrap();
+    let b = marks.iter().find(|m| m["target"] == "o/b").unwrap();
+    assert_eq!(a["expired"], true);
+    assert_eq!(b.get("expired"), None, "a live claim carries no flag");
+    assert_eq!(out["unmarked"], json!(["o/a", "o/c"]));
+}
+
+#[test]
+fn filtered_marks_keep_unmarked_truthful() {
+    let mut store = store("filtered-unmarked");
+    let api = FakeApi::default();
+    store
+        .set_marks(
+            &["o/a".parse().unwrap()],
+            Status::Skip,
+            "no PRs",
+            &["pr:not-accepted".into()],
+            "a",
+            false,
+        )
+        .unwrap();
+    for query in [
+        marks_query(&["o/a", "o/b#3"], Some("b"), None),
+        marks_query(&["o/a", "o/b#3"], None, Some(Status::Info)),
+        Command::Marks {
+            targets: vec!["o/a".parse().unwrap(), "o/b#3".parse().unwrap()],
+            repo: Some("o/b".parse().unwrap()),
+            by: None,
+            status: None,
+            tag: Some("ai:banned".into()),
+        },
+    ] {
+        let out = App {
+            store: &mut store,
+            api: &api,
+            refresh: false,
+        }
+        .dispatch(query, "")
+        .unwrap();
+        assert_eq!(out["marks"], json!([]));
+        assert_eq!(out["unmarked"], json!(["o/b#3"]), "o/a is marked by a");
+    }
+}

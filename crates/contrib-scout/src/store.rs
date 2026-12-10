@@ -59,7 +59,7 @@ pub struct Fetched {
     pub cached: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mark {
     pub target: String,
     pub status: Status,
@@ -69,7 +69,6 @@ pub struct Mark {
     pub marked_at: DateTime<Utc>,
     /// When the data the marking agent read was fetched from GitHub (issue
     /// marks only): an update after it is news to that agent.
-    #[serde(skip)]
     pub seen_at: Option<DateTime<Utc>>,
 }
 
@@ -351,6 +350,34 @@ pub struct MarkOutcome {
 /// How long a `wip` claim holds. An agent that crashes mid-read must not
 /// lock its targets forever; after this, anyone may claim them again.
 pub const WIP_TTL_SECS: i64 = 15 * 60;
+
+/// Every printed mark goes through here, so an abandoned claim reads the
+/// same everywhere: `"expired": true`.
+impl Serialize for Mark {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Shown<'a> {
+            target: &'a str,
+            status: Status,
+            note: &'a str,
+            tags: &'a [String],
+            agent: &'a str,
+            marked_at: DateTime<Utc>,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            expired: bool,
+        }
+        Shown {
+            target: &self.target,
+            status: self.status,
+            note: &self.note,
+            tags: &self.tags,
+            agent: &self.agent,
+            marked_at: self.marked_at,
+            expired: !self.is_live(Utc::now().timestamp()),
+        }
+        .serialize(serializer)
+    }
+}
 
 impl Mark {
     /// `false` only for a `wip` claim older than [`WIP_TTL_SECS`].
