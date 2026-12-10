@@ -685,6 +685,128 @@ fn duplicate_targets_are_processed_once() {
     assert_eq!(out["held_by_others"], json!([]));
 }
 
+/// Parses as `main` does.
+fn parse(argv: &[&str]) -> Result<Cli, clap::Error> {
+    Cli::try_parse_from(escape_search_words(
+        argv.iter().map(OsString::from).collect(),
+    ))
+}
+
+fn search_args(argv: &[&str]) -> (SearchArgs, Cli) {
+    let mut cli = parse(argv).unwrap();
+    let args = match &mut cli.command {
+        Command::Search {
+            what: SearchKind::Issues(args),
+        } => SearchArgs {
+            query: std::mem::take(&mut args.query),
+            limit: args.limit,
+            sort: args.sort.take(),
+            hide_marked: args.hide_marked,
+        },
+        _ => panic!("not search issues"),
+    };
+    (args, cli)
+}
+
+#[test]
+fn search_query_words_may_start_with_a_hyphen() {
+    for argv in [
+        // Flags before the query.
+        [
+            "cs",
+            "--refresh",
+            "search",
+            "issues",
+            "--limit",
+            "5",
+            "--sort",
+            "updated",
+            "--hide-marked",
+            "repo:x/y",
+            "-label:bug",
+            "--agent",
+            "a",
+        ],
+        // Flags after the query.
+        [
+            "cs",
+            "search",
+            "issues",
+            "repo:x/y",
+            "-label:bug",
+            "--limit",
+            "5",
+            "--sort",
+            "updated",
+            "--hide-marked",
+            "--refresh",
+            "--agent",
+            "a",
+        ],
+    ] {
+        let (args, cli) = search_args(&argv);
+        assert_eq!(args.query, ["repo:x/y", "-label:bug"], "{argv:?}");
+        assert_eq!(args.limit, 5);
+        assert_eq!(args.sort.as_deref(), Some("updated"));
+        assert!(args.hide_marked && cli.refresh);
+        assert_eq!(cli.agent.as_deref(), Some("a"));
+    }
+    // Global flags before the subcommand, `=` forms, and an explicit `--`.
+    let (args, cli) = search_args(&[
+        "cs",
+        "--db",
+        "x.db",
+        "search",
+        "issues",
+        "-label:bug",
+        "--limit=7",
+        "--",
+        "-is:pr",
+    ]);
+    assert_eq!(args.query, ["-label:bug", "-is:pr"]);
+    assert_eq!((args.limit, cli.db.unwrap()), (7, PathBuf::from("x.db")));
+    // An unknown flag is still an error, not a query word; help still works.
+    assert!(parse(&["cs", "search", "issues", "q", "--nope"]).is_err());
+    let help = parse(&["cs", "search", "issues", "-label:bug", "--help"]).err();
+    assert_eq!(help.unwrap().kind(), ErrorKind::DisplayHelp);
+    // Other commands are left alone.
+    assert!(parse(&["cs", "marks", "-x"]).is_err());
+}
+
+#[test]
+fn usage_errors_are_one_json_message() {
+    let error = |argv: &[&str]| usage_error(&parse(argv).err().unwrap());
+    let unknown = error(&["cs", "marks", "--nope"]);
+    assert!(
+        unknown.contains("unexpected argument '--nope'"),
+        "{unknown}"
+    );
+    assert!(!unknown.contains("Usage:") && !unknown.contains('\u{1b}'));
+    let status = error(&["cs", "mark", "o/r", "--status", "done"]);
+    assert!(status.contains("invalid value 'done'"), "{status}");
+    let target = error(&["cs", "issue", "nope"]);
+    assert!(target.contains("expected owner/repo"), "{target}");
+    for missing in [&["cs"][..], &["cs", "--db", "x"], &["cs", "search"]] {
+        let message = error(missing);
+        assert!(message.contains("subcommand"), "{message}");
+        assert!(!message.contains("Search GitHub"), "{message}");
+    }
+    let removed = error(&["cs", "sync"]);
+    assert!(
+        removed
+            .ends_with("(contrib-scout 0.3 replaced the 0.2 commands; run contrib-scout --help)"),
+        "{removed}"
+    );
+    assert!(!error(&["cs", "frobnicate"]).contains("0.2 commands"));
+    for shown in [["cs", "--help"], ["cs", "--version"]] {
+        let kind = parse(&shown).err().unwrap().kind();
+        assert!(matches!(
+            kind,
+            ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+        ));
+    }
+}
+
 #[test]
 fn marks_limit_keeps_the_total() {
     let mut store = store("marks-limit");

@@ -12,10 +12,12 @@ mod store;
 
 use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
+use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{Parser, Subcommand};
 use model::{Repo, Status, Target};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -135,6 +137,7 @@ enum SearchKind {
 
 #[derive(clap::Args)]
 struct SearchArgs {
+    /// Words may start with `-` (GitHub negation, e.g. -label:bug).
     #[arg(required = true, num_args = 1..)]
     query: Vec<String>,
     #[arg(long, default_value_t = 30)]
@@ -149,9 +152,112 @@ struct SearchArgs {
     hide_marked: bool,
 }
 
+/// Commands of contrib-scout 0.2 that 0.3 no longer has.
+const REMOVED_COMMANDS: &[&str] = &[
+    "sync",
+    "discover",
+    "candidates",
+    "gate",
+    "claim",
+    "track",
+    "doctor",
+    "quota",
+    "config",
+    "cache",
+    "repo",
+];
+
+/// A usage error as the message of the documented `{"error": ...}`: clap's
+/// text without colors, the usage lines and the help hint.
+fn usage_error(error: &clap::Error) -> String {
+    let rendered = error.render().to_string();
+    if error.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+        // The rendered text is the whole help: keep its usage line.
+        let usage = rendered
+            .lines()
+            .find_map(|line| line.strip_prefix("Usage: "))
+            .unwrap_or("contrib-scout <COMMAND>");
+        return format!("a subcommand is required: {usage} (add --help to list them)");
+    }
+    let rendered = rendered.strip_prefix("error: ").unwrap_or(&rendered);
+    let mut message = rendered
+        .lines()
+        .take_while(|line| !line.starts_with("Usage:") && !line.starts_with("For more information"))
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Some(ContextValue::String(command)) = error.get(ContextKind::InvalidSubcommand) {
+        if REMOVED_COMMANDS.contains(&command.as_str()) {
+            message += " (contrib-scout 0.3 replaced the 0.2 commands; run contrib-scout --help)";
+        }
+    }
+    message
+}
+
+/// Options that take a value, of `search` and global.
+const VALUE_FLAGS: &[&str] = &["--limit", "--sort", "--agent", "--db"];
+
+/// `search` query words may start with `-` (GitHub's negation,
+/// `-label:bug`), which clap would read as flags; and clap's own
+/// `allow_hyphen_values` would turn every flag after the query into a query
+/// word. So the words go behind a `--`, and the flags (anything else starting
+/// with `--`, or `-h`) stay in front, in either order on the command line.
+fn escape_search_words(args: Vec<OsString>) -> Vec<OsString> {
+    let text = |arg: &OsString| arg.to_string_lossy().into_owned();
+    // The subcommand: the first word that is not a global flag or its value.
+    let mut at = 1;
+    while let Some(arg) = args.get(at).map(text) {
+        if VALUE_FLAGS.contains(&arg.as_str()) {
+            at += 2;
+        } else if arg.starts_with('-') {
+            at += 1;
+        } else {
+            break;
+        }
+    }
+    if args.get(at).map(text).as_deref() != Some("search") || args.len() < at + 2 {
+        return args;
+    }
+    let (head, tail) = args.split_at(at + 2);
+    let (mut flags, mut words) = (Vec::new(), Vec::new());
+    let mut tail = tail.iter();
+    while let Some(arg) = tail.next() {
+        let word = text(arg);
+        if word == "--" {
+            words.extend(tail.by_ref().cloned());
+        } else if VALUE_FLAGS.contains(&word.as_str()) {
+            flags.push(arg.clone());
+            flags.extend(tail.next().cloned());
+        } else if word.starts_with("--") || word == "-h" {
+            flags.push(arg.clone());
+        } else {
+            words.push(arg.clone());
+        }
+    }
+    let mut out = head.to_vec();
+    out.extend(flags);
+    if !words.is_empty() {
+        out.push("--".into());
+        out.extend(words);
+    }
+    out
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    let (text, code) = match run(cli) {
+    let result = match Cli::try_parse_from(escape_search_words(std::env::args_os().collect())) {
+        Ok(cli) => run(cli),
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) =>
+        {
+            error.exit()
+        }
+        Err(error) => Err(anyhow::anyhow!(usage_error(&error))),
+    };
+    let (text, code) = match result {
         Ok(Value::String(text)) => (text, ExitCode::SUCCESS),
         Ok(value) => (
             serde_json::to_string_pretty(&value).unwrap_or_default(),
