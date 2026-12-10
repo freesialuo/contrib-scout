@@ -230,7 +230,7 @@ no contributing section here", "byteSize": 30, "isBinary": false}},
     assert_eq!(files[1]["text"], "No AI PRs. See [rules](docs/ai.md).");
     assert_eq!(files[1]["file_bytes"], 36);
     // A README without a Contributing section is left out; links are listed.
-    assert_eq!(out["links"], json!(["docs/ai.md"]));
+    assert_eq!(out["links"], json!([".github/docs/ai.md"]));
     assert!(out["searched"].as_str().unwrap().contains("o/.github"));
 }
 
