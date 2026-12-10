@@ -21,12 +21,17 @@ impl gh::Api for FakeApi {
     }
 }
 
-fn store(name: &str) -> Store {
+/// A fresh database path; a second connection to it can age rows.
+fn db_path(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("contrib-scout-app-{name}-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("state.db");
     let _ = std::fs::remove_file(&path);
-    Store::open(&path).unwrap()
+    path
+}
+
+fn store(name: &str) -> Store {
+    Store::open(&db_path(name)).unwrap()
 }
 
 fn issue_node(number: u64, updated: &str) -> Value {
@@ -444,4 +449,55 @@ fn explicit_readme_path_returns_the_whole_file() {
     assert_eq!(files[0]["path"], "README.md");
     assert_eq!(files[0]["text"], readme);
     assert_eq!(files[0]["section"], Value::Null);
+}
+
+#[test]
+fn update_after_the_cached_copy_counts_as_changed() {
+    let path = db_path("stale-snapshot");
+    let mut store = Store::open(&path).unwrap();
+    let api = FakeApi::default();
+    let updated = (Utc::now() - chrono::TimeDelta::minutes(5))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    api.graphql.borrow_mut().push(issues_page(
+        vec![
+            issue_node(1, &updated),
+            issue_node(2, "2020-01-01T00:00:00Z"),
+        ],
+        None,
+    ));
+    let repo: Repo = "o/r".parse().unwrap();
+    let app = |store: &mut Store| {
+        App {
+            store,
+            api: &api,
+            refresh: false,
+        }
+        .issues(&repo, 20)
+        .unwrap()
+    };
+    app(&mut store);
+    // The list the agent judged was fetched 10 minutes ago, before #1 changed;
+    // the mark itself comes after the change.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE cache SET fetched_at = ?1",
+            [Utc::now().timestamp_millis() - 600_000],
+        )
+        .unwrap();
+    store
+        .set_marks(
+            &["o/r#1".parse().unwrap(), "o/r#2".parse().unwrap()],
+            Status::Skip,
+            "taken",
+            &[],
+            "a",
+            false,
+        )
+        .unwrap();
+    let out = app(&mut store);
+    assert_eq!(api.calls.get(), 1, "same cached list");
+    assert_eq!(out["changed_since_marked"][0]["number"], 1);
+    assert_eq!(out["marked"][0]["number"], 2);
+    assert_eq!(out["changed_since_marked"].as_array().unwrap().len(), 1);
 }

@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS marks (
     tags      TEXT NOT NULL DEFAULT '[]',   -- JSON array of strings
     agent     TEXT NOT NULL,
     marked_at INTEGER NOT NULL,   -- unix seconds
+    seen_at   INTEGER,            -- unix seconds: when the cached issue data was fetched
     PRIMARY KEY (repo, number)
 );
 ";
@@ -66,6 +67,10 @@ pub struct Mark {
     pub tags: Vec<String>,
     pub agent: String,
     pub marked_at: DateTime<Utc>,
+    /// When the data the marking agent read was fetched from GitHub (issue
+    /// marks only): an update after it is news to that agent.
+    #[serde(skip)]
+    pub seen_at: Option<DateTime<Utc>>,
 }
 
 impl Store {
@@ -104,6 +109,14 @@ impl Store {
             // upgrades it, the others see the result.
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute_batch(SCHEMA)?;
+            let has_seen_at: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info('marks') WHERE name = 'seen_at')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_seen_at {
+                tx.execute_batch("ALTER TABLE marks ADD COLUMN seen_at INTEGER")?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -225,6 +238,7 @@ impl Store {
         let mut outcome = MarkOutcome::default();
         for target in targets {
             let (repo, number) = columns(target);
+            let seen = seen_at(&tx, target, now)?;
             let previous = mark_in(&tx, target)?;
             // A claim never erases a conclusion, not even the caller's own.
             if let Some(own) = previous.as_ref().filter(|m| m.agent == agent) {
@@ -245,12 +259,21 @@ impl Store {
                 }
             }
             tx.execute(
-                "INSERT INTO marks (repo, number, status, note, tags, agent, marked_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "INSERT INTO marks (repo, number, status, note, tags, agent, marked_at, seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(repo, number) DO UPDATE SET status = excluded.status,
                    note = excluded.note, tags = excluded.tags, agent = excluded.agent,
-                   marked_at = excluded.marked_at",
-                params![repo, number, status.as_str(), note, tags_json, agent, now],
+                   marked_at = excluded.marked_at, seen_at = excluded.seen_at",
+                params![
+                    repo,
+                    number,
+                    status.as_str(),
+                    note,
+                    tags_json,
+                    agent,
+                    now,
+                    seen
+                ],
             )?;
             outcome.marked.push(Mark {
                 target: target.to_string(),
@@ -259,6 +282,7 @@ impl Store {
                 tags: tags.to_vec(),
                 agent: agent.to_owned(),
                 marked_at: from_unix(now),
+                seen_at: seen.map(from_unix),
             });
         }
         tx.commit()?;
@@ -292,12 +316,12 @@ impl Store {
     pub fn marks(&self, repo: Option<&Repo>) -> Result<Vec<Mark>> {
         match repo {
             Some(repo) => self.query_marks(
-                "SELECT repo, number, status, note, agent, marked_at, tags FROM marks
+                "SELECT repo, number, status, note, agent, marked_at, tags, seen_at FROM marks
                  WHERE repo = ?1 ORDER BY number",
                 params![repo.key()],
             ),
             None => self.query_marks(
-                "SELECT repo, number, status, note, agent, marked_at, tags FROM marks
+                "SELECT repo, number, status, note, agent, marked_at, tags, seen_at FROM marks
                  ORDER BY marked_at DESC, repo, number",
                 params![],
             ),
@@ -344,7 +368,7 @@ fn mark_in(conn: &Connection, target: &Target) -> Result<Option<Mark>> {
     let (repo, number) = columns(target);
     Ok(query_marks(
         conn,
-        "SELECT repo, number, status, note, agent, marked_at, tags FROM marks
+        "SELECT repo, number, status, note, agent, marked_at, tags, seen_at FROM marks
          WHERE repo = ?1 AND number = ?2",
         params![repo, number],
     )?
@@ -366,11 +390,12 @@ fn query_marks(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Res
             row.get(4)?,
             row.get::<_, i64>(5)?,
             tags,
+            row.get::<_, Option<i64>>(7)?,
         ))
     })?;
     let mut marks = Vec::new();
     for row in rows {
-        let (repo, number, status, note, agent, at, tags) = row?;
+        let (repo, number, status, note, agent, at, tags, seen) = row?;
         marks.push(Mark {
             target: if number == 0 {
                 repo
@@ -382,9 +407,26 @@ fn query_marks(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Res
             tags: serde_json::from_str(&tags).unwrap_or_default(),
             agent,
             marked_at: from_unix(at),
+            seen_at: seen.map(from_unix),
         });
     }
     Ok(marks)
+}
+
+/// For an issue: when the newest cached copy of it an agent could have read
+/// was fetched (its own entry or its repository's issue list, keyed as in
+/// `main.rs`), at most `now`; `now` when nothing is cached. `None` for a
+/// repository, whose marks are not lifted by updates.
+fn seen_at(conn: &Connection, target: &Target, now: i64) -> Result<Option<i64>> {
+    let Target::Issue(repo, _) = target else {
+        return Ok(None);
+    };
+    let fetched: Option<i64> = conn.query_row(
+        "SELECT MAX(fetched_at) FROM cache WHERE key IN (?1, ?2)",
+        params![format!("issue:{target}"), format!("issues:{}", repo.key())],
+        |row| row.get(0),
+    )?;
+    Ok(Some(fetched.map_or(now, |millis| (millis / 1000).min(now))))
 }
 
 fn columns(target: &Target) -> (String, i64) {
@@ -622,6 +664,7 @@ mod tests {
         assert_eq!(version, SCHEMA_VERSION);
         let mark = store.mark(&"o/r#4".parse().unwrap()).unwrap().unwrap();
         assert_eq!((mark.note.as_str(), mark.agent.as_str()), ("kept", "a"));
+        assert_eq!(mark.seen_at, None, "seen_at added, empty for old marks");
         drop(store);
         // Opening again changes nothing.
         assert!(Store::open(&path).is_ok());

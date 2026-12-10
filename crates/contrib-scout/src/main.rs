@@ -247,11 +247,14 @@ fn tag_hints(tags: &[String], counts: &BTreeMap<String, usize>) -> Vec<Value> {
         .collect()
 }
 
-/// The one "changed since marked" rule: GitHub updated the item after the mark.
+/// The one "changed since marked" rule: GitHub updated the item after the
+/// copy the marking agent read was fetched (after the mark, for marks made
+/// before that was recorded).
 fn changed_since(mark: &Mark, updated_at: Option<&str>) -> bool {
+    let seen = mark.seen_at.unwrap_or(mark.marked_at);
     updated_at
         .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
-        .is_some_and(|updated| updated.with_timezone(&Utc) > mark.marked_at)
+        .is_some_and(|updated| updated.with_timezone(&Utc) > seen)
 }
 
 fn meta(fetched: &store::Fetched) -> Value {
