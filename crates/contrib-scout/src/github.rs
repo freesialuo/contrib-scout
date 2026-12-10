@@ -938,9 +938,6 @@ const BADGE_HOSTS: &[&str] = &["shields.io", "badge.fury.io", "badgen.net"];
 
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "svg", "webp", "ico", "bmp"];
 
-/// Extensions that make a backticked token a documentation path.
-const DOC_PATH_EXTENSIONS: &[&str] = &["md", "rst", "txt", "adoc"];
-
 /// Lowercase name without a leading dot or its last extension, and that
 /// extension.
 fn split_name(name: &str) -> (String, Option<String>) {
@@ -1381,10 +1378,6 @@ fn url_end(text: &str, start: usize) -> usize {
 fn destination(text: &str, start: usize) -> Option<(&str, usize)> {
     let rest = &text[start..];
     let begin = start + rest.len() - rest.trim_start().len();
-    if let Some(inner) = text[begin..].strip_prefix('<') {
-        let len = inner.find('>')?;
-        return Some((&inner[..len], begin + 1 + len));
-    }
     let mut depth = 0;
     for (i, c) in text[begin..].char_indices() {
         match c {
@@ -1410,15 +1403,14 @@ fn at_line_start(text: &str, at: usize) -> bool {
 enum Written {
     /// A Markdown / HTML link, reference definition or bare URL.
     Link,
-    /// A backticked token.
-    Code,
-    /// A plain-text token with a `/`, kept only when it names a listed file.
+    /// A plain-text (or backticked) token with a `/`, kept only when it
+    /// names a listed file.
     Plain,
 }
 
 /// Link targets in `text`, in order: Markdown links (not images or
-/// badges), reference definitions, HTML `href`s, bare URLs (not those
-/// inside another link), backticked tokens and plain tokens with a `/`.
+/// badges), reference definitions (not footnotes), HTML `href`s, bare URLs
+/// (not those inside another link) and tokens with a `/`.
 fn raw_links(text: &str) -> Vec<(String, Written)> {
     let bytes = text.as_bytes();
     let mut found: Vec<(usize, String, Written)> = Vec::new();
@@ -1441,7 +1433,7 @@ fn raw_links(text: &str) -> Vec<(String, Written)> {
                     found.push((open, target.to_owned(), Written::Link));
                 }
             }
-            Some(b':') if !image && at_line_start(text, open) => {
+            Some(b':') if !image && at_line_start(text, open) && bytes[open + 1] != b'^' => {
                 let rest = &text[close + 2..];
                 let line = &rest[..rest.find('\n').unwrap_or(rest.len())];
                 if let Some(target) = line.split_whitespace().next() {
@@ -1489,37 +1481,21 @@ fn raw_links(text: &str) -> Vec<(String, Written)> {
         taken.push((start, end));
         found.push((start, text[start..end].to_owned(), Written::Link));
     }
-    let mut offset = 0;
-    let mut fenced = false;
-    for line in text.split('\n') {
-        let fence = line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~");
-        fenced ^= fence;
-        if !fence && !fenced {
-            let mut at = offset;
-            for (k, part) in line.split('`').enumerate() {
-                if k % 2 == 1 && !part.is_empty() && !part.contains(char::is_whitespace) {
-                    found.push((at, part.to_owned(), Written::Code));
-                }
-                at += part.len() + 1;
-            }
+    let mut at = 0;
+    for token in text.split([' ', '\t', '\n']) {
+        let path = token.trim_matches(|c: char| !(c.is_alphanumeric() || "/._-".contains(c)));
+        if path.contains('/')
+            && !token.contains("://")
+            && !taken.iter().any(|&(from, to)| from <= at && at < to)
+        {
+            found.push((at, path.to_owned(), Written::Plain));
         }
-        let mut at = offset;
-        for token in line.split([' ', '\t']) {
-            let path = token.trim_matches(|c: char| !(c.is_alphanumeric() || "/._-".contains(c)));
-            if path.contains('/')
-                && !token.contains("://")
-                && !taken.iter().any(|&(from, to)| from <= at && at < to)
-            {
-                found.push((at, path.to_owned(), Written::Plain));
-            }
-            at += token.len() + 1;
-        }
-        offset += line.len() + 1;
+        at += token.len() + 1;
     }
     found.sort_by_key(|(at, _, _)| *at);
     found
         .into_iter()
-        .map(|(_, target, code)| (target, code))
+        .map(|(_, target, written)| (target, written))
         .collect()
 }
 
@@ -1562,10 +1538,9 @@ pub fn own_path(url: &str, repo: &Repo) -> Option<String> {
 
 /// A raw target found in the file at `path`: external URLs as they are,
 /// repository targets resolved against the file's directory, without
-/// `#anchor` or `?query`. Backticked and plain tokens are read from the root
-/// unless they start with `./` or `../`; a backticked one must end in a
-/// documentation extension or name a listed text file, a plain one must name
-/// a listed file. `known` holds every listed repository file.
+/// `#anchor` or `?query`. Plain tokens are read from the root unless they
+/// start with `./` or `../`, and must name a listed file (`known` holds every
+/// listed repository file).
 fn classify(
     raw: &str,
     written: Written,
@@ -1573,8 +1548,10 @@ fn classify(
     repo: &Repo,
     known: &HashSet<String>,
 ) -> Option<Link> {
-    let raw = raw.trim().trim_start_matches('<').trim_end_matches('>');
-    if raw.is_empty() || raw.starts_with('#') || raw.contains(char::is_whitespace) {
+    let raw = raw.trim();
+    let raw = (raw.strip_prefix('<').and_then(|r| r.strip_suffix('>'))).unwrap_or(raw);
+    // Not an anchor, a nested link (`[Roadmap`) or a cut `<a b>`.
+    if raw.is_empty() || raw.starts_with(['#', '[', '<']) || raw.contains(char::is_whitespace) {
         return None;
     }
     let lower = raw.to_ascii_lowercase();
@@ -1605,8 +1582,8 @@ fn classify(
     {
         return None;
     }
-    let token = written != Written::Link;
-    if token
+    let plain = written == Written::Plain;
+    if plain
         && !raw
             .chars()
             .all(|c| c.is_alphanumeric() || "/._-#".contains(c))
@@ -1616,29 +1593,17 @@ fn classify(
     let target = raw.split(['#', '?']).next().unwrap_or_default();
     let resolved = if let Some(rooted) = target.strip_prefix('/') {
         normalize(rooted)
-    } else if token && !target.starts_with("./") && !target.starts_with("../") {
+    } else if plain && !target.starts_with("./") && !target.starts_with("../") {
         normalize(target)
     } else {
-        normalize(&join(parent(path), target))
+        // Under a `\0` root: `../../issues/new` leaves the repository.
+        let rooted = normalize(&format!("\0/{}", join(parent(path), target)));
+        rooted.strip_prefix("\0/")?.to_owned()
     };
-    if resolved.is_empty() || is_image(&resolved) {
+    if resolved.is_empty() || is_image(&resolved) || (plain && !known.contains(&resolved)) {
         return None;
     }
-    let name = resolved.rsplit('/').next().unwrap_or_default();
-    let listed = known.contains(&resolved);
-    let keep = match written {
-        Written::Link => true,
-        // `docs/dev/style.md` is a path; `output.txt` is one only if listed.
-        Written::Code => {
-            (resolved.contains('/')
-                && split_name(name)
-                    .1
-                    .is_some_and(|ext| DOC_PATH_EXTENSIONS.contains(&ext.as_str())))
-                || (listed && is_text_file(name))
-        }
-        Written::Plain => listed,
-    };
-    keep.then_some(Link::Repo(resolved))
+    Some(Link::Repo(resolved))
 }
 
 // --- the answer
@@ -1652,7 +1617,6 @@ struct Wanted {
     readme: bool,
     /// Asked for with `--path`: always read, whole.
     extra: bool,
-    ai: bool,
     symlink: bool,
 }
 
@@ -1719,7 +1683,6 @@ impl Listing {
             path,
             readme,
             extra: false,
-            ai: !readme && is_ai_name(name),
             symlink,
         });
     }
@@ -1876,7 +1839,6 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
                 path: path.clone(),
                 readme: false,
                 extra: true,
-                ai: is_ai_name(path.rsplit('/').next().unwrap_or_default()),
                 symlink: symlinks.contains(path),
             }),
         }
@@ -1940,8 +1902,8 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
     });
 
     let mut files = Vec::new();
-    // (from a --path or AI file, external, target), in reading order.
-    let mut found_links: Vec<(bool, Link)> = Vec::new();
+    // In reading order.
+    let mut found_links: Vec<Link> = Vec::new();
     let mut readme_headings: Vec<String> = Vec::new();
     // Repository paths whose whole text is in the answer.
     let mut answered: HashSet<String> = HashSet::new();
@@ -1964,9 +1926,6 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
                 Some((i, normalize(&join(parent(&w.path), target))))
             })
             .collect();
-        let readme_whole = targets
-            .iter()
-            .any(|(&i, target)| !wanted[i].org && Some(target) == readme_path.as_ref());
         let mut seen: HashMap<&str, String> = HashMap::new();
         for (i, w) in wanted.iter().enumerate() {
             let blob = object(i);
@@ -2022,24 +1981,17 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
                 let parts = readme_sections(full, markdown);
                 readme_headings = parts.headings;
                 if w.readme {
-                    let (text, section) = if !parts.matched.is_empty() {
-                        (parts.text, json!(parts.matched.join("; ")))
-                    } else if readme_whole {
-                        // An agent instructions file links here: all of it is the rule.
-                        (full.to_owned(), Value::Null)
-                    } else {
+                    if parts.matched.is_empty() {
                         continue;
-                    };
-                    let (text, truncated) = truncate(&text, README_SECTION_CHARS);
+                    }
+                    let (text, truncated) = truncate(&parts.text, README_SECTION_CHARS);
                     for (raw, written) in raw_links(&text) {
-                        if let Some(link) = classify(&raw, written, path, repo, &known) {
-                            found_links.push((false, link));
-                        }
+                        found_links.extend(classify(&raw, written, path, repo, &known));
                     }
                     files.push(json!({
                         "source": source,
                         "path": path,
-                        "section": section,
+                        "section": parts.matched.join("; "),
                         "file_bytes": blob["byteSize"],
                         "truncated": truncated,
                         "text": text,
@@ -2069,9 +2021,9 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
             for (raw, written) in raw_links(&text) {
                 match classify(&raw, written, path, home, listed) {
                     Some(Link::Repo(target)) if w.org => {
-                        found_links.push((w.extra || w.ai, Link::Web(shown(true, &target))));
+                        found_links.push(Link::Web(shown(true, &target)));
                     }
-                    Some(link) => found_links.push((w.extra || w.ai, link)),
+                    Some(link) => found_links.push(link),
                     None => {}
                 }
             }
@@ -2086,12 +2038,12 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
         }
     }
 
-    // Links from --path and AI files first, repository paths before URLs;
-    // none to a file whose whole text is already here.
-    found_links.sort_by_key(|(first, link)| (!first, matches!(link, Link::Web(_))));
+    // Repository paths before URLs, in reading order; none to a file whose
+    // whole text is already here.
+    found_links.sort_by_key(|link| matches!(link, Link::Web(_)));
     let mut unique: HashSet<Link> = HashSet::new();
     let mut outbound: Vec<String> = Vec::new();
-    for (_, link) in found_links {
+    for link in found_links {
         if matches!(&link, Link::Repo(path) if answered.contains(path))
             || !unique.insert(link.clone())
         {
@@ -2411,11 +2363,15 @@ mod tests {
     #[test]
     fn file_names_in_prose_and_the_front_page_are_not_links() {
         // ruffle: "writes `flashlog.txt`"; pyo3: a link to its own front page.
-        let text = "Writes `flashlog.txt`; see `docs/dev/style.md`, `NOTES.txt` and \
+        let text = "Writes `flashlog.txt`; see `docs/dev/style.md`, `docs/gone.md` and \
                     [license](https://github.com/O/R#license) or [us](https://github.com/o/r/).";
         assert_eq!(
-            links_of(text, "CONTRIBUTING.md", &["NOTES.txt"]),
-            ["docs/dev/style.md", "NOTES.txt"]
+            links_of(
+                text,
+                "CONTRIBUTING.md",
+                &["flashlog.txt", "docs/dev/style.md"]
+            ),
+            ["docs/dev/style.md"]
         );
     }
 
@@ -2464,23 +2420,31 @@ mod tests {
                 ".github/CONTRIBUTING.md",
                 &[".github/docs/ai.md", "docs/ai.md", ".github/HACKING.md", "docs/z.md"],
             ),
-            // Backticked repository documentation paths.
+            // Paths, backticked or not, count only when they name a listed file.
             (
                 "Read `./AGENT_POLICY.md` and `docs/devel/llm-usage.rst`, run `cargo test`, \
-                 see `SubmittingPatches`, `Makefile` and `pyproject.toml`, not `*.md`.\n```\n`docs/x.md`\n```",
+                 see `SubmittingPatches` and `docs/x.md`.",
                 "docs/AGENTS.md",
-                &["docs/AGENT_POLICY.md", "docs/devel/llm-usage.rst", "SubmittingPatches"],
+                &["docs/AGENT_POLICY.md", "docs/devel/llm-usage.rst"],
             ),
-            // Plain-text paths count only when they name a listed file.
             (
                 "you MUST read:\n\n* Documentation/process/coding-assistants.rst\n\nand not src/main.rs or a/b.",
                 "README",
                 &["Documentation/process/coding-assistants.rst"],
             ),
+            // Not a footnote, a link inside a definition, a path out of the
+            // repository or a cut `<a b>`.
+            (
+                "Text[^1].\n\n[^1]: Except on Sundays.\n[1]: [Roadmap and Status](ROADMAP.md)\n\
+                 [new](../../issues/new) [x](<docs/a b.md>) [y](<docs/c.md>)",
+                ".github/CONTRIBUTING.md",
+                &[".github/ROADMAP.md", ".github/docs/c.md"],
+            ),
         ];
         let known = [
             "SubmittingPatches",
-            "pyproject.toml",
+            "docs/AGENT_POLICY.md",
+            "docs/devel/llm-usage.rst",
             "Documentation/process/coding-assistants.rst",
         ];
         for (text, path, expected) in cases {
@@ -2678,7 +2642,7 @@ mod tests {
     }
 
     #[test]
-    fn symlink_to_a_readme_without_sections_brings_the_whole_readme() {
+    fn symlink_to_a_readme_without_sections_names_it() {
         let api = fake(
             listing(
                 vec![blob("README.md"), symlink("AGENTS.md")],
@@ -2690,9 +2654,13 @@ mod tests {
                 ("AGENTS.md", text("README.md")),
             ],
         );
+        // The target and its headings are named; `--path README.md` reads it.
         let out = run(&api, &[]);
-        assert_eq!(out["files"][0]["text"], "# T\nUse tabs.");
-        assert_eq!(out["files"][0]["section"], Value::Null);
+        assert_eq!(
+            out["files"],
+            json!([{ "source": "o/r", "path": "AGENTS.md", "symlink_to": "README.md" }])
+        );
+        assert_eq!(out["readme_headings"], json!(["T"]));
         assert_eq!(out["not_read"], json!([]));
     }
 
@@ -3077,11 +3045,10 @@ mod tests {
         let links = out["links"].as_array().unwrap();
         assert_eq!(links.len(), MAX_LINKS);
         assert_eq!(out["links_truncated"], true);
-        // AI file first (paths, then URLs), then the rest; never a file already read.
-        assert_eq!(links[0], "docs/b.md");
-        assert_eq!(links[1], "https://ai.example/policy");
-        assert_eq!(links[2], "docs/a.md");
-        assert_eq!(links[3], "https://x.org/0");
+        // Paths, then URLs, each in reading order; never a file already read.
+        assert_eq!(links[0], "docs/a.md");
+        assert_eq!(links[1], "docs/b.md");
+        assert_eq!(links[2], "https://x.org/0");
         assert!(!links.contains(&json!("AGENTS.md")));
     }
 
