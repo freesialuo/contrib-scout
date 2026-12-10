@@ -606,10 +606,8 @@ impl App<'_> {
     }
 
     fn policy(self, repo: &Repo, paths: &[String], text: bool) -> Result<Value> {
-        let mut paths: Vec<String> = paths
-            .iter()
-            .map(|p| p.trim_matches('/').to_owned())
-            .collect();
+        // `./X.md`, `/X.md` and `X.md#section` are one file and one cache entry.
+        let mut paths: Vec<String> = paths.iter().map(|p| github::clean_path(p)).collect();
         paths.sort();
         paths.dedup();
         let key = format!(
@@ -626,11 +624,31 @@ impl App<'_> {
             .as_array()
             .cloned()
             .unwrap_or_default();
-        let next = if files.is_empty() {
-            "No policy files found in the places listed under `searched`. Check `links`, the docs site, or pass --path; then mark the repository."
-        } else {
-            "Read the files (and `links` they point to: --path for repository files), then mark the repository: skip (no outside PRs / AI banned / archived), info (accepted with conditions, e.g. ai:human-review-required), or shortlist."
+        let strings = |field: &str| -> Vec<&str> {
+            fetched.value[field]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect()
         };
+        let (not_read, other_docs, headings, links) = (
+            strings("not_read"),
+            strings("other_docs"),
+            strings("readme_headings"),
+            strings("links"),
+        );
+        let mut next = if files.is_empty() {
+            "No policy file and no README section on contributing or AI was found in the places under `searched`. That is not proof there is no policy: check `readme_headings`, `other_docs`, `links` and the docs site, or pass --path; then mark the repository.".to_owned()
+        } else {
+            "Read the files (and `links` they point to: --path for repository files), then mark the repository: skip (no outside PRs / AI banned / archived), info (accepted with conditions, e.g. ai:human-review-required), or shortlist.".to_owned()
+        };
+        if !not_read.is_empty() {
+            next += " More matching files are listed under `not_read`: read them with --path.";
+        }
+        if let Some(moved) = fetched.value["moved_to"].as_str() {
+            next += &format!(" The repository moved to {moved}: read and mark it under that name.");
+        }
         if text {
             let mut out = format!(
                 "# {repo}\narchived: {}, pushed_at: {}\n",
@@ -655,10 +673,16 @@ impl App<'_> {
                 "searched: {}\n",
                 fetched.value["searched"].as_str().unwrap_or("")
             );
+            if let Some(parent) = fetched.value["fork_of"].as_str() {
+                out += &format!("fork of: {parent}\n");
+            }
+            if let Some(moved) = fetched.value["moved_to"].as_str() {
+                out += &format!("moved to: {moved}\n");
+            }
             for file in &files {
                 let mut notes = String::new();
-                if file["section"] == json!("contributing") {
-                    notes += " (only its Contributing section)";
+                if let Some(section) = file["section"].as_str() {
+                    notes += &format!(" (only these sections: {section})");
                 }
                 if file["truncated"] == json!(true) {
                     notes += " (truncated)";
@@ -670,19 +694,39 @@ impl App<'_> {
                 );
                 if file["missing"] == json!(true) {
                     out += "(missing)\n";
+                } else if let Some(target) = file["symlink_to"].as_str() {
+                    out += &format!("(symbolic link to {target})\n");
+                } else if let Some(earlier) = file["same_as"].as_str() {
+                    out += &format!("(same text as {earlier})\n");
+                } else if file["is_directory"] == json!(true) {
+                    let entries: Vec<&str> = file["entries"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect();
+                    out += &format!("(directory) {}\n", entries.join("  "));
+                } else if file["binary"] == json!(true) {
+                    out += "(binary file)\n";
                 } else {
                     out += file["text"].as_str().unwrap_or("");
                     out += "\n";
                 }
             }
-            let links: Vec<&str> = fetched.value["links"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
+            if !not_read.is_empty() {
+                out += &format!("\n==> not read (use --path) <==\n{}\n", not_read.join("\n"));
+            }
+            if !other_docs.is_empty() {
+                out += &format!("\n==> other docs <==\n{}\n", other_docs.join("\n"));
+            }
+            if !headings.is_empty() {
+                out += &format!("\n==> README headings <==\n{}\n", headings.join(" | "));
+            }
             if !links.is_empty() {
                 out += &format!("\n==> links <==\n{}\n", links.join("\n"));
+                if fetched.value["links_truncated"] == json!(true) {
+                    out += "(more links were dropped)\n";
+                }
             }
             out += &format!("\nnext: {next}");
             return Ok(Value::String(out));
@@ -690,8 +734,23 @@ impl App<'_> {
         let mut out = Map::new();
         out.insert("repo".into(), json!(repo));
         out.insert("mark".into(), json!(mark));
-        for field in ["archived", "pushed_at", "searched", "files", "links"] {
-            out.insert(field.into(), fetched.value[field].clone());
+        for field in [
+            "archived",
+            "pushed_at",
+            "fork_of",
+            "moved_to",
+            "searched",
+            "files",
+            "not_read",
+            "other_docs",
+            "readme_headings",
+            "links",
+            "links_truncated",
+        ] {
+            // Absent in an answer cached by an older build: leave it out.
+            if let Some(value) = fetched.value.get(field).filter(|v| !v.is_null()) {
+                out.insert(field.into(), value.clone());
+            }
         }
         out.insert("next".into(), json!(next));
         out.insert("meta".into(), meta(&fetched));

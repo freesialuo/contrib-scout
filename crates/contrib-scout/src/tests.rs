@@ -944,8 +944,17 @@ fn policy_text_shows_what_the_json_knows() {
         text.contains("archived: true, pushed_at: 2021-05-01T00:00:00Z\n"),
         "{text}"
     );
-    assert!(text.contains("==> o/r/README.md <== (only its Contributing section)\n"));
+    assert!(
+        text.contains("==> o/r/README.md <== (only these sections: Contributing)\n"),
+        "{text}"
+    );
     assert!(text.contains("==> o/r/CONTRIBUTING.md <== (truncated)\n"));
+    // The headings that were not returned are still named, so a rule under
+    // a heading the matcher does not know is not invisible.
+    assert!(
+        text.contains("==> README headings <==\nTool | Contributing | Install\n"),
+        "{text}"
+    );
 }
 
 #[test]
