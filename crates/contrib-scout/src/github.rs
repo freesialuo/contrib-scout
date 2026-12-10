@@ -903,8 +903,10 @@ const NOT_RULE_DOCS: &[&str] = &[
     "cmakelists",
 ];
 
-/// Policy files read per answer (besides the README and `--path` files).
+/// Policy files read per answer (besides the README and `--path` files),
+/// and folders looked into.
 const MAX_FILES: usize = 12;
+const MAX_FOLDERS: usize = 12;
 
 /// Unread documentation files named per answer.
 const MAX_OTHER_DOCS: usize = 30;
@@ -1700,13 +1702,38 @@ fn list(data: &Value) -> Listing {
     listing
 }
 
+/// One request for `HEAD:{path}` of each (in `owner/.github`, path), answered
+/// as `f0`, `f1`, ...: a file's text or a folder's entries. A missing path is
+/// a null object; any error fails the whole read, since caching the rest
+/// would hide a file for a day.
+fn read_objects(api: &dyn Api, repo: &Repo, paths: &[(bool, &str)], what: &str) -> Result<Value> {
+    let parts: Vec<String> = paths
+        .iter()
+        .enumerate()
+        .map(|(i, (org, path))| {
+            format!(
+                "f{i}: repository(owner: $owner, name: {}) {{ object(expression: {}) {{ ... on Blob {{ text byteSize isBinary }} ... on Tree {{ entries {{ name type mode }} }} }} }}",
+                serde_json::to_string(if *org { ".github" } else { repo.name.as_str() }).unwrap_or_default(),
+                serde_json::to_string(&format!("HEAD:{path}")).unwrap_or_default(),
+            )
+        })
+        .collect();
+    let query = format!("query($owner: String!) {{ {} }}", parts.join("\n"));
+    let (data, errors) = api.graphql(&query, &json!({ "owner": repo.owner }))?;
+    if let Some(error) = errors.first() {
+        bail!("{repo}: {what} failed: {}", error.message);
+    }
+    Ok(data)
+}
+
 /// The policy files of `repo` and of `{owner}/.github`, the README's
-/// contribution / AI sections, and any `extra` repository paths, in two
-/// requests: one lists the directories, one reads the files.
+/// contribution / AI sections, and any `extra` repository paths. One request
+/// lists the directories, one more the folders looked into (when there are
+/// any), one reads the files.
 pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Value> {
     let tree = |alias: &str, dir: &str| {
         format!(
-            "{alias}: object(expression: {}) {{ ... on Tree {{ entries {{ name type mode object {{ ... on Tree {{ entries {{ name type mode }} }} }} }} }} }}",
+            "{alias}: object(expression: {}) {{ ... on Tree {{ entries {{ name type mode }} }} }}",
             serde_json::to_string(&format!("HEAD:{dir}")).unwrap_or_default()
         )
     };
@@ -1729,7 +1756,7 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
         }}"
     );
     let variables = json!({ "owner": repo.owner, "name": repo.name });
-    let (data, errors) = api.graphql(&query, &variables)?;
+    let (mut data, errors) = api.graphql(&query, &variables)?;
     not_found(&data, &errors, repo)?;
     // Only a missing `owner/.github` is expected. Any other error would turn
     // a failed read into an incomplete answer cached for everyone.
@@ -1741,6 +1768,36 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
             "{repo}: listing policy directories failed: {}",
             error.message
         );
+    }
+    // The folders looked into, listed in one more request and set as their
+    // entries' `object`.
+    let mut folders: Vec<(String, bool, String)> = Vec::new();
+    for (org, source) in [(false, "repository"), (true, "org")] {
+        for (alias, dir) in POLICY_DIRS {
+            for (k, entry) in entries(&data[source][alias]).enumerate() {
+                let name = entry["name"].as_str().unwrap_or_default();
+                if entry["type"] == "tree" && policy_folder(name).is_some() {
+                    folders.push((
+                        format!("/{source}/{alias}/entries/{k}"),
+                        org,
+                        join(dir, name),
+                    ));
+                }
+            }
+        }
+    }
+    folders.truncate(MAX_FOLDERS);
+    if !folders.is_empty() {
+        let paths: Vec<(bool, &str)> = folders
+            .iter()
+            .map(|(_, org, path)| (*org, path.as_str()))
+            .collect();
+        let read = read_objects(api, repo, &paths, "listing policy folders")?;
+        for (i, (pointer, _, _)) in folders.iter().enumerate() {
+            if let Some(entry) = data.pointer_mut(pointer) {
+                entry["object"] = read[format!("f{i}")]["object"].clone();
+            }
+        }
     }
 
     let Listing {
@@ -1838,24 +1895,8 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
     };
     let no_files: HashSet<String> = HashSet::new();
     if !wanted.is_empty() {
-        let blobs: Vec<String> = wanted
-            .iter()
-            .enumerate()
-            .map(|(i, w)| {
-                format!(
-                    "f{i}: repository(owner: $owner, name: {}) {{ object(expression: {}) {{ ... on Blob {{ text byteSize isBinary }} ... on Tree {{ entries {{ name type }} }} }} }}",
-                    serde_json::to_string(if w.org { ".github" } else { repo.name.as_str() }).unwrap_or_default(),
-                    serde_json::to_string(&format!("HEAD:{}", w.path)).unwrap_or_default(),
-                )
-            })
-            .collect();
-        let query = format!("query($owner: String!) {{ {} }}", blobs.join("\n"));
-        let (blob_data, errors) = api.graphql(&query, &json!({ "owner": repo.owner }))?;
-        // A missing file is a null object, not an error; an error means a read
-        // failed, and caching the rest would hide that file for a day.
-        if let Some(error) = errors.first() {
-            bail!("{repo}: reading policy files failed: {}", error.message);
-        }
+        let paths: Vec<(bool, &str)> = wanted.iter().map(|w| (w.org, w.path.as_str())).collect();
+        let blob_data = read_objects(api, repo, &paths, "reading policy files")?;
         let object = |i: usize| &blob_data[format!("f{i}")]["object"];
         // Symbolic links: their text is the target path.
         let targets: HashMap<usize, String> = wanted
@@ -2350,10 +2391,26 @@ mod tests {
     // --- policy_files against a fake GitHub that answers by alias and path
 
     struct Fake {
+        /// The directories; a folder's `object` is served only when read.
         listing: Value,
-        /// (repository name, path, object)
+        /// (repository name, path, object); the object `"error"` fails the request.
         files: Vec<(&'static str, String, Value)>,
         queries: RefCell<Vec<String>>,
+    }
+
+    impl Fake {
+        fn folder(&self, name: &str, path: &str) -> Option<Value> {
+            let source = if name == ".github" {
+                "org"
+            } else {
+                "repository"
+            };
+            let (dir, folder) = path.rsplit_once('/').unwrap_or(("", path));
+            let (alias, _) = POLICY_DIRS.iter().find(|(_, d)| *d == dir)?;
+            entries(&self.listing[source][alias])
+                .find(|e| e["name"] == folder)
+                .map(|e| e["object"].clone())
+        }
     }
 
     impl Api for Fake {
@@ -2363,8 +2420,18 @@ mod tests {
         fn graphql(&self, query: &str, _vars: &Value) -> Result<(Value, Vec<GraphqlError>)> {
             self.queries.borrow_mut().push(query.to_owned());
             if query.contains("nameWithOwner") {
-                return Ok((self.listing.clone(), Vec::new()));
+                let mut listing = self.listing.clone();
+                for source in ["repository", "org"] {
+                    for (alias, _) in POLICY_DIRS {
+                        let list = listing[source][alias]["entries"].as_array_mut();
+                        for entry in list.into_iter().flatten() {
+                            entry["object"] = Value::Null;
+                        }
+                    }
+                }
+                return Ok((listing, Vec::new()));
             }
+            let mut errors = Vec::new();
             let mut data = serde_json::Map::new();
             for (k, part) in query
                 .split("repository(owner: $owner, name: ")
@@ -2381,10 +2448,19 @@ mod tests {
                     .files
                     .iter()
                     .find(|(n, p, _)| *n == name && p == path)
-                    .map_or(Value::Null, |f| f.2.clone());
+                    .map(|f| f.2.clone())
+                    .or_else(|| self.folder(name, path))
+                    .unwrap_or_default();
+                if object == "error" {
+                    errors.push(GraphqlError {
+                        field: Some(format!("f{}", k - 1)),
+                        kind: None,
+                        message: format!("{path}: timeout"),
+                    });
+                }
                 data.insert(format!("f{}", k - 1), json!({ "object": object }));
             }
-            Ok((Value::Object(data), Vec::new()))
+            Ok((Value::Object(data), errors))
         }
     }
 
@@ -2575,7 +2651,45 @@ mod tests {
                 "docs/devel/llm-usage.rst"
             ]
         );
-        assert!(!api.queries.borrow()[1].contains("src/AGENTS.md"));
+        // Listed flat, then one request for the folders looked into only.
+        let queries = api.queries.borrow();
+        assert_eq!(queries.len(), 3);
+        assert!(!queries[0].contains("object {"));
+        for (folder, listed) in [
+            (".github/PULL_REQUEST_TEMPLATE", true),
+            ("docs/contributing", true),
+            ("docs/devel", true),
+            ("src", false),
+            (".github/workflows", false),
+            ("docs/.agents", false),
+        ] {
+            assert_eq!(
+                queries[1].contains(&format!("\"HEAD:{folder}\"")),
+                listed,
+                "{folder}"
+            );
+        }
+        assert!(!queries[2].contains("src/AGENTS.md"));
+    }
+
+    #[test]
+    fn lists_folders_only_when_there_are_some_and_fails_with_them() {
+        let api = fake(listing(vec![blob("CONTRIBUTING.md")], vec![], vec![]), &[]);
+        run(&api, &[]);
+        assert_eq!(api.queries.borrow().len(), 2);
+        let api = fake(
+            listing(
+                vec![],
+                vec![folder("PULL_REQUEST_TEMPLATE", vec![])],
+                vec![],
+            ),
+            &[(".github/PULL_REQUEST_TEMPLATE", json!("error"))],
+        );
+        let error = policy_files(&api, &"o/r".parse().unwrap(), &[]).unwrap_err();
+        assert!(
+            error.to_string().contains("listing policy folders failed"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2591,7 +2705,7 @@ mod tests {
         )];
         let api = fake(listing(root, github, docs), &[]);
         let out = run(&api, &[]);
-        let read = api.queries.borrow()[1]
+        let read = api.queries.borrow()[2]
             .matches("object(expression:")
             .count();
         assert_eq!(read, 12);
@@ -2610,7 +2724,7 @@ mod tests {
                 ".github/PULL_REQUEST_TEMPLATE/d.md",
             ]
         );
-        assert!(api.queries.borrow()[1].contains("HEAD:docs/ai-policy.md"));
+        assert!(api.queries.borrow()[2].contains("HEAD:docs/ai-policy.md"));
         // Unread policy files are not reported missing.
         assert!(out["files"].as_array().unwrap().is_empty());
 
@@ -2618,7 +2732,7 @@ mod tests {
         // missing one says so.
         let out = run(&api, &["docs/contributing-7.md"]);
         assert_eq!(
-            api.queries.borrow()[3]
+            api.queries.borrow()[5]
                 .matches("object(expression:")
                 .count(),
             1
@@ -2640,7 +2754,7 @@ mod tests {
         let api = fake(listing(vec![], vec![folder("agents", agents)], vec![]), &[]);
         let out = run(&api, &[]);
         assert_eq!(
-            api.queries.borrow()[1]
+            api.queries.borrow()[2]
                 .matches("object(expression:")
                 .count(),
             3
