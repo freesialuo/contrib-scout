@@ -562,6 +562,7 @@ fn marks_query(targets: &[&str], by: Option<&str>, status: Option<Status>) -> Co
         by: by.map(str::to_owned),
         status,
         tag: None,
+        limit: 100,
     }
 }
 
@@ -625,6 +626,7 @@ fn filtered_marks_keep_unmarked_truthful() {
             by: None,
             status: None,
             tag: Some("ai:banned".into()),
+            limit: 100,
         },
     ] {
         let out = App {
@@ -637,4 +639,70 @@ fn filtered_marks_keep_unmarked_truthful() {
         assert_eq!(out["marks"], json!([]));
         assert_eq!(out["unmarked"], json!(["o/b#3"]), "o/a is marked by a");
     }
+}
+
+#[test]
+fn marks_limit_keeps_the_total() {
+    let mut store = store("marks-limit");
+    let api = FakeApi::default();
+    let targets: Vec<Target> = (1..=5)
+        .map(|n| format!("o/r#{n}").parse().unwrap())
+        .collect();
+    store
+        .set_marks(&targets, Status::Shortlist, "", &[], "a", false)
+        .unwrap();
+    let mut query = |limit| {
+        let mut command = marks_query(&[], None, None);
+        if let Command::Marks { limit: l, .. } = &mut command {
+            *l = limit;
+        }
+        App {
+            store: &mut store,
+            api: &api,
+            refresh: false,
+        }
+        .dispatch(command, "")
+        .unwrap()
+    };
+    let two = query(2);
+    assert_eq!(two["total"], 5);
+    assert_eq!(two["marks"].as_array().unwrap().len(), 2);
+    assert_eq!(query(0)["marks"].as_array().unwrap().len(), 5, "0: all");
+}
+
+#[test]
+fn marked_issue_notes_are_clipped_on_a_char_boundary() {
+    let note = "é".repeat(MARKED_NOTE_CHARS + 10);
+    let clipped = clip(&note, MARKED_NOTE_CHARS);
+    assert_eq!(clipped.chars().count(), MARKED_NOTE_CHARS + 1);
+    assert!(clipped.ends_with("é…"));
+    assert_eq!(clip("short", MARKED_NOTE_CHARS), "short");
+
+    let mut store = store("clip");
+    let api = FakeApi::default();
+    api.graphql.borrow_mut().push(issues_page(
+        vec![issue_node(1, "2020-01-01T00:00:00Z")],
+        None,
+    ));
+    store
+        .set_marks(
+            &["o/r#1".parse().unwrap()],
+            Status::Skip,
+            &note,
+            &[],
+            "a",
+            false,
+        )
+        .unwrap();
+    let out = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .issues(&"o/r".parse().unwrap(), 20)
+    .unwrap();
+    assert_eq!(out["marked"][0]["note"], clipped);
+    // The whole note stays in the mark itself.
+    let full = store.mark(&"o/r#1".parse().unwrap()).unwrap().unwrap();
+    assert_eq!(full.note, note);
 }

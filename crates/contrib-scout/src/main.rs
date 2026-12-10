@@ -69,7 +69,7 @@ enum Command {
         repo: Repo,
         /// Most unmarked issues to print in full (0: all). Mark them and run
         /// again for the next ones: the list comes from the cache.
-        #[arg(long, default_value_t = 100)]
+        #[arg(long, default_value_t = 20)]
         limit: usize,
     },
     /// One issue in full: body, comments, linked pull requests, marks.
@@ -117,6 +117,9 @@ enum Command {
         /// Only marks carrying this tag.
         #[arg(long)]
         tag: Option<String>,
+        /// Most marks to print (0: all); `total` counts every match.
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
     },
     /// Tags in use, with counts: reuse these before inventing synonyms.
     Tags,
@@ -266,6 +269,17 @@ fn changed_since(mark: &Mark, updated_at: Option<&str>) -> bool {
         .is_some_and(|updated| updated.with_timezone(&Utc) > seen)
 }
 
+/// Longest note printed in the `marked` part of `issues`.
+const MARKED_NOTE_CHARS: usize = 160;
+
+/// `text` cut to `max` characters, with `…` when something was cut.
+fn clip(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_owned(),
+    }
+}
+
 fn meta(fetched: &store::Fetched) -> Value {
     json!({ "fetched_at": fetched.fetched_at, "cached": fetched.cached })
 }
@@ -349,10 +363,11 @@ impl App<'_> {
                 by,
                 status,
                 tag,
+                limit,
             } => {
                 let tag = tag.map(|t| model::normalize_tag(&t)).transpose()?;
                 let wanted: Vec<String> = targets.iter().map(Target::to_string).collect();
-                let marks: Vec<Mark> = self
+                let mut marks: Vec<Mark> = self
                     .store
                     .marks(repo.as_ref())?
                     .into_iter()
@@ -369,10 +384,14 @@ impl App<'_> {
                         unmarked.push(target.to_string());
                     }
                 }
+                let total = marks.len();
+                if limit > 0 {
+                    marks.truncate(limit);
+                }
                 if wanted.is_empty() {
-                    Ok(json!({ "marks": marks }))
+                    Ok(json!({ "total": total, "marks": marks }))
                 } else {
-                    Ok(json!({ "marks": marks, "unmarked": unmarked }))
+                    Ok(json!({ "total": total, "marks": marks, "unmarked": unmarked }))
                 }
             }
             Command::Tags => Ok(json!({ "tags": self.tag_counts()? })),
@@ -579,7 +598,8 @@ impl App<'_> {
                     "number": number,
                     "title": issue["title"],
                     "status": mark.status,
-                    "note": mark.note,
+                    // The whole note is in `marks --repo owner/repo`.
+                    "note": clip(&mark.note, MARKED_NOTE_CHARS),
                     "tags": mark.tags,
                     "agent": mark.agent,
                     "marked_at": mark.marked_at,
