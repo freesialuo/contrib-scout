@@ -558,7 +558,8 @@ fn normalize(path: &str) -> String {
 }
 
 /// A `--path` as a repository path: no `./`, leading `/`, `..` or `#anchor`.
-fn clean_path(path: &str) -> String {
+/// [`policy_files`] applies it; the cache key may too.
+pub fn clean_path(path: &str) -> String {
     normalize(path.trim().split('#').next().unwrap_or_default())
 }
 
