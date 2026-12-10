@@ -349,10 +349,35 @@ fn new_tags_get_hints_but_are_written() {
     let hints = tag_hints(&tags, &counts);
     assert_eq!(hints.len(), 1, "only the unseen tag gets a hint");
     assert_eq!(hints[0]["tag"], "ai:agent-docs");
+    assert_eq!(hints[0]["similar"], json!(["ai:agent-guide"]));
+
+    let mut counts = BTreeMap::new();
+    for existing in [
+        "ai:disclose",
+        "ai:human-review-required",
+        "ai:banned",
+        "issue:assigned",
+        "issue:needs-postgres",
+    ] {
+        counts.insert(existing.to_owned(), 1);
+    }
+    let hints = tag_hints(&["ai:disclosure-required".to_owned()], &counts);
     assert_eq!(
-        hints[0]["similar"],
-        json!(["ai:agent-guide", "ai:no-policy"])
+        hints,
+        [json!({"tag": "ai:disclosure-required", "similar": ["ai:disclose"]})]
     );
+    for unrelated in [
+        "ai:allowed",
+        "ai:no-policy",
+        "issue:docs",
+        "issue:needs-java-client",
+        "repo:archived",
+    ] {
+        assert!(
+            tag_hints(&[unrelated.to_owned()], &counts).is_empty(),
+            "{unrelated} is not like any existing tag"
+        );
+    }
 
     let mut store = store("hints");
     let api = FakeApi::default();

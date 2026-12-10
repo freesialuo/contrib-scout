@@ -210,35 +210,48 @@ fn hides(mark: &Mark, updated_at: Option<&str>) -> bool {
     mark.hides(Utc::now().timestamp()) && !changed_since(mark, updated_at)
 }
 
-/// Tags seen for the first time, each with the existing tags it most likely
-/// duplicates: same namespace (`ai:`, `issue:`, ...) and a shared word, else
-/// that namespace's most used tags. Advice only; the new tag is still written.
+/// Words that say nothing about what a tag means.
+const GENERIC_TAG_WORDS: &[&str] = &[
+    "required", "needed", "needs", "need", "no", "not", "has", "have", "first", "only", "the", "a",
+    "to", "is",
+];
+
+/// Tags seen for the first time that plausibly repeat an existing tag: same
+/// namespace (`ai:`, `issue:`, ...) and a shared word, where words match when
+/// equal or sharing a 5-character prefix (`disclosure` ~ `disclose`). Only
+/// those get an entry. Advice only; the new tag is still written.
 fn tag_hints(tags: &[String], counts: &BTreeMap<String, usize>) -> Vec<Value> {
     let split = |tag: &str| -> (String, Vec<String>) {
         let (namespace, rest) = tag.split_once(':').unwrap_or(("", tag));
         let words = rest
-            .split(['-', '_', '.'])
-            .filter(|w| w.len() > 2)
+            .split(['-', '_', '.', ':'])
+            .filter(|w| !w.is_empty() && !GENERIC_TAG_WORDS.contains(w))
             .map(str::to_owned)
             .collect();
         (namespace.to_owned(), words)
     };
+    let same_word = |a: &str, b: &str| {
+        a == b || a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count() >= 5
+    };
     tags.iter()
         .filter(|tag| !counts.contains_key(*tag))
-        .map(|tag| {
+        .filter_map(|tag| {
             let (namespace, words) = split(tag);
-            let mut same: Vec<(&String, usize, bool)> = counts
+            let mut similar: Vec<(&String, usize)> = counts
                 .iter()
-                .filter_map(|(existing, &count)| {
+                .filter(|(existing, _)| {
                     let (ns, existing_words) = split(existing);
-                    let shared = existing_words.iter().any(|w| words.contains(w));
-                    (ns == namespace).then_some((existing, count, shared))
+                    ns == namespace
+                        && existing_words
+                            .iter()
+                            .any(|e| words.iter().any(|w| same_word(e, w)))
                 })
+                .map(|(existing, &count)| (existing, count))
                 .collect();
-            // Shared words first, then the most used.
-            same.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)));
-            let similar: Vec<&String> = same.iter().take(5).map(|(t, ..)| *t).collect();
-            json!({ "tag": tag, "similar": similar })
+            // The most used first.
+            similar.sort_by(|a, b| b.1.cmp(&a.1));
+            let similar: Vec<&String> = similar.iter().take(5).map(|(t, _)| *t).collect();
+            (!similar.is_empty()).then(|| json!({ "tag": tag, "similar": similar }))
         })
         .collect()
 }
