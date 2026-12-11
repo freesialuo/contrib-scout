@@ -75,7 +75,8 @@ enum Command {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// One issue in full: body, comments, linked pull requests, marks.
+    /// One issue in full with its body, comments, marks, linked pull requests,
+    /// cross-references, and pull request history.
     Issue {
         /// owner/repo#123 or an issue URL.
         target: Target,
@@ -886,11 +887,17 @@ impl App<'_> {
         let Target::Issue(repo, number) = target else {
             bail!("expected owner/repo#number, got {target}");
         };
-        let fetched =
-            self.store
-                .fetch(&format!("issue:{target}"), ISSUE_TTL, self.refresh, || {
-                    github::issue(self.api, repo, *number)
-                })?;
+        let fetched = self.store.fetch_validated(
+            &format!("issue:{target}"),
+            ISSUE_TTL,
+            self.refresh,
+            |issue| {
+                ["closed_unmerged_prs", "merged_prs", "cross_referenced_prs"]
+                    .iter()
+                    .all(|field| issue[*field].is_array())
+            },
+            || github::issue(self.api, repo, *number),
+        )?;
         let mark = self.store.mark(target)?;
         let changed = mark
             .as_ref()

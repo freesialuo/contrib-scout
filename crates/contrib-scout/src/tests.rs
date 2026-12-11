@@ -601,6 +601,50 @@ fn a_copy_too_old_to_be_served_does_not_date_a_new_mark() {
 }
 
 #[test]
+fn issue_detail_refreshes_legacy_cache_once() {
+    let mut store = store("issue-cache-upgrade");
+    let target: Target = "o/r#1".parse().unwrap();
+    let key = format!("issue:{target}");
+    store
+        .fetch(&key, ISSUE_TTL, false, || {
+            Ok(json!({
+                "number": 1,
+                "title": "cached issue",
+                "mentioned_in_prs": [{"number": 9, "url": "p"}],
+            }))
+        })
+        .unwrap();
+
+    let api = FakeApi::default();
+    let mut issue = issue_node(1, "2020-01-01T00:00:00Z");
+    issue["__typename"] = json!("Issue");
+    api.graphql.borrow_mut().push(json!({
+        "data": {"repository": {"nameWithOwner": "o/r", "issueOrPullRequest": issue}},
+    }));
+    let mut run = || {
+        App {
+            store: &mut store,
+            api: &api,
+            refresh: false,
+        }
+        .issue(&target)
+        .unwrap()
+    };
+
+    let fresh = run();
+    assert_eq!(fresh["meta"]["cached"], false);
+    assert_eq!(fresh["issue"]["title"], "issue 1");
+    for field in ["closed_unmerged_prs", "merged_prs", "cross_referenced_prs"] {
+        assert!(fresh["issue"][field].is_array(), "missing {field}");
+    }
+
+    let cached = run();
+    assert_eq!(cached["meta"]["cached"], true);
+    assert_eq!(cached["issue"], fresh["issue"]);
+    assert_eq!(api.calls.get(), 1);
+}
+
+#[test]
 fn a_mark_is_dated_by_the_oldest_copy_still_served() {
     let path = db_path("oldest-copy");
     let mut store = Store::open(&path).unwrap();

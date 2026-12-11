@@ -31,6 +31,10 @@ agent 之间只靠名字区分：打标记必须有非空的名字，同时运�
 
 issue 列表里的 `last_human_comment` / `maintainer_replied` 忽略 bot 评论（自动分析、CI 报告），因为有些仓库每个 issue 都有 bot 的长评论，评论数因此失真。bot 的判断是：GitHub 的 Bot 类型、以 `[bot]` 结尾，或登录名以 `bot` / `robot` 结尾、含有 `-bot-`（`k8s-triage-robot`、`llvmbot` 这类账号是普通用户类型，其中有的还是组织成员）。列表看最近 10 条评论，`issue` 看取回的整串评论（最多 100 条）。`linked_prs` 的每一条带 `repo`：fork 或别的仓库里的同号 PR 不是本仓库的修复。
 
+`issue` 用一次 GraphQL 查询获取合并后会关闭该 issue 的开放 PR（`linked_prs`），同时读取包含历史 PR 的前 100 条关联和最近 100 条交叉引用事件。若仍有未展示的关联或更早的事件，`pr_references_truncated` 为 true。按 PR 的完整 URL 忽略大小写去重，优先采用 GitHub 的明确关联。
+
+时间线事件会在 PR 修改后保留。对其余 PR，检查 GitHub 渲染的当前正文和标题中是否有指向该 issue 的链接（`evidence` 为 `body` 或 `title`）。这样由 GitHub 解析短号和跨仓库引用，不靠标题词义猜测。开放提及放入 `mentioned_in_prs`。已关闭未合并与已合并的明确关联或提及分别放入 `closed_unmerged_prs` 和 `merged_prs`。仅有时间线证据的 PR 在 `cross_referenced_prs` 中保留状态、事件链接和触发者，可能来自评论、机器人或先前的版本。提及本身不足以认定有人接手。旧版详情缓存缺少新字段时按原键加锁重取一次。
+
 ## 标记
 
 | status | 含义 | 之后的列表里隐藏？ |
@@ -56,7 +60,7 @@ issue 列表里的 `last_human_comment` / `maintainer_replied` 忽略 bot 评论
 | `search repos|issues <query>` | 1 次 REST 搜索，最多 100 条（缓存 6h）；GitHub 只返回部分结果时带 `incomplete` |
 | `policy owner/repo [--path f] [--text]` | 2 次 GraphQL（仓库里有要看的子目录时 3 次）：平铺列出根目录、`.github/`、`docs/`、`doc/`、`Documentation/`（含 `owner/.github`），只对 PR 模板、contributing、AI、process 这类子目录再列一层（把所有子目录一次展开会在大仓库上撞到 GitHub 的超时），再读文件名像贡献或 AI 政策的文件（按文件名分词匹配，最多 12 个；`docs/` 这类目录里 AI 字样要和 policy / guidelines / usage 之类的词一起出现才算，否则 AI 项目的产品文档会挤掉真正的贡献文件）、PR 模板目录、README 里所有标题与贡献或 AI 规则有关的小节（文档标题和一级标题里的 AI 字样不算，否则 AI 项目的整篇 README 都会被当成规则）和 `--path` 指定的文件；输出文件里的链接（仓库内的解析成可直接传给 `--path` 的路径）。`--path` 只返回所要的文件（否则每次都重复整份 policy）。GitHub 自己的事实也带上：仓库描述、`pull_requests`（`disabled` / `collaborators_only` / `enabled`）、`issues_enabled`（镜像仓库的决定性信息往往只在这里）。没读的也列出来：`not_read`（匹配但超出数量的文件）、`other_docs`（行为准则、安全、治理等文档）、`readme_headings`（README 的全部标题）；符号链接标 `symlink_to`，内容相同的副本标 `same_as`，fork 和改名标 `fork_of` / `moved_to`（缓存 24h） |
 | `issues owner/repo [--limit n]` | 每 100 个开放 issue 1 次 GraphQL，最多 1000 个（缓存 30min）；带关联 PR、指派人、标签、正文摘要、作者身份；默认完整输出 20 个未标记的。超过 1000 个时 `capped: true`，保留最近更新的；`issues_enabled: false` 表示仓库关闭了 issue |
-| `issue owner/repo#n` | 1 次 GraphQL：正文、最近 100 条评论、关联 PR，以及提到它但没写关闭关键字的开放 PR（`mentioned_in_prs`）（缓存 10min） |
+| `issue owner/repo#n` | 1 次 GraphQL：正文、最近 100 条评论、关联 PR、开放提及、历史 PR 和弱交叉引用（缓存 10min） |
 | `mark` / `unmark` / `marks` / `tags` | 0 |
 
 ## 刻意不做的
