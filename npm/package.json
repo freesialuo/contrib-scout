@@ -1,6 +1,6 @@
 {
   "name": "@freesialuo/contrib-scout",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Shared notebook for agents scouting open-source contributions: one cache, one set of repository and issue marks",
   "homepage": "https://github.com/freesialuo/contrib-scout#readme",
   "repository": {
