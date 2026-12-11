@@ -46,7 +46,7 @@ contrib-scout mark owner/repo --status info --tag ai:human-review-required \
   --note 'CONTRIBUTING.md: AI welcome, but you must understand and explain every change; no unreviewed AI PRs'
 
 contrib-scout issues owner/repo               # 20 unmarked issues in full (--limit); marked ones as title + mark
-contrib-scout issue owner/repo#123            # body, comments, linked PRs and open PRs that mention it
+contrib-scout issue owner/repo#123            # body, comments, linked PRs, mentions and PR history
 contrib-scout mark owner/repo#123 owner/repo#130 --status skip --tag issue:assigned --note 'assigned to @x, PR #140 open'
 contrib-scout mark owner/repo#151 --status shortlist --tag issue:docs --note 'docs typo, maintainers asked for a PR'
 
@@ -57,6 +57,10 @@ contrib-scout tags                            # tags in use, to reuse rather tha
 ```
 
 Everything prints JSON (`policy --text` prints plain text); an error prints `{"error": ...}` and exits 1, or 2 when the command line itself could not be read. Global options: `--agent`, `--db` (or `CONTRIB_SCOUT_DB`), and `--refresh` (ask GitHub again even if the cache is fresh). Cache lifetimes: searches 6 h, policy files 24 h, issue lists 30 min, single issues 10 min.
+
+In `issue` details, `linked_prs` holds GitHub's open closing links. Other open PRs with a current link to the issue in their body or title appear in `mentioned_in_prs`. Check the PR before assuming someone is working on it. `closed_unmerged_prs` and `merged_prs` give historical leads with titles and URLs.
+
+`cross_referenced_prs` keeps weaker timeline evidence in any state, including comments and references removed by edits. Follow `event_url` for context. If `pr_references_truncated` is true, check GitHub for additional links or earlier events.
 
 ## Upgrading from 0.2
 

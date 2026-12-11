@@ -153,6 +153,18 @@ impl Store {
         refresh: bool,
         fetch: impl FnOnce() -> Result<Value>,
     ) -> Result<Fetched> {
+        self.fetch_validated(key, ttl, refresh, |_| true, fetch)
+    }
+
+    /// Like `fetch`, with a check for whether a cached value is still usable.
+    pub fn fetch_validated(
+        &self,
+        key: &str,
+        ttl: Duration,
+        refresh: bool,
+        valid: impl Fn(&Value) -> bool,
+        fetch: impl FnOnce() -> Result<Value>,
+    ) -> Result<Fetched> {
         let started = Utc::now().timestamp_millis();
         let ttl = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
         // With `refresh`, only a value stored after this call began will do.
@@ -163,26 +175,24 @@ impl Store {
                 started.saturating_sub(at) < ttl
             }
         };
-        if !refresh {
-            if let Some((value, at)) = self.cached(key)? {
-                if fresh(at) {
-                    return Ok(Fetched {
-                        value,
-                        fetched_at: from_millis(at),
-                        cached: true,
-                    });
-                }
-            }
-        }
-        let _lock = self.lock(key)?;
-        if let Some((value, at)) = self.cached(key)? {
-            if fresh(at) {
-                return Ok(Fetched {
+        let cached = || -> Result<Option<Fetched>> {
+            Ok(self
+                .cached(key)?
+                .filter(|(value, at)| fresh(*at) && valid(value))
+                .map(|(value, at)| Fetched {
                     value,
                     fetched_at: from_millis(at),
                     cached: true,
-                });
+                }))
+        };
+        if !refresh {
+            if let Some(fetched) = cached()? {
+                return Ok(fetched);
             }
+        }
+        let _lock = self.lock(key)?;
+        if let Some(fetched) = cached()? {
+            return Ok(fetched);
         }
         let value = fetch()?;
         let now = Utc::now().timestamp_millis();
