@@ -153,6 +153,19 @@ impl Store {
         refresh: bool,
         fetch: impl FnOnce() -> Result<Value>,
     ) -> Result<Fetched> {
+        self.fetch_validated(key, ttl, refresh, |_| true, fetch)
+    }
+
+    /// Validate cache hits and writes. A usable partial answer can be
+    /// returned to this caller without replacing a complete copy.
+    pub fn fetch_validated(
+        &self,
+        key: &str,
+        ttl: Duration,
+        refresh: bool,
+        valid: impl Fn(&Value) -> bool,
+        fetch: impl FnOnce() -> Result<Value>,
+    ) -> Result<Fetched> {
         let started = Utc::now().timestamp_millis();
         let ttl = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
         // With `refresh`, only a value stored after this call began will do.
@@ -163,34 +176,34 @@ impl Store {
                 started.saturating_sub(at) < ttl
             }
         };
-        if !refresh {
-            if let Some((value, at)) = self.cached(key)? {
-                if fresh(at) {
-                    return Ok(Fetched {
-                        value,
-                        fetched_at: from_millis(at),
-                        cached: true,
-                    });
-                }
-            }
-        }
-        let _lock = self.lock(key)?;
-        if let Some((value, at)) = self.cached(key)? {
-            if fresh(at) {
-                return Ok(Fetched {
+        let cached = || -> Result<Option<Fetched>> {
+            Ok(self
+                .cached(key)?
+                .filter(|(value, at)| fresh(*at) && valid(value))
+                .map(|(value, at)| Fetched {
                     value,
                     fetched_at: from_millis(at),
                     cached: true,
-                });
+                }))
+        };
+        if !refresh {
+            if let Some(fetched) = cached()? {
+                return Ok(fetched);
             }
+        }
+        let _lock = self.lock(key)?;
+        if let Some(fetched) = cached()? {
+            return Ok(fetched);
         }
         let value = fetch()?;
         let now = Utc::now().timestamp_millis();
-        self.conn.execute(
-            "INSERT INTO cache (key, value, fetched_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value, fetched_at = excluded.fetched_at",
-            params![key, serde_json::to_string(&value)?, now],
-        )?;
+        if valid(&value) {
+            self.conn.execute(
+                "INSERT INTO cache (key, value, fetched_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, fetched_at = excluded.fetched_at",
+                params![key, serde_json::to_string(&value)?, now],
+            )?;
+        }
         Ok(Fetched {
             value,
             fetched_at: from_millis(now),
@@ -556,6 +569,28 @@ mod tests {
             .fetch("k", Duration::ZERO, false, || Ok(json!({"n": 3})))
             .unwrap();
         assert!(!expired.cached);
+    }
+
+    #[test]
+    fn evidence_partial_refresh_preserves_the_last_complete_copy() {
+        let (store, _) = temp_store("partial-refresh");
+        let ttl = Duration::from_secs(60);
+        let first = store
+            .fetch("k", ttl, false, || Ok(json!({"complete":true})))
+            .unwrap();
+        let partial = store
+            .fetch_validated(
+                "k",
+                ttl,
+                true,
+                |v| v["complete"] == true,
+                || Ok(json!({"complete":false})),
+            )
+            .unwrap();
+        assert_eq!(partial.value["complete"], false);
+        let old = store.fetch("k", ttl, false, || unreachable!()).unwrap();
+        assert_eq!(old.value, first.value);
+        assert_eq!(old.fetched_at, first.fetched_at);
     }
 
     #[test]

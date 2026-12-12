@@ -5,6 +5,7 @@
 //! agent on the machine, comes back with those marks attached, and repeated
 //! reads come from one shared cache. Nothing is ever written to GitHub.
 
+mod evidence;
 mod gh;
 mod github;
 mod model;
@@ -66,8 +67,11 @@ enum Command {
         #[arg(long)]
         text: bool,
     },
-    /// A repository's open issues, split into unmarked, changed since
-    /// marked, and marked (title and mark only).
+    /// Recent human maintainer PRs and reviews (30-day sample), changed
+    /// paths and the repository's CODEOWNERS file, when available.
+    Maintainers { repo: Repo },
+    /// Open issues grouped by mark, with historical closed-unmerged PR
+    /// counts. Incomplete counts are lower bounds or null when unknown.
     Issues {
         repo: Repo,
         /// Most unmarked issues to print in full (0: all). Mark them and run
@@ -75,7 +79,9 @@ enum Command {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// One issue in full: body, comments, linked pull requests, marks.
+    /// One issue in full with its body, comments, marks, linked pull requests,
+    /// cross-references, attributed maintainer opinions and up to five
+    /// historical PR discussions, reviews and closing events.
     Issue {
         /// owner/repo#123 or an issue URL.
         target: Target,
@@ -418,6 +424,7 @@ impl App<'_> {
                 what: SearchKind::Issues(args),
             } => self.search(args, true),
             Command::Policy { repo, paths, text } => self.policy(&repo, &paths, text),
+            Command::Maintainers { repo } => self.maintainers(&repo),
             Command::Issues { repo, limit } => self.issues(&repo, limit),
             Command::Issue { target } => self.issue(&target),
             Command::Mark {
@@ -859,6 +866,7 @@ impl App<'_> {
         if limit > 0 {
             unmarked.truncate(limit);
         }
+        self.add_counts(repo, &mut unmarked, &mut changed, &mut marked);
         let mut out = json!({
             "repo": repo,
             "repo_mark": self.repo_mark(repo)?,
@@ -886,11 +894,19 @@ impl App<'_> {
         let Target::Issue(repo, number) = target else {
             bail!("expected owner/repo#number, got {target}");
         };
-        let fetched =
-            self.store
-                .fetch(&format!("issue:{target}"), ISSUE_TTL, self.refresh, || {
-                    github::issue(self.api, repo, *number)
-                })?;
+        let mut fetched = self.store.fetch_validated(
+            &format!("issue:{target}"),
+            ISSUE_TTL,
+            self.refresh,
+            |issue| {
+                issue["comment_evidence_incomplete"] != true
+                    && ["closed_unmerged_prs", "merged_prs", "cross_referenced_prs"]
+                        .iter()
+                        .all(|field| issue[*field].is_array())
+            },
+            || github::issue(self.api, repo, *number),
+        )?;
+        self.add_history(&mut fetched.value);
         let mark = self.store.mark(target)?;
         let changed = mark
             .as_ref()

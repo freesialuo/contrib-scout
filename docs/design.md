@@ -31,6 +31,20 @@ agent 之间只靠名字区分：打标记必须有非空的名字，同时运�
 
 issue 列表里的 `last_human_comment` / `maintainer_replied` 忽略 bot 评论（自动分析、CI 报告），因为有些仓库每个 issue 都有 bot 的长评论，评论数因此失真。bot 的判断是：GitHub 的 Bot 类型、以 `[bot]` 结尾，或登录名以 `bot` / `robot` 结尾、含有 `-bot-`（`k8s-triage-robot`、`llvmbot` 这类账号是普通用户类型，其中有的还是组织成员）。列表看最近 10 条评论，`issue` 看取回的整串评论（最多 100 条）。`linked_prs` 的每一条带 `repo`：fork 或别的仓库里的同号 PR 不是本仓库的修复。
 
+`issue` 用一次 GraphQL 查询获取合并后会关闭该 issue 的开放 PR（`linked_prs`），同时读取包含历史 PR 的前 100 条关联和最近 100 条交叉引用事件。若仍有未展示的关联或更早的事件，`pr_references_truncated` 为 true。按 PR 的完整 URL 忽略大小写去重，优先采用 GitHub 的明确关联。
+
+时间线事件会在 PR 修改后保留。对其余 PR，检查 GitHub 渲染的当前正文和标题中是否有指向该 issue 的链接（`evidence` 为 `body` 或 `title`）。这样由 GitHub 解析短号和跨仓库引用，不靠标题词义猜测。开放提及放入 `mentioned_in_prs`。已关闭未合并与已合并的明确关联或提及分别放入 `closed_unmerged_prs` 和 `merged_prs`。仅有时间线证据的 PR 在 `cross_referenced_prs` 中保留状态、事件链接和触发者，可能来自评论、机器人或先前的版本。提及本身不足以认定有人接手。旧版详情缓存缺少新字段时按原键加锁重取一次。
+
+## 可追溯的补充信息
+
+基础列表与详情仍使用原来的键、有效期和单飞锁。先分组、应用用户的 `--limit`，再为输出行补充计数。详情同样只在输出副本上附加证据。补充查询各自按键单飞，只有 `complete: true` 且 `truncated: false` 才写入，部分结果只供本次查看，刷新失败不会覆盖旧的完整副本。基础 `meta` 只描述基础读取。补充查询不参与 `seen_at`、排序、过滤、认领或打标记。旧版详情缓存如果缺少评论链接，原评论仍可读，意见覆盖标成不完整，刷新或到期后再取链接。新取回的评论缺少必要的身份、时间、正文或链接时，标记 `comment_evidence_incomplete`，仍返回本次详情但不替换缓存。
+
+- **历史 PR**。按 `closed_unmerged_prs`、`merged_prs` 的原顺序最多查 5 个，跨 issue 复用 `pr-history:owner/repo#n`（10 分钟）。每个 PR 取最近 50 条已提交审查、100 条讨论、20 个审查线程各最近 10 条行内评论、10 次关闭或重开事件。保留原文、链接、时间、作者、GitHub 身份和机器人标记。关闭事件只有操作人，不推测其身份。超限、读取失败和目标缺失分别标 `history.unavailable` 为 `limit`、`read_failed` 和 `missing_target`，状态与基础快照不一致时标 `state_changed`。
+- **关闭缘由**。`history.closure.status` 的 `stated` 只采信最后关闭者本人在最近一次重开之后（未重开则从头算）明确说明原因的部分中英文句式。沿 `evidence_urls` 查看原文。只有其他人工讨论时标 `discussion_only`，没有可用说明时标 `unknown`。实机验证不足、要求修改、关闭未合并均不能单独证明需求遭到否定。
+- **意见**。`maintainer_opinions.entries` 收录 issue 评论和同仓库历史 PR 中带来源的维护者发言，使用 OWNER、MEMBER、COLLABORATOR 排除机器人后作为身份依据。保留不同人及同一人先后的原话。仅对少量直接表态的中英文开头标 `support` 或 `opposition`，其他保留为 `discussion`。区分 `request`、`implementation`、`unknown`。PR 中的批准只支持该实现，要求修改本身只表示讨论。一个 PR 可以涉及多个 issue，不能把 PR 里的泛称归给某一个需求。不汇总成结论。
+- **近期活动**。`maintainers:owner/repo`（30 分钟）取最近更新的 30 个 PR，各看最近 10 条审查和前 20 个文件。按创建或提交时间筛选 `since` 到 `until` 的 30 天，`coverage` 列出看不到和截断的部分。活动中的 `inferred_paths` 只表示相关 PR 涉及的路径。按 `.github/CODEOWNERS`、根目录、`docs/` 次序保留首份文件原文（最多 20,000 字符）及链接，不推断团队成员、规则有效性或某人负责的模块。
+- **列表计数**。按未标记、变更、已标记的输出顺序取前 100 条，每批最多 25 条，按仓库和批内排序后的编号集合缓存 30 分钟（`pr-counts:`）。每条取前 10 条明确关联、最近 10 条交叉引用。只计算明确关联或当前标题、正文确有链接的 CLOSED PR，按小写仓库名和 PR 编号去重。状态冲突的记录不计入。三组都显示 `closed_unmerged_prs_count`，`closed_unmerged_prs_count_complete` 为 false 时正数是下界，null 表示未知。`closed_unmerged_prs_count_truncated` 表示关联窗口或批次预算用尽。计数和详情的时间、窗口可能不同。
+
 ## 标记
 
 | status | 含义 | 之后的列表里隐藏？ |
@@ -55,8 +69,9 @@ issue 列表里的 `last_human_comment` / `maintainer_replied` 忽略 bot 评论
 |---|---|
 | `search repos|issues <query>` | 1 次 REST 搜索，最多 100 条（缓存 6h）；GitHub 只返回部分结果时带 `incomplete` |
 | `policy owner/repo [--path f] [--text]` | 2 次 GraphQL（仓库里有要看的子目录时 3 次）：平铺列出根目录、`.github/`、`docs/`、`doc/`、`Documentation/`（含 `owner/.github`），只对 PR 模板、contributing、AI、process 这类子目录再列一层（把所有子目录一次展开会在大仓库上撞到 GitHub 的超时），再读文件名像贡献或 AI 政策的文件（按文件名分词匹配，最多 12 个；`docs/` 这类目录里 AI 字样要和 policy / guidelines / usage 之类的词一起出现才算，否则 AI 项目的产品文档会挤掉真正的贡献文件）、PR 模板目录、README 里所有标题与贡献或 AI 规则有关的小节（文档标题和一级标题里的 AI 字样不算，否则 AI 项目的整篇 README 都会被当成规则）和 `--path` 指定的文件；输出文件里的链接（仓库内的解析成可直接传给 `--path` 的路径）。`--path` 只返回所要的文件（否则每次都重复整份 policy）。GitHub 自己的事实也带上：仓库描述、`pull_requests`（`disabled` / `collaborators_only` / `enabled`）、`issues_enabled`（镜像仓库的决定性信息往往只在这里）。没读的也列出来：`not_read`（匹配但超出数量的文件）、`other_docs`（行为准则、安全、治理等文档）、`readme_headings`（README 的全部标题）；符号链接标 `symlink_to`，内容相同的副本标 `same_as`，fork 和改名标 `fork_of` / `moved_to`（缓存 24h） |
-| `issues owner/repo [--limit n]` | 每 100 个开放 issue 1 次 GraphQL，最多 1000 个（缓存 30min）；带关联 PR、指派人、标签、正文摘要、作者身份；默认完整输出 20 个未标记的。超过 1000 个时 `capped: true`，保留最近更新的；`issues_enabled: false` 表示仓库关闭了 issue |
-| `issue owner/repo#n` | 1 次 GraphQL：正文、最近 100 条评论、关联 PR，以及提到它但没写关闭关键字的开放 PR（`mentioned_in_prs`）（缓存 10min） |
+| `maintainers owner/repo` | 1 次 GraphQL，近期 PR、审查和 CODEOWNERS（缓存 30min） |
+| `issues owner/repo [--limit n]` | 计数额外 0–4 次 GraphQL。基础列表每 100 个开放 issue 1 次 GraphQL，最多 1000 个（缓存 30min）；带关联 PR、指派人、标签、正文摘要、作者身份；默认完整输出 20 个未标记的。超过 1000 个时 `capped: true`，保留最近更新的；`issues_enabled: false` 表示仓库关闭了 issue |
+| `issue owner/repo#n` | 历史证据额外 0–5 次 GraphQL。基础详情 1 次 GraphQL，正文、最近 100 条评论、关联 PR、开放提及、历史 PR 和弱交叉引用（缓存 10min） |
 | `mark` / `unmark` / `marks` / `tags` | 0 |
 
 ## 刻意不做的

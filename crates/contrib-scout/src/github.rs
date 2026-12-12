@@ -1,6 +1,9 @@
-//! The four reads agents need, each normalized to a small JSON shape:
-//! search results, a repository's open issues, one issue in full, and the
-//! files where a repository states its contribution / AI policy.
+//! GitHub reads and their normalized JSON, including optional PR evidence.
+
+pub(crate) mod activity;
+pub(crate) mod counts;
+pub(crate) mod history;
+pub(crate) mod opinions;
 
 use crate::gh::Api;
 use crate::model::Repo;
@@ -129,7 +132,8 @@ pub fn search_issues(api: &dyn Api, query: &str, limit: u32, sort: Option<&str>)
 const SHOWN: usize = 10;
 
 /// What is read of a pull request that links to or mentions an issue.
-const PR_FIELDS: &str = "number url state isDraft author { login } repository { nameWithOwner }";
+const PR_FIELDS: &str =
+    "number title url state isDraft author { login } repository { nameWithOwner }";
 
 /// What is read of a comment's author to tell people from bots.
 const COMMENT_AUTHOR: &str = "author { login __typename } authorAssociation createdAt";
@@ -203,11 +207,11 @@ fn human_activity(comments: &Value, author: &Value) -> (Value, bool) {
     (last, replied)
 }
 
-/// A pull request as `linked_prs` and `mentioned_in_prs` show it; `repo` is
+/// A pull request in an issue summary or detail. Its `repo` is
 /// its own repository, which may be a fork or another project.
 fn pr_entry(pr: &Value) -> Value {
     json!({
-        "number": pr["number"], "url": pr["url"], "state": pr["state"],
+        "number": pr["number"], "title": pr["title"], "url": pr["url"], "state": pr["state"],
         "draft": pr["isDraft"], "author": pr["author"]["login"],
         "repo": pr["repository"]["nameWithOwner"].as_str().map(str::to_ascii_lowercase),
     })
@@ -369,8 +373,102 @@ pub fn list_issues(api: &dyn Api, repo: &Repo) -> Result<Value> {
     Ok(out)
 }
 
-/// One issue with its body, the last 100 comments, linked pull requests and
-/// open pull requests that mention it.
+/// Use GitHub's rendered anchors: it resolves shorthand in the PR's own
+/// repository and leaves code spans, comments and escaped examples unlinked.
+fn links_to_issue(html: &Value, issue_url: &str) -> bool {
+    let Some(html) = html.as_str() else {
+        return false;
+    };
+    html.split("<a ")
+        .skip(1)
+        .filter_map(|anchor| anchor.split_once('>'))
+        .flat_map(|(attributes, _)| attributes.split_ascii_whitespace())
+        .filter_map(|attr| attr.strip_prefix("href=\""))
+        .filter_map(|href| href.split_once('"'))
+        .any(|(url, _)| {
+            let target = url.split(['?', '#']).next().unwrap_or_default();
+            !issue_url.is_empty() && target.trim_end_matches('/').eq_ignore_ascii_case(issue_url)
+        })
+}
+
+/// A timeline event can come from a comment or an earlier edit. Only a
+/// current link in the PR itself corroborates a non-closing mention. Keep
+/// the other events inspectable, including ones made by bots.
+fn pr_references(issue: &Value, out: &mut Value) {
+    let mut seen = HashSet::new();
+    let mut linked = Vec::new();
+    let mut mentioned = Vec::new();
+    let mut closed = Vec::new();
+    let mut merged = Vec::new();
+    let mut weak = Vec::new();
+    let issue_url = issue["url"].as_str().unwrap_or_default();
+    // The open-only list keeps active links visible even if older attempts
+    // fill allLinks. Prefer both kinds of explicit link over timeline events.
+    let links = ["closedByPullRequestsReferences", "allLinks"]
+        .into_iter()
+        .flat_map(|field| issue[field]["nodes"].as_array().into_iter().flatten())
+        .map(|pr| (pr, None));
+    let events = issue["mentions"]["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|event| event["source"]["__typename"] == "PullRequest")
+        .map(|event| (&event["source"], Some(event)));
+    for (pr, event) in links.chain(events) {
+        let Some(url) = pr["url"].as_str() else {
+            continue;
+        };
+        if !seen.insert(url.to_ascii_lowercase()) {
+            continue;
+        }
+        let mut entry = pr_entry(pr);
+        if let Some(event) = event {
+            entry["event_url"] = event["url"].clone();
+            entry["referenced_by"] = event["actor"]["login"].clone();
+            if links_to_issue(&pr["bodyHTML"], issue_url) {
+                entry["evidence"] = json!("body");
+            } else if links_to_issue(&pr["titleHTML"], issue_url) {
+                entry["evidence"] = json!("title");
+            } else {
+                entry["evidence"] = json!("timeline");
+                weak.push(entry);
+                continue;
+            }
+        } else if pr["state"] == "OPEN" {
+            linked.push(entry);
+            continue;
+        } else {
+            entry["evidence"] = json!("linked");
+        }
+        match pr["state"].as_str() {
+            Some("OPEN") => mentioned.push(entry),
+            Some("CLOSED") => closed.push(entry),
+            Some("MERGED") => merged.push(entry),
+            _ => weak.push(entry),
+        }
+    }
+    let linked_count = linked.len() as u64;
+    if out["linked_prs_total"]
+        .as_u64()
+        .is_some_and(|n| n <= linked_count)
+    {
+        out.as_object_mut()
+            .expect("issue summary")
+            .remove("linked_prs_total");
+    }
+    out["linked_prs"] = json!(linked);
+    out["mentioned_in_prs"] = json!(mentioned);
+    out["closed_unmerged_prs"] = json!(closed);
+    out["merged_prs"] = json!(merged);
+    out["cross_referenced_prs"] = json!(weak);
+    out["pr_references_truncated"] = json!(
+        issue["mentions"]["pageInfo"]["hasPreviousPage"] == true
+            || issue["allLinks"]["pageInfo"]["hasNextPage"] == true
+            || out.get("linked_prs_total").is_some()
+    );
+}
+
+/// One issue with its body, the last 100 comments and PR references by state.
 pub fn issue(api: &dyn Api, repo: &Repo, number: u64) -> Result<Value> {
     let query = format!(
         "query($owner: String!, $name: String!, $number: Int!) {{
@@ -380,9 +478,17 @@ pub fn issue(api: &dyn Api, repo: &Repo, number: u64) -> Result<Value> {
               __typename
               ... on Issue {{
                 {fields} state stateReason body locked
-                thread: comments(last: 100) {{ nodes {{ {COMMENT_AUTHOR} body }} }}
-                mentions: timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], last: 30) {{
-                  nodes {{ ... on CrossReferencedEvent {{ source {{ __typename ... on PullRequest {{ {PR_FIELDS} }} }} }} }}
+                thread: comments(last: 100) {{ nodes {{ {COMMENT_AUTHOR} url body }} }}
+                allLinks: closedByPullRequestsReferences(first: 100, includeClosedPrs: true) {{
+                  pageInfo {{ hasNextPage }}
+                  nodes {{ {PR_FIELDS} }}
+                }}
+                mentions: timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], last: 100) {{
+                  pageInfo {{ hasPreviousPage }}
+                  nodes {{ ... on CrossReferencedEvent {{
+                    url actor {{ login }}
+                    source {{ __typename ... on PullRequest {{ {PR_FIELDS} bodyHTML titleHTML }} }}
+                  }} }}
                 }}
               }}
               ... on PullRequest {{ number title url state }}
@@ -424,45 +530,49 @@ pub fn issue(api: &dyn Api, repo: &Repo, number: u64) -> Result<Value> {
             } else {
                 body.to_owned()
             };
-            json!({
+            let mut comment = json!({
                 "author": c["author"]["login"],
                 "association": c["authorAssociation"],
                 "bot": bot,
+                "url": c["url"],
                 "created_at": c["createdAt"],
                 "body": body,
-            })
+            });
+            // Preserve the base thread even when an unexpected response shape
+            // would otherwise turn missing evidence into an empty statement.
+            let present = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+            if !c["body"].is_string()
+                || !present(&c["url"])
+                || !present(&c["createdAt"])
+                || !present(&c["authorAssociation"])
+                || c.get("author").is_none()
+                || (!c["author"].is_null()
+                    && (!present(&c["author"]["login"]) || !present(&c["author"]["__typename"])))
+            {
+                comment["source_incomplete"] = json!(true);
+            }
+            comment
         })
         .collect();
     let (last_human, maintainer_replied) = human_activity(thread, &issue["author"]);
     let mut out = issue_summary(issue);
-    // Open pull requests that reference the issue without closing it.
-    let mut mentioned: Vec<Value> = Vec::new();
-    for event in issue["mentions"]["nodes"].as_array().into_iter().flatten() {
-        let pr = &event["source"];
-        let known = |entry: &Value| entry["url"] == pr["url"];
-        if pr["__typename"] == "PullRequest"
-            && pr["state"] == "OPEN"
-            && !out["linked_prs"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(known)
-            && !mentioned.iter().any(known)
-        {
-            mentioned.push(pr_entry(pr));
-        }
-    }
+    pr_references(issue, &mut out);
     let total = issue["comments"]["totalCount"].as_u64().unwrap_or_default();
     out["state"] = issue["state"].clone();
     out["state_reason"] = issue["stateReason"].clone();
     out["archived"] = data["repository"]["isArchived"].clone();
     out["locked"] = issue["locked"].clone();
-    out["mentioned_in_prs"] = json!(mentioned);
     out["body"] = issue["body"].clone();
     out["comments_total"] = issue["comments"]["totalCount"].clone();
     out["comments_omitted"] = json!(total.saturating_sub(comments.len() as u64));
     out["last_human_comment"] = last_human;
     out["maintainer_replied"] = json!(maintainer_replied);
+    if comments.iter().any(|c| c["source_incomplete"] == true)
+        || issue["comments"]["totalCount"].as_u64().is_none()
+        || total.min(100) != comments.len() as u64
+    {
+        out["comment_evidence_incomplete"] = json!(true);
+    }
     out["comments"] = json!(comments);
     if let Some(moved) = moved_to(&data["repository"]["nameWithOwner"], repo) {
         out["moved_to"] = json!(moved);
@@ -585,7 +695,9 @@ mod issue_tests {
         issue["locked"] = json!(false);
         issue["comments"]["totalCount"] = json!(comments.len());
         issue["thread"] = json!({ "nodes": comments });
-        issue["mentions"] = json!({ "nodes": [] });
+        issue["url"] = json!("https://github.com/O/R/issues/7");
+        issue["mentions"] = json!({ "nodes": [], "pageInfo": {"hasPreviousPage":false} });
+        issue["allLinks"] = json!({ "nodes": [], "pageInfo": {"hasNextPage":false} });
         json!({"data": {"repository": {
             "nameWithOwner": "o/r", "isArchived": false, "issueOrPullRequest": issue,
         }}})
@@ -777,6 +889,89 @@ mod issue_tests {
         assert_eq!(out["author_association"], "MEMBER");
     }
 
+    fn referencing(number: u64, repo: &str, state: &str, href: &str) -> Value {
+        let mut source = pr(number, repo, state);
+        source["title"] = json!("A change");
+        source["bodyHTML"] = json!(format!(
+            r#"<p><a class="issue-link" href="{href}">see this</a></p>"#
+        ));
+        json!({"source":source, "url":"event", "actor":{"login":"reader"}})
+    }
+
+    #[test]
+    fn a_timeline_event_can_outlive_its_reference() {
+        let mut answer = single(vec![]);
+        let node = &mut answer["data"]["repository"]["issueOrPullRequest"];
+        let mut stale = referencing(12, "o/r", "OPEN", "https://github.com/other/r/issues/7");
+        stale["source"]["bodyHTML"] = json!(
+            r#"<code>#7</code><a href="https://github.com/other/r/issues/7">#7</a><a href="https://github.com/o/r/issues/70">#70</a>"#
+        );
+        let direct = referencing(
+            12,
+            "else/fork",
+            "OPEN",
+            "https://github.com/o/r/issues/7#issuecomment-9",
+        );
+        node["mentions"]["nodes"] = json!([stale, direct, direct, stale, null]);
+        node["mentions"]["pageInfo"]["hasPreviousPage"] = json!(true);
+        let out = issue(&Fake::new([answer]), &repo(), 7).unwrap();
+        assert_eq!(out["mentioned_in_prs"].as_array().unwrap().len(), 1);
+        assert_eq!(out["mentioned_in_prs"][0]["repo"], "else/fork");
+        assert_eq!(out["mentioned_in_prs"][0]["evidence"], "body");
+        let weak = out["cross_referenced_prs"].as_array().unwrap();
+        assert_eq!(weak.len(), 1);
+        assert_eq!(weak[0]["repo"], "o/r");
+        assert_eq!(weak[0]["state"], "OPEN");
+        assert_eq!(weak[0]["event_url"], "event");
+        assert_eq!(weak[0]["referenced_by"], "reader");
+        assert_eq!(out["pr_references_truncated"], true);
+    }
+
+    #[test]
+    fn history_distinguishes_closed_from_merged_and_preserves_weak_events() {
+        let mut answer = single(vec![]);
+        let node = &mut answer["data"]["repository"]["issueOrPullRequest"];
+        let closed = referencing(11, "o/r", "CLOSED", "https://github.com/O/R/issues/7");
+        let merged = referencing(15, "o/r", "MERGED", "https://github.com/O/R/issues/7?x=y");
+        node["mentions"]["nodes"] = json!([
+            closed, closed, merged, {"source":pr(16, "o/r", "MERGED")},
+            {"source":pr(18, "o/r", "CLOSED")},
+        ]);
+        node["allLinks"]["nodes"] = json!([pr(18, "O/R", "CLOSED")]);
+        let out = issue(&Fake::new([answer]), &repo(), 7).unwrap();
+        assert_eq!(out["mentioned_in_prs"], json!([]));
+        let history = out["closed_unmerged_prs"].as_array().unwrap();
+        assert_eq!(history.len(), 2);
+        let attempt = history.iter().find(|p| p["number"] == 11).unwrap();
+        assert_eq!(attempt["title"], "A change");
+        assert_eq!(attempt["url"], "https://github.com/o/r/pull/11");
+        assert_eq!(attempt["state"], "CLOSED");
+        assert!(history
+            .iter()
+            .any(|p| p["number"] == 18 && p["evidence"] == "linked"));
+        assert_eq!(out["merged_prs"][0]["number"], 15);
+        assert_eq!(out["cross_referenced_prs"][0]["number"], 16);
+        assert_eq!(out["pr_references_truncated"], false);
+    }
+
+    #[test]
+    fn explicit_links_win_even_beyond_the_open_summary_window() {
+        let mut answer = single(vec![]);
+        let node = &mut answer["data"]["repository"]["issueOrPullRequest"];
+        node["closedByPullRequestsReferences"]["totalCount"] = json!(1);
+        node["allLinks"]["nodes"] = json!([pr(8, "o/r", "OPEN")]);
+        node["allLinks"]["pageInfo"]["hasNextPage"] = json!(true);
+        let mut title = referencing(9, "o/r", "OPEN", "https://github.com/other/r/issues/7");
+        title["source"]["titleHTML"] = json!(r#"<a href="https://github.com/o/r/issues/7">#7</a>"#);
+        node["mentions"]["nodes"] = json!([{"source":pr(8, "o/r", "OPEN")}, title]);
+        let out = issue(&Fake::new([answer]), &repo(), 7).unwrap();
+        assert_eq!(out["linked_prs"][0]["number"], 8);
+        assert_eq!(out.get("linked_prs_total"), None);
+        assert_eq!(out["pr_references_truncated"], true);
+        assert_eq!(out["mentioned_in_prs"][0]["evidence"], "title");
+        assert_eq!(out["cross_referenced_prs"], json!([]));
+    }
+
     #[test]
     fn linked_and_mentioning_prs() {
         let mut answer = single(vec![comment("a", "NONE")]);
@@ -785,12 +980,13 @@ mod issue_tests {
             "totalCount": 12,
             "nodes": [pr(6, "Someone/R-Fork", "OPEN"), pr(8, "o/r", "MERGED")],
         });
+        issue_node["allLinks"]["nodes"] = json!([pr(8, "o/r", "MERGED")]);
         issue_node["assignees"] = json!({"totalCount": 11, "nodes": [{"login": "x"}]});
         issue_node["mentions"]["nodes"] = json!([
             {"source": pr(6, "Someone/R-Fork", "OPEN")}, // closes it: already linked
             {"source": pr(9, "o/r", "CLOSED")},
-            {"source": pr(10, "other/project", "OPEN")},
-            {"source": pr(10, "other/project", "OPEN")}, // referenced twice
+            referencing(10, "other/project", "OPEN", "https://github.com/o/r/issues/7"),
+            referencing(10, "other/project", "OPEN", "https://github.com/o/r/issues/7"),
             {"source": {"__typename": "Issue"}},
             {},
         ]);
@@ -799,7 +995,10 @@ mod issue_tests {
         answer["data"]["repository"]["isArchived"] = json!(true);
         let out = issue(&Fake::new([answer]), &repo(), 7).unwrap();
         assert_eq!(out["linked_prs"][0]["repo"], "someone/r-fork");
-        assert_eq!(out["linked_prs"][1]["state"], "MERGED");
+        assert_eq!(out["linked_prs"].as_array().unwrap().len(), 1);
+        assert_eq!(out["merged_prs"].as_array().unwrap().len(), 1);
+        assert_eq!(out["merged_prs"][0]["number"], 8);
+        assert_eq!(out["merged_prs"][0]["evidence"], "linked");
         assert_eq!(out["linked_prs_total"], 12);
         assert_eq!(out["assignees_total"], 11);
         let mentioned = out["mentioned_in_prs"].as_array().unwrap();
