@@ -66,6 +66,7 @@ fn issues_split_by_mark_and_come_from_cache() {
             Some("c1"),
         ),
         issues_page(vec![issue_node(3, "2999-01-01T00:00:00Z")], None),
+        counts_page(&[1, 2, 3]),
     ]);
     let repo: Repo = "o/r".parse().unwrap();
     store
@@ -86,7 +87,11 @@ fn issues_split_by_mark_and_come_from_cache() {
     }
     .issues(&repo, 100)
     .unwrap();
-    assert_eq!(api.calls.get(), 2, "two pages");
+    assert_eq!(
+        api.calls.get(),
+        3,
+        "two pages and one batched history count"
+    );
     assert_eq!(out["listed"], 3);
     assert_eq!(out["unmarked"][0]["number"], 1);
     assert_eq!(out["unmarked"][0]["linked_prs"][0]["number"], 9);
@@ -122,7 +127,7 @@ fn issues_split_by_mark_and_come_from_cache() {
     }
     .issues(&repo, 100)
     .unwrap();
-    assert_eq!(api.calls.get(), 2);
+    assert_eq!(api.calls.get(), 3);
     assert_eq!(again["meta"]["cached"], true);
     assert_eq!(again["unmarked_total"], 0);
     assert_eq!(again["marked"].as_array().unwrap().len(), 2);
@@ -528,6 +533,7 @@ fn update_after_the_cached_copy_counts_as_changed() {
         .issues(&repo, 20)
         .unwrap()
     };
+    api.graphql.borrow_mut().push(counts_page(&[1, 2]));
     app(&mut store);
     // The list the agent judged was fetched 10 minutes ago, before #1 changed;
     // the mark itself comes after the change.
@@ -549,7 +555,7 @@ fn update_after_the_cached_copy_counts_as_changed() {
         )
         .unwrap();
     let out = app(&mut store);
-    assert_eq!(api.calls.get(), 1, "same cached list");
+    assert_eq!(api.calls.get(), 2, "same cached list and counts");
     assert_eq!(out["changed_since_marked"][0]["number"], 1);
     assert_eq!(out["marked"][0]["number"], 2);
     assert_eq!(out["changed_since_marked"].as_array().unwrap().len(), 1);
@@ -564,7 +570,9 @@ fn a_copy_too_old_to_be_served_does_not_date_a_new_mark() {
     let updated = (Utc::now() - chrono::TimeDelta::days(1))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let page = || issues_page(vec![issue_node(1, &updated)], None);
-    api.graphql.borrow_mut().extend([page(), page()]);
+    api.graphql
+        .borrow_mut()
+        .extend([page(), counts_page(&[1]), page(), counts_page(&[1])]);
     let repo: Repo = "o/r".parse().unwrap();
     let app = |store: &mut Store| {
         App {
@@ -595,7 +603,11 @@ fn a_copy_too_old_to_be_served_does_not_date_a_new_mark() {
         )
         .unwrap();
     let out = app(&mut store);
-    assert_eq!(api.calls.get(), 2, "the old list was fetched again");
+    assert_eq!(
+        api.calls.get(),
+        4,
+        "the old list and counts were fetched again"
+    );
     assert_eq!(out["marked"][0]["number"], 1, "{out}");
     assert!(out["changed_since_marked"].as_array().unwrap().is_empty());
 }
@@ -1031,6 +1043,7 @@ fn marked_issue_notes_are_clipped_on_a_char_boundary() {
             false,
         )
         .unwrap();
+    api.graphql.borrow_mut().push(counts_page(&[1]));
     let out = App {
         store: &mut store,
         api: &api,
@@ -1099,6 +1112,7 @@ fn list_and_search_pass_on_what_github_said_about_the_answer() {
                 "nodes": [issue_node(1, "2020-01-01T00:00:00Z")],
             },
         }}}));
+    api.graphql.borrow_mut().push(counts_page(&[1]));
     let out = App {
         store: &mut store,
         api: &api,
@@ -1212,4 +1226,358 @@ fn policy_says_what_github_says_and_reads_only_the_paths_asked_for() {
     let out = policy(&[url], false).unwrap();
     assert_eq!(out["files"][0]["path"], "docs/#1 Style.md", "{out}");
     assert_eq!(out["files"][0]["text"], "the spec");
+}
+
+#[test]
+fn evidence_batch_failure_does_not_poison_list_or_claim() {
+    let mut store = store("count-fallback");
+    let api = FakeApi::default();
+    let repo: Repo = "o/r".parse().unwrap();
+    let target = "o/r#2".parse().unwrap();
+    store
+        .set_marks(
+            std::slice::from_ref(&target),
+            Status::Wip,
+            "",
+            &[],
+            "reader",
+            false,
+        )
+        .unwrap();
+    let before = store.mark(&target).unwrap();
+    let nodes = (1..=3)
+        .map(|n| issue_node(n, "2020-01-01T00:00:00Z"))
+        .collect();
+    api.graphql.borrow_mut().extend([
+        issues_page(nodes, None),
+        json!({"errors":[{"message":"unavailable"}]}),
+        counts_page(&[1, 2]),
+    ]);
+    let mut run = || {
+        App {
+            store: &mut store,
+            api: &api,
+            refresh: false,
+        }
+        .issues(&repo, 1)
+        .unwrap()
+    };
+    let unavailable = run();
+    assert_eq!(unavailable["unmarked_total"], 2);
+    assert_eq!(
+        unavailable["unmarked"][0]["closed_unmerged_prs_count_complete"],
+        false
+    );
+    assert!(unavailable["unmarked"][0]["closed_unmerged_prs_count"].is_null());
+    assert_eq!(unavailable["marked"][0]["number"], 2);
+    let fresh = run();
+    assert_eq!(fresh["meta"]["cached"], true);
+    assert_eq!(fresh["marked"][0]["closed_unmerged_prs_count"], 0);
+    assert_eq!(fresh["unmarked"][0]["closed_unmerged_prs_count"], 0);
+    assert_eq!(run()["unmarked"], fresh["unmarked"]);
+    assert_eq!(api.calls.get(), 3);
+    assert_eq!(store.mark(&target).unwrap(), before);
+}
+
+fn counts_page(numbers: &[u64]) -> Value {
+    let mut aliases = Map::new();
+    for (index, number) in numbers.iter().enumerate() {
+        aliases.insert(
+            format!("i{index}"),
+            json!({
+                "number":number,"url":format!("https://github.com/o/r/issues/{number}"),
+                "allLinks":{"pageInfo":{"hasNextPage":false},"nodes":[]},
+                "mentions":{"pageInfo":{"hasPreviousPage":false},"nodes":[]}
+            }),
+        );
+    }
+    json!({"data":{"repository":aliases}})
+}
+
+#[test]
+fn evidence_maintainers_command_retries_an_incomplete_answer() {
+    let mut store = store("maintainers");
+    let api = FakeApi::default();
+    let page = |more| {
+        json!({"data":{"repository":{
+            "nameWithOwner":"o/r", "pullRequests":{"pageInfo":{"hasNextPage":more},"nodes":[]},
+            "githubOwners":null,"rootOwners":null,"docsOwners":null
+        }}})
+    };
+    api.graphql.borrow_mut().extend([page(true), page(false)]);
+    let mut run = || {
+        let cli = Cli::try_parse_from(["cs", "maintainers", "o/r"]).expect("maintainers command");
+        App {
+            store: &mut store,
+            api: &api,
+            refresh: false,
+        }
+        .dispatch(cli.command, "")
+        .unwrap()
+    };
+    assert_eq!(run()["complete"], false);
+    let complete = run();
+    assert_eq!(complete["complete"], true);
+    assert_eq!(complete["repo_mark"], Value::Null);
+    assert_eq!(run()["meta"]["cached"], true);
+    assert_eq!(api.calls.get(), 2);
+}
+
+fn maaend_issue(number: u64, pr: u64, linked: bool) -> Value {
+    let mut issue = issue_node(number, "2026-01-01T00:00:00Z");
+    issue["__typename"] = json!("Issue");
+    issue["url"] = json!(format!("https://github.com/MaaEnd/MaaEnd/issues/{number}"));
+    issue["closedByPullRequestsReferences"] = json!({"nodes":[]});
+    issue["thread"] = json!({"nodes":[]});
+    let mut source = json!({"__typename":"PullRequest","number":pr,"state":"CLOSED",
+        "repository":{"nameWithOwner":"MaaEnd/MaaEnd"},"url":format!("https://github.com/MaaEnd/MaaEnd/pull/{pr}")});
+    if linked {
+        issue["allLinks"] = json!({"nodes":[source]});
+    } else {
+        source["bodyHTML"] = json!(format!(
+            "<a href=\"{}\">#{number}</a>",
+            issue["url"].as_str().unwrap()
+        ));
+        issue["mentions"] = json!({"nodes":[{"source":source}]});
+    }
+    json!({"data":{"repository":{"nameWithOwner":"MaaEnd/MaaEnd","issueOrPullRequest":issue}}})
+}
+
+#[test]
+fn evidence_shared_history_follows_strong_links_only() {
+    let mut store = store("shared-history");
+    let api = FakeApi::default();
+    let url = "https://github.com/MaaEnd/MaaEnd/pull/7186#issuecomment-6768337568";
+    let connection = |nodes: Value| json!({"pageInfo":{"hasPreviousPage":false},"nodes":nodes});
+    let history = json!({"data":{"repository":{"pullRequest":{
+        "state":"CLOSED","reviews":connection(json!([])),"reviewThreads":connection(json!([])),
+        "timelineItems":connection(json!([])),
+        "comments":connection(json!([{"author":{"login":"overflow65537","__typename":"User"},
+            "authorAssociation":"MEMBER","createdAt":"2026-01-02T00:00:00Z","url":url,
+            "body":"我其实不是很推荐改成同时召唤 3 人\n你还是换一个 good first issue 吧（"}]))
+    }}}});
+    let mut complete = history.clone();
+    complete["data"]["repository"]["pullRequest"]["timelineItems"]["nodes"] = json!([{
+        "__typename":"ClosedEvent", "actor":{"login":"closer","__typename":"User"},
+        "createdAt":"2026-01-03T00:00:00Z","url":"https://github.com/MaaEnd/MaaEnd/pull/7186#event-1"
+    }]);
+    let mut weak = maaend_issue(7515, 7795, false);
+    weak["data"]["repository"]["issueOrPullRequest"]["mentions"]["nodes"][0]["source"]
+        ["bodyHTML"] = json!("<a href=\"https://github.com/MaaEnd/MaaEnd/issues/7659\">#7659</a>");
+    api.graphql.borrow_mut().extend([
+        maaend_issue(3846, 7186, false),
+        json!({"errors":[{"message":"permission denied"}]}),
+        history,
+        complete,
+        maaend_issue(6572, 7186, true),
+        weak,
+    ]);
+    let mut run = |number: u64| {
+        App {
+            store: &mut store,
+            api: &api,
+            refresh: false,
+        }
+        .issue(&format!("MaaEnd/MaaEnd#{number}").parse().unwrap())
+        .unwrap()
+    };
+    let first = run(3846);
+    assert_eq!(
+        first["issue"]["closed_unmerged_prs"][0]["history"]["complete"],
+        false
+    );
+    assert_eq!(first["issue"]["maintainer_opinions"]["complete"], false);
+    let partial = run(3846);
+    let history = &partial["issue"]["closed_unmerged_prs"][0]["history"];
+    assert_eq!(history["entries"][0]["url"], url);
+    assert_eq!(history["complete"], false, "missing close event");
+    for number in [3846, 6572] {
+        let out = run(number);
+        let attempt = &out["issue"]["closed_unmerged_prs"][0];
+        assert_eq!(attempt["history"]["entries"][0]["url"], url);
+        assert_eq!(attempt["history"]["complete"], true);
+        assert_eq!(attempt["history"]["meta"]["cached"], number == 6572);
+        let opinion = &out["issue"]["maintainer_opinions"]["entries"][0];
+        assert_eq!(opinion["url"], url);
+        assert_eq!(opinion["scope"], "implementation");
+        assert_eq!(opinion["stance"], "opposition");
+    }
+    let weak = run(7515);
+    assert_eq!(weak["issue"]["cross_referenced_prs"][0]["number"], 7795);
+    assert_eq!(weak["issue"]["maintainer_opinions"]["entries"], json!([]));
+    assert_eq!(api.calls.get(), 6);
+    assert!(store.marks(None).unwrap().is_empty());
+}
+
+#[test]
+fn evidence_issue_comment_links_survive_normalization() {
+    let mut store = store("comment-source");
+    let api = FakeApi::default();
+    let mut response = maaend_issue(7138, 7334, true);
+    let issue = &mut response["data"]["repository"]["issueOrPullRequest"];
+    issue["allLinks"] = json!({"nodes":[]});
+    issue["comments"]["totalCount"] = json!(1);
+    let url = "https://github.com/MaaEnd/MaaEnd/issues/7138#issuecomment-1";
+    issue["thread"] = json!({"nodes":[{"author":{"login":"lead","__typename":"User"},
+        "authorAssociation":"OWNER","createdAt":"2026-01-02T00:00:00Z","url":url,"body":"Can you clarify?"}]});
+    api.graphql.borrow_mut().push(response);
+    let out = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .issue(&"maaend/maaend#7138".parse().unwrap())
+    .unwrap();
+    assert_eq!(out["issue"]["comments"][0]["url"], url);
+    assert_eq!(
+        out["issue"]["maintainer_opinions"]["entries"][0]["url"],
+        url
+    );
+}
+
+#[test]
+fn evidence_bounded_batches_preserve_list_order_and_unknown_tail() {
+    let mut store = store("batch-cap");
+    let repo: Repo = "o/r".parse().unwrap();
+    let api = FakeApi::default();
+    let rows: Vec<_> = (1..=1000).rev().map(|n| json!({"number":n})).collect();
+    store
+        .fetch("issues:o/r", ISSUES_TTL, false, || {
+            Ok(json!({"issues":rows}))
+        })
+        .unwrap();
+    for last in [1000, 975, 950, 925] {
+        api.graphql
+            .borrow_mut()
+            .push(counts_page(&((last - 24)..=last).collect::<Vec<_>>()));
+    }
+    let out = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .issues(&repo, 0)
+    .unwrap();
+    let shown = out["unmarked"].as_array().unwrap();
+    assert_eq!(shown.len(), 1000);
+    for (index, row) in shown.iter().enumerate() {
+        assert_eq!(row["number"], 1000 - index);
+        assert_eq!(row["closed_unmerged_prs_count_complete"], index < 100);
+        assert_eq!(row["closed_unmerged_prs_count_truncated"], index >= 100);
+        assert_eq!(row["closed_unmerged_prs_count"].is_null(), index >= 100);
+    }
+    let again = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .issues(&repo, 0)
+    .unwrap();
+    assert_eq!(again["unmarked"], out["unmarked"]);
+    assert_eq!(api.calls.get(), 4);
+}
+
+#[test]
+fn evidence_legacy_comments_remain_readable_without_inventing_sources() {
+    let mut store = store("legacy-comment");
+    let api = FakeApi::default();
+    let target: Target = "o/r#4".parse().unwrap();
+    let comment = json!({"author":"lead","association":"OWNER","created_at":"2026-01-01T00:00:00Z","body":"I support this feature.","bot":false});
+    store
+        .fetch("issue:o/r#4", ISSUE_TTL, false, || {
+            Ok(json!({
+                "number":4, "url":"https://github.com/o/r/issues/4","comments":[comment],
+                "comments_omitted":0,"pr_references_truncated":false,
+                "closed_unmerged_prs":[], "merged_prs":[], "cross_referenced_prs":[]
+            }))
+        })
+        .unwrap();
+    let out = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .issue(&target)
+    .unwrap();
+    assert_eq!(out["issue"]["comments"][0], comment);
+    assert_eq!(out["issue"]["maintainer_opinions"]["complete"], false);
+    assert_eq!(out["issue"]["maintainer_opinions"]["entries"], json!([]));
+    assert_eq!(api.calls.get(), 0);
+}
+
+#[test]
+fn evidence_history_cap_preserves_unread_prs() {
+    let mut store = store("history-cap");
+    let api = FakeApi::default();
+    let mut response = maaend_issue(7138, 7334, true);
+    let nodes: Vec<_> = (7334..7341)
+        .map(|n| {
+            json!({
+                "number":n,"url":format!("https://github.com/MaaEnd/MaaEnd/pull/{n}"),
+                "state":"CLOSED","repository":{"nameWithOwner":"MaaEnd/MaaEnd"}
+            })
+        })
+        .collect();
+    response["data"]["repository"]["issueOrPullRequest"]["allLinks"]["nodes"] = json!(nodes);
+    api.graphql.borrow_mut().push(response);
+    for _ in 0..5 {
+        api.graphql
+            .borrow_mut()
+            .push(json!({"errors":[{"message":"timeout"}]}));
+    }
+    let out = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .issue(&"maaend/maaend#7138".parse().unwrap())
+    .unwrap();
+    assert_eq!(api.calls.get(), 6);
+    let prs = out["issue"]["closed_unmerged_prs"].as_array().unwrap();
+    assert_eq!(prs.len(), 7);
+    assert_eq!(prs[4]["history"]["unavailable"], "read_failed");
+    assert_eq!(prs[5]["history"]["truncated"], true);
+    assert_eq!(prs[6]["history"]["closure"]["status"], "unknown");
+}
+
+#[test]
+fn evidence_malformed_comments_keep_the_issue_but_not_a_complete_snapshot() {
+    let mut store = store("malformed-comments");
+    let api = FakeApi::default();
+    let mut good = maaend_issue(7138, 7334, true);
+    let issue = &mut good["data"]["repository"]["issueOrPullRequest"];
+    issue["allLinks"] = json!({"nodes":[]});
+    issue["comments"]["totalCount"] = json!(1);
+    issue["thread"] = json!({"nodes":[{"author":{"login":"lead","__typename":"User"},
+        "authorAssociation":"OWNER","createdAt":"2026-01-02T00:00:00Z",
+        "url":"https://github.com/MaaEnd/MaaEnd/issues/7138#issuecomment-1","body":"I support this feature."}]});
+    let mut run = || {
+        App {
+            store: &mut store,
+            api: &api,
+            refresh: false,
+        }
+        .issue(&"maaend/maaend#7138".parse().unwrap())
+        .unwrap()
+    };
+    for field in ["body", "authorAssociation", "author/__typename", "url"] {
+        let mut bad = good.clone();
+        *bad.pointer_mut(&format!(
+            "/data/repository/issueOrPullRequest/thread/nodes/0/{field}"
+        ))
+        .unwrap() = Value::Null;
+        api.graphql.borrow_mut().push(bad);
+        let out = run();
+        assert_eq!(out["issue"]["number"], 7138);
+        assert_eq!(out["issue"]["comment_evidence_incomplete"], true, "{field}");
+        assert_eq!(out["issue"]["maintainer_opinions"]["complete"], false);
+        assert_eq!(out["issue"]["maintainer_opinions"]["entries"], json!([]));
+    }
+    api.graphql.borrow_mut().push(good);
+    assert_eq!(
+        run()["issue"]["maintainer_opinions"]["entries"][0]["stance"],
+        "support"
+    );
+    assert_eq!(run()["meta"]["cached"], true);
+    assert_eq!(api.calls.get(), 5);
 }

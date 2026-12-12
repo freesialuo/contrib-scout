@@ -1,6 +1,9 @@
-//! The four reads agents need, each normalized to a small JSON shape:
-//! search results, a repository's open issues, one issue in full, and the
-//! files where a repository states its contribution / AI policy.
+//! GitHub reads and their normalized JSON, including optional PR evidence.
+
+pub(crate) mod activity;
+pub(crate) mod counts;
+pub(crate) mod history;
+pub(crate) mod opinions;
 
 use crate::gh::Api;
 use crate::model::Repo;
@@ -475,7 +478,7 @@ pub fn issue(api: &dyn Api, repo: &Repo, number: u64) -> Result<Value> {
               __typename
               ... on Issue {{
                 {fields} state stateReason body locked
-                thread: comments(last: 100) {{ nodes {{ {COMMENT_AUTHOR} body }} }}
+                thread: comments(last: 100) {{ nodes {{ {COMMENT_AUTHOR} url body }} }}
                 allLinks: closedByPullRequestsReferences(first: 100, includeClosedPrs: true) {{
                   pageInfo {{ hasNextPage }}
                   nodes {{ {PR_FIELDS} }}
@@ -527,13 +530,28 @@ pub fn issue(api: &dyn Api, repo: &Repo, number: u64) -> Result<Value> {
             } else {
                 body.to_owned()
             };
-            json!({
+            let mut comment = json!({
                 "author": c["author"]["login"],
                 "association": c["authorAssociation"],
                 "bot": bot,
+                "url": c["url"],
                 "created_at": c["createdAt"],
                 "body": body,
-            })
+            });
+            // Preserve the base thread even when an unexpected response shape
+            // would otherwise turn missing evidence into an empty statement.
+            let present = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+            if !c["body"].is_string()
+                || !present(&c["url"])
+                || !present(&c["createdAt"])
+                || !present(&c["authorAssociation"])
+                || c.get("author").is_none()
+                || (!c["author"].is_null()
+                    && (!present(&c["author"]["login"]) || !present(&c["author"]["__typename"])))
+            {
+                comment["source_incomplete"] = json!(true);
+            }
+            comment
         })
         .collect();
     let (last_human, maintainer_replied) = human_activity(thread, &issue["author"]);
@@ -549,6 +567,12 @@ pub fn issue(api: &dyn Api, repo: &Repo, number: u64) -> Result<Value> {
     out["comments_omitted"] = json!(total.saturating_sub(comments.len() as u64));
     out["last_human_comment"] = last_human;
     out["maintainer_replied"] = json!(maintainer_replied);
+    if comments.iter().any(|c| c["source_incomplete"] == true)
+        || issue["comments"]["totalCount"].as_u64().is_none()
+        || total.min(100) != comments.len() as u64
+    {
+        out["comment_evidence_incomplete"] = json!(true);
+    }
     out["comments"] = json!(comments);
     if let Some(moved) = moved_to(&data["repository"]["nameWithOwner"], repo) {
         out["moved_to"] = json!(moved);

@@ -156,7 +156,8 @@ impl Store {
         self.fetch_validated(key, ttl, refresh, |_| true, fetch)
     }
 
-    /// Like `fetch`, with a check for whether a cached value is still usable.
+    /// Validate cache hits and writes. A usable partial answer can be
+    /// returned to this caller without replacing a complete copy.
     pub fn fetch_validated(
         &self,
         key: &str,
@@ -196,11 +197,13 @@ impl Store {
         }
         let value = fetch()?;
         let now = Utc::now().timestamp_millis();
-        self.conn.execute(
-            "INSERT INTO cache (key, value, fetched_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value, fetched_at = excluded.fetched_at",
-            params![key, serde_json::to_string(&value)?, now],
-        )?;
+        if valid(&value) {
+            self.conn.execute(
+                "INSERT INTO cache (key, value, fetched_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, fetched_at = excluded.fetched_at",
+                params![key, serde_json::to_string(&value)?, now],
+            )?;
+        }
         Ok(Fetched {
             value,
             fetched_at: from_millis(now),
@@ -566,6 +569,28 @@ mod tests {
             .fetch("k", Duration::ZERO, false, || Ok(json!({"n": 3})))
             .unwrap();
         assert!(!expired.cached);
+    }
+
+    #[test]
+    fn evidence_partial_refresh_preserves_the_last_complete_copy() {
+        let (store, _) = temp_store("partial-refresh");
+        let ttl = Duration::from_secs(60);
+        let first = store
+            .fetch("k", ttl, false, || Ok(json!({"complete":true})))
+            .unwrap();
+        let partial = store
+            .fetch_validated(
+                "k",
+                ttl,
+                true,
+                |v| v["complete"] == true,
+                || Ok(json!({"complete":false})),
+            )
+            .unwrap();
+        assert_eq!(partial.value["complete"], false);
+        let old = store.fetch("k", ttl, false, || unreachable!()).unwrap();
+        assert_eq!(old.value, first.value);
+        assert_eq!(old.fetched_at, first.fetched_at);
     }
 
     #[test]

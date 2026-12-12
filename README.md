@@ -18,8 +18,8 @@ A shared notebook for AI agents looking for open-source work. Agents search GitH
   | `wip` | an agent is reading it right now | yes |
 
   Each mark has a one-line note (what was found, with a citation) and free-form tags such as `ai:banned`, `ai:human-review-required`, or `issue:assigned`. A `wip` mark is an atomic claim: it never replaces a mark that is already there. Another agent's mark comes back under `held_by_others`; your own conclusion stays as it is and comes back under `already_marked_by_you`. A claim expires after 15 minutes, so a crashed agent cannot hold a target forever: from then on it is shown with `expired: true`, counts as unmarked, and the next claim takes it over and says whose it was (`took_over_expired`). A final mark may replace another agent's mark, and says so (`replaced`); `unmark` says what it removed and leaves another agent's live claim alone. Tags are lowercased; a new tag is always written, and when a tag already in use looks like the same idea the answer names it (`new_tags`).
-- **Annotated reads.** `search`, `policy`, `issues` and `issue` return their data with the marks attached. `issues` splits a repository's open issues into *unmarked*, *changed since marked* (GitHub updated the issue after the copy the marking agent read), and *marked* (title and mark only). This way, an agent reads only what nobody has read yet.
-- **It says what it could not see.** `policy` names the files and README headings it did not read (`not_read`, `other_docs`, `readme_headings`) and passes on what GitHub itself says (the description, pull requests or issues turned off), `issues` says when a repository has more open issues than it listed (`capped`) or has issues turned off (`issues_enabled`), and an answer GitHub only partly delivered is an error, never a cached half-truth.
+- **Annotated reads.** `search`, `policy`, `issues` and `issue` return their data with the marks attached. `issues` splits a repository's open issues into *unmarked*, *changed since marked* (GitHub updated the issue after the copy the marking agent read), and *marked* (compact rows with the title and mark). This way, an agent reads only what nobody has read yet.
+- **It says what it could not see.** `policy` names the files and README headings it did not read (`not_read`, `other_docs`, `readme_headings`) and passes on what GitHub itself says (the description, pull requests or issues turned off), `issues` says when a repository has more open issues than it listed (`capped`) or has issues turned off (`issues_enabled`), and partial GitHub replies never replace complete cache entries. A missing supplemental read leaves the base issue or list available.
 
 The tool assists and never decides: there are no gates, quotas or enforced policies. The only thing it arbitrates is a `wip` claim, for 15 minutes.
 
@@ -45,7 +45,8 @@ contrib-scout policy owner/repo --path docs/dev/style.md   # only that file
 contrib-scout mark owner/repo --status info --tag ai:human-review-required \
   --note 'CONTRIBUTING.md: AI welcome, but you must understand and explain every change; no unreviewed AI PRs'
 
-contrib-scout issues owner/repo               # 20 unmarked issues in full (--limit); marked ones as title + mark
+contrib-scout maintainers owner/repo          # recent PR and review activity, paths and CODEOWNERS
+contrib-scout issues owner/repo               # 20 unmarked issues in full (--limit), with PR history counts
 contrib-scout issue owner/repo#123            # body, comments, linked PRs, mentions and PR history
 contrib-scout mark owner/repo#123 owner/repo#130 --status skip --tag issue:assigned --note 'assigned to @x, PR #140 open'
 contrib-scout mark owner/repo#151 --status shortlist --tag issue:docs --note 'docs typo, maintainers asked for a PR'
@@ -61,6 +62,15 @@ Everything prints JSON (`policy --text` prints plain text); an error prints `{"e
 In `issue` details, `linked_prs` holds GitHub's open closing links. Other open PRs with a current link to the issue in their body or title appear in `mentioned_in_prs`. Check the PR before assuming someone is working on it. `closed_unmerged_prs` and `merged_prs` give historical leads with titles and URLs.
 
 `cross_referenced_prs` keeps weaker timeline evidence in any state, including comments and references removed by edits. Follow `event_url` for context. If `pr_references_truncated` is true, check GitHub for additional links or earlier events.
+
+### Reading the evidence
+
+- `issues` adds `closed_unmerged_prs_count` to all three groups. Only explicit links and current body or title links count, once per repository and PR number. When `closed_unmerged_prs_count_complete` is false, a number is a lower bound and `null` means unknown. `closed_unmerged_prs_count_truncated` flags a query or row limit. At most four extra requests cover the first 100 displayed rows across unmarked, changed and marked, in that order.
+- `issue` adds `history` to historical PRs. It reads up to five, starting with closed unmerged PRs. Follow `entries[].url` for reviews, inline comments, discussion and closing events. `closure.status` is `stated` for a recognized explanation from the final closer (see `evidence_urls`), `discussion_only` for other human discussion, or `unknown`. A close alone says nothing about rejection.
+- `issue.maintainer_opinions.entries` preserves individual quotes, sources, times and GitHub associations. Compare `scope` (request, implementation or unknown) and `stance` (support, opposition or discussion) across authors and dates. Only a few explicit English and Chinese statements and formal review signals are recognized. Check the original words for qualifications and changes of mind.
+- `maintainers` samples the 30 most recently updated PRs for human PR authors and reviewers with OWNER, MEMBER or COLLABORATOR associations in the last 30 days. Check `since`, `until` and `coverage`. `inferred_paths` are files touched by the PR. Only the separate `codeowners` text shows declared ownership patterns.
+
+Check `complete`, `truncated` and any `unavailable` fields before relying on coverage. Supplemental reads have separate caches (PR history 10 minutes, counts and activity 30 minutes). A cached base result can still need a supplemental request. Missing evidence never changes marks, grouping or order.
 
 ## Upgrading from 0.2
 
