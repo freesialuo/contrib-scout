@@ -23,6 +23,9 @@ use std::time::Duration;
 /// this layout before `seen_at`, upgraded in place.
 const SCHEMA_VERSION: i64 = 10;
 
+/// Longer than every cache TTL (the longest, for policy reads, is one day).
+const CACHE_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
 /// A table both 0.1 and 0.2 databases have and this layout never will.
 const OLD_LAYOUT_TABLE: &str = "policy_marks";
 
@@ -198,11 +201,22 @@ impl Store {
         let value = fetch()?;
         let now = Utc::now().timestamp_millis();
         if valid(&value) {
-            self.conn.execute(
+            let tx = self.conn.unchecked_transaction()?;
+            let rowid: i64 = tx.query_row(
                 "INSERT INTO cache (key, value, fetched_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, fetched_at = excluded.fetched_at",
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, fetched_at = excluded.fetched_at
+                 RETURNING rowid",
                 params![key, serde_json::to_string(&value)?, now],
+                |row| row.get(0),
             )?;
+            // Reuse the writer lock held for the upsert, without scanning on every insert.
+            if rowid % 64 == 0 {
+                tx.execute(
+                    "DELETE FROM cache WHERE fetched_at < ?1",
+                    [now - CACHE_RETENTION_MS],
+                )?;
+            }
+            tx.commit()?;
         }
         Ok(Fetched {
             value,
@@ -569,6 +583,41 @@ mod tests {
             .fetch("k", Duration::ZERO, false, || Ok(json!({"n": 3})))
             .unwrap();
         assert!(!expired.cached);
+    }
+
+    #[test]
+    fn cache_write_prunes_old_rows_and_preserves_live_locks() {
+        let (store, path) = temp_store("cache-retention");
+        let now = Utc::now().timestamp_millis();
+        let stale = now - CACHE_RETENTION_MS - 1000;
+        store
+            .conn
+            .execute(
+                "INSERT INTO cache (rowid, key, value, fetched_at)
+                 VALUES (62, 'stale', '1', ?1), (63, 'fresh', '2', ?2)",
+                params![stale, now],
+            )
+            .unwrap();
+        let other = Store::open(&path).unwrap();
+        let held = other.lock("stale").unwrap();
+
+        // The next row receives ID 64 and triggers pruning through the normal write path.
+        store
+            .fetch("next", Duration::ZERO, false, || Ok(json!(3)))
+            .unwrap();
+        assert!(store.cached("stale").unwrap().is_none());
+        let fresh = store
+            .fetch("fresh", Duration::from_secs(60), false, || unreachable!())
+            .unwrap();
+        assert!(fresh.cached);
+        assert_eq!(fresh.value, json!(2));
+        let lock =
+            File::open(store.lock_dir.join(format!("{:016x}.lock", fnv1a("stale")))).unwrap();
+        assert!(matches!(
+            lock.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(held);
     }
 
     #[test]
