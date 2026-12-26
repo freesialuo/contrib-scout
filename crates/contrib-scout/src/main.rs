@@ -773,6 +773,9 @@ impl App<'_> {
             }
             if !other_docs.is_empty() {
                 out += &format!("\n==> other docs <==\n{}\n", other_docs.join("\n"));
+                if fetched.value["other_docs_truncated"] == json!(true) {
+                    out += "(more docs were dropped)\n";
+                }
             }
             if !headings.is_empty() {
                 out += &format!("\n==> README headings <==\n{}\n", headings.join(" | "));
@@ -801,6 +804,7 @@ impl App<'_> {
             "files",
             "not_read",
             "other_docs",
+            "other_docs_truncated",
             "readme_headings",
             "links",
             "links_truncated",
