@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { constants, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { resolveTarget } from '../npm/bin/contrib-scout.cjs';
 
@@ -33,6 +33,34 @@ test('passes through native exit codes', t => {
     const result = spawnSync(process.execPath, [launcher, '-e', `process.exit(${code})`]);
     assert.equal(result.status, code, result.stderr?.toString());
   }
+});
+
+test('reports an unsupported target', t => {
+  const launcher = stageLauncher(t);
+  writeFileSync(join(dirname(launcher), '..', 'targets.json'), '{}');
+  const result = spawnSync(process.execPath, [launcher], { encoding: 'utf8' });
+  assert.equal(result.status, 1);
+  assert.ok(result.stderr.includes(`no bundled binary for ${process.platform}-${process.arch}`));
+});
+
+test('reports a missing bundled executable', t => {
+  const launcher = stageLauncher(t);
+  rmSync(join(dirname(launcher), '..', 'native'), { recursive: true });
+  const result = spawnSync(process.execPath, [launcher], { encoding: 'utf8' });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /could not start its .* binary: .*ENOENT/);
+});
+
+test('reports the glibc requirement on musl Linux', t => {
+  const launcher = stageLauncher(t);
+  const preload = join(dirname(launcher), 'musl.cjs');
+  writeFileSync(preload, `
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+    process.report.getReport = () => ({ header: {} });
+  `);
+  const result = spawnSync(process.execPath, ['--require', preload, launcher], { encoding: 'utf8' });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /does not support musl libc/);
 });
 
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
