@@ -866,7 +866,7 @@ impl App<'_> {
         if limit > 0 {
             unmarked.truncate(limit);
         }
-        self.add_counts(repo, &mut unmarked, &mut changed, &mut marked);
+        let counts_errors = self.add_counts(repo, &mut unmarked, &mut changed, &mut marked);
         let mut out = json!({
             "repo": repo,
             "repo_mark": self.repo_mark(repo)?,
@@ -883,6 +883,9 @@ impl App<'_> {
             "marked": marked,
             "meta": meta(&fetched),
         });
+        if !counts_errors.is_empty() {
+            out["counts_errors"] = json!(counts_errors);
+        }
         // The repository was renamed: marks and cache stay under the name asked for.
         if let Some(moved) = fetched.value.get("moved_to") {
             out["moved_to"] = moved.clone();
