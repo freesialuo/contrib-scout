@@ -1,0 +1,48 @@
+name: Windows on Arm launcher
+
+on:
+  pull_request:
+    paths:
+      - 'npm/bin/contrib-scout.cjs'
+      - 'npm/targets.json'
+      - 'npm/package.json'
+      - '.github/workflows/windows-arm-launcher.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Run the x64 CLI with ARM64 Node
+    runs-on: windows-11-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          architecture: arm64
+          package-manager-cache: false
+      - name: Build the bundled Windows x64 executable
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $match = Select-String -Path .github/rust-toolchain/rust-toolchain.toml -Pattern '^channel = "(\d+\.\d+\.\d+)"\s*$'
+          if (-not $match) { throw '.github/rust-toolchain/rust-toolchain.toml must set channel = "X.Y.Z"' }
+          $toolchain = $match.Matches[0].Groups[1].Value + '-aarch64-pc-windows-msvc'
+          $target = 'x86_64-pc-windows-msvc'
+          rustup toolchain install $toolchain --profile minimal --target $target --no-self-update
+          cargo "+$toolchain" build --locked --target $target --target-dir target -p contrib-scout --bin contrib-scout
+          New-Item -ItemType Directory -Force npm/native/win32-x64 | Out-Null
+          Copy-Item "target/$target/debug/contrib-scout.exe" npm/native/win32-x64/contrib-scout.exe
+      - name: Check the launcher's version output under x64 emulation
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $hostTarget = node -p 'process.platform + "-" + process.arch'
+          if ($hostTarget -ne 'win32-arm64') { throw "Expected win32-arm64 Node, got $hostTarget" }
+          $version = (Get-Content -Raw npm/package.json | ConvertFrom-Json).version
+          $actual = node npm/bin/contrib-scout.cjs --version
+          if ($actual -ne "contrib-scout $version") { throw "Unexpected CLI version: $actual" }
