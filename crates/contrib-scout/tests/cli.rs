@@ -29,4 +29,19 @@ fn a_command_line_it_cannot_read_exits_2_and_a_refused_call_exits_1() {
         .as_str()
         .unwrap()
         .contains("CONTRIB_SCOUT_AGENT"));
+
+    for (agent, note, flag) in [
+        ("a", "bad\x1b[31m", "--note"),
+        ("a\tb", "ok", "--agent"),
+        ("a", "ok\t", "--note"),
+    ] {
+        let (code, answer) = run(&[
+            "--agent", agent, "mark", "o/r", "--status", "info", "--note", note,
+        ]);
+        assert_eq!(code, Some(1));
+        assert_eq!(
+            answer["error"],
+            format!("{flag} must be one line without control characters")
+        );
+    }
 }
