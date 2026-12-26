@@ -613,30 +613,18 @@ impl App<'_> {
     }
 
     fn policy(self, repo: &Repo, paths: &[String], text: bool) -> Result<Value> {
-        // `./X.md`, `/X.md`, `X.md#section` and the file's GitHub URL are
-        // one file and one cache entry.
-        let mut cleaned = Vec::new();
-        for path in paths {
-            let lower = path.to_ascii_lowercase();
-            if !lower.starts_with("https://") && !lower.starts_with("http://") {
-                cleaned.push(github::clean_path(path));
-            } else if let Some(own) = github::own_path(path, repo) {
-                cleaned.push(own);
-            } else {
-                bail!("--path reads files of {repo}; {path} is not one of them: open it yourself");
-            }
-        }
-        let mut paths = cleaned;
+        let mut paths = paths
+            .iter()
+            .map(|path| github::PolicyPath::parse(path, repo))
+            .collect::<Result<Vec<_>>>()?;
         paths.sort();
         paths.dedup();
-        // An answer to --path holds those files alone and must never be
-        // served as the plain answer: `--path .` cleans to the empty path.
+        // A URL answer carries its original ref. Keep it distinct from a
+        // literal path and from other refs, even for the same HEAD blob.
         let key = format!(
-            "policy:{}:{}{}",
+            "policy:{}:v2:{}",
             repo.key(),
-            if paths.is_empty() { "" } else { "path:" },
-            // A newline cannot appear in a git path, unlike a comma.
-            paths.join("\n")
+            serde_json::to_string(&paths)?
         );
         let fetched = self.store.fetch(&key, POLICY_TTL, self.refresh, || {
             github::policy_files(self.api, repo, &paths)
@@ -746,6 +734,12 @@ impl App<'_> {
                     file["source"].as_str().unwrap_or(""),
                     file["path"].as_str().unwrap_or("")
                 );
+                if let Some(url) = file["from_url"].as_str() {
+                    out += &format!("from URL: {url}\n");
+                }
+                if let Some(note) = file["note"].as_str() {
+                    out += &format!("{note}\n");
+                }
                 if file["missing"] == json!(true) {
                     out += "(missing)\n";
                 } else if let Some(target) = file["symlink_to"].as_str() {
