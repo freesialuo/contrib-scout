@@ -9,7 +9,7 @@ Tag pushes matching `vX.Y.Z` or `vX.Y.Z-<prerelease>` (no build metadata) trigge
 3. Once all three jobs pass, **pack** stages and packs `@freesialuo/contrib-scout`, verifies its contents and SHA-512 integrity, smoke-installs it offline, then builds the GitHub Release assets from the same binaries: `contrib-scout-vX.Y.Z-<target>.tar.gz` (`.zip` for `win32-x64`, each holding the binary, README, and licenses), the exact npm tarball, and `SHA256SUMS`.
 4. **draft** refuses to continue if npm already holds this version with a different tarball, then creates the GitHub Release as a **draft** with those assets and generated notes (marked prerelease when the tag has a `-` suffix).
 5. **publish** publishes the tarball through npm trusted publishing (OIDC, with provenance). Prereleases go to `next`. A stable version goes to `latest` if that tag is absent or the version is at least as recent as the current `latest`. An older stable version goes to `release-<major>.<minor>` (for example, `0.4.1` goes to `release-0.4` when `latest` is `0.5.0`). The `npm` environment requires a maintainer's approval under **Review deployments**.
-6. **release** re-checks the draft's assets and makes it public only after npm holds the same tarball.
+6. **release** re-checks the draft's assets and makes it public only after npm holds the same tarball. It is marked **Latest** only when it is a stable version at least as recent as the release GitHub currently shows as latest, so a backport such as `0.4.1` after `0.5.0` does not take the badge.
 
 During step 3, `cargo-about` generates `THIRD-PARTY-LICENSES.txt` from the locked dependency graph for all five release targets. The npm tarball and each native archive include a copy alongside the project licenses.
 

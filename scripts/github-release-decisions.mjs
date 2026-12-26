@@ -1,4 +1,13 @@
+import { distTag } from './npm-release-decisions.mjs';
+
 export const checksumsName = 'SHA256SUMS';
+
+// GitHub marks a release "Latest" when it is published unless told otherwise, so a stable
+// release older than the current latest (a backport) and a prerelease must say no.
+export function makeLatest(release, latestTag) {
+  if (release.prerelease) return false;
+  return distTag(release, latestTag === null ? null : latestTag.replace(/^v/, '')) === 'latest';
+}
 
 export function archiveName(tag, target) {
   return `contrib-scout-${tag}-${target}${target.startsWith('win32-') ? '.zip' : '.tar.gz'}`;

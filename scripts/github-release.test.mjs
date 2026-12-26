@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  archiveName, expectedAssetNames, formatChecksums, planRelease, sameAssets,
+  archiveName, expectedAssetNames, formatChecksums, makeLatest, planRelease, sameAssets,
 } from './github-release-decisions.mjs';
 
 const tag = 'v1.2.3';
@@ -64,4 +64,16 @@ test('never mutates a published release that differs', () => {
 test('rejects ambiguous releases and duplicate asset names', () => {
   assert.throws(() => planRelease({ tag, releases: [{ draft: true, assets: [] }, { draft: true, assets: [] }], local }), /Found 2 GitHub Releases/);
   assert.throws(() => planRelease({ tag, releases: [{ draft: true, assets: [...local, local[0]] }], local }), /duplicate asset names/);
+});
+
+test('only the most recent stable release is marked latest', () => {
+  const stable = version => ({ version, prerelease: false });
+  assert.equal(makeLatest(stable('0.4.1'), null), true);
+  assert.equal(makeLatest(stable('0.5.0'), 'v0.4.1'), true);
+  assert.equal(makeLatest(stable('0.4.1'), 'v0.4.1'), true);
+  assert.equal(makeLatest(stable('0.10.0'), 'v0.9.3'), true);
+  assert.equal(makeLatest(stable('0.4.2'), 'v0.5.0'), false);
+  assert.equal(makeLatest({ version: '0.6.0-rc.1', prerelease: true }, 'v0.5.0'), false);
+  assert.equal(makeLatest({ version: '0.6.0-rc.1', prerelease: true }, null), false);
+  assert.throws(() => makeLatest(stable('0.4.2'), 'nightly'), /Invalid npm latest version/);
 });
