@@ -25,7 +25,7 @@ The tool assists and never decides: there are no gates, quotas or enforced polic
 
 ## Install
 
-Requires an authenticated `gh` (`gh auth login`).
+Requires an authenticated `gh` (`gh auth login`). On Windows 11 on Arm, the npm launcher runs the bundled Windows x64 binary under emulation.
 
 ```sh
 npm install -g @freesialuo/contrib-scout     # prebuilt binaries
