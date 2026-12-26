@@ -1359,11 +1359,110 @@ fn html_heading(line: &str) -> Option<(usize, String)> {
     (!text.is_empty()).then_some((level, text))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadmeFormat {
+    Markdown,
+    Rst,
+    AsciiDoc,
+    Org,
+    Other,
+}
+
+impl ReadmeFormat {
+    fn from_path(path: &str) -> Self {
+        match split_name(path).1.as_deref() {
+            Some("md" | "markdown" | "mdx" | "mdc") => Self::Markdown,
+            Some("adoc" | "asciidoc") => Self::AsciiDoc,
+            Some("org") => Self::Org,
+            None | Some("txt" | "rst") => Self::Rst,
+            _ => Self::Other,
+        }
+    }
+}
+
+// Within the first four columns, a tab always advances to column four.
+fn markdown_indented(line: &str) -> bool {
+    line.starts_with("    ") || line.trim_start_matches(' ').starts_with('\t')
+}
+
+fn markdown_block_start(text: &str) -> bool {
+    if text.starts_with(['>', '|']) {
+        return true;
+    }
+    let rest = text.trim_start_matches(|c: char| c.is_ascii_digit());
+    let marker = match text.len() - rest.len() {
+        0 => text.strip_prefix(['-', '*', '+']),
+        1..=9 => rest.strip_prefix(['.', ')']),
+        _ => None,
+    };
+    marker.is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', '\t']))
+}
+
+fn asciidoc_delimiter(line: &str) -> bool {
+    line.len() >= 4
+        && line.starts_with(['-', '=', '.', '*', '_', '+'])
+        && line.bytes().all(|b| b == line.as_bytes()[0])
+}
+
+fn org_block<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+    let (directive, name) = line.split_ascii_whitespace().next()?.split_once('_')?;
+    (directive.eq_ignore_ascii_case(prefix) && !name.is_empty()).then_some(name)
+}
+
+/// AsciiDoc and Org use a repeated prefix for heading depth. Ignore
+/// heading-like text until the matching block delimiter closes.
+fn prefixed_headings(lines: &[&str], format: ReadmeFormat) -> Vec<Heading> {
+    let mut found = Vec::new();
+    let mut block: Option<&str> = None;
+    let (mark, max_level) = if format == ReadmeFormat::AsciiDoc {
+        ('=', 6)
+    } else {
+        ('*', usize::MAX)
+    };
+    for (line, raw) in lines.iter().enumerate() {
+        let text = raw.trim_end();
+        if let Some(end) = block {
+            let closed = if format == ReadmeFormat::AsciiDoc {
+                text == end
+            } else {
+                org_block(text, "#+END").is_some_and(|name| name.eq_ignore_ascii_case(end))
+            };
+            if closed {
+                block = None;
+            }
+            continue;
+        }
+        block = if format == ReadmeFormat::AsciiDoc {
+            asciidoc_delimiter(text).then_some(text)
+        } else {
+            org_block(text, "#+BEGIN")
+        };
+        if block.is_some() {
+            continue;
+        }
+        let rest = text.trim_start_matches(mark);
+        let level = text.len() - rest.len();
+        if (1..=max_level).contains(&level) && rest.starts_with(' ') {
+            found.push(Heading {
+                line,
+                level,
+                text: rest.trim().to_owned(),
+            });
+        }
+    }
+    found
+}
+
 /// The character of a setext / reStructuredText underline (`-----`).
-fn underline(line: &str) -> Option<char> {
+fn underline(line: &str, markdown: bool) -> Option<char> {
     let text = line.trim();
     let first = text.chars().next()?;
-    (line.len() - line.trim_start().len() <= 3
+    let indented = if markdown {
+        markdown_indented(line)
+    } else {
+        line.len() - line.trim_start().len() > 3
+    };
+    (!indented
         && text.len() >= 3
         && UNDERLINE_CHARS.contains(first)
         && text.chars().all(|c| c == first))
@@ -1373,14 +1472,24 @@ fn underline(line: &str) -> Option<char> {
 /// ATX (`## x`), underlined and `<h2>` headings outside fenced code.
 /// Underline levels follow the order the characters first appear in (in
 /// Markdown only `=`, level 1, and `-`, level 2, underline).
-fn headings(lines: &[&str], markdown: bool) -> Vec<Heading> {
+fn headings(lines: &[&str], format: ReadmeFormat) -> Vec<Heading> {
+    let markdown = match format {
+        ReadmeFormat::AsciiDoc | ReadmeFormat::Org => return prefixed_headings(lines, format),
+        ReadmeFormat::Other => return Vec::new(),
+        ReadmeFormat::Markdown => true,
+        ReadmeFormat::Rst => false,
+    };
     let mut found = Vec::new();
     let mut fence: Option<(char, usize)> = None;
     let mut underlines: Vec<char> = if markdown { vec!['=', '-'] } else { Vec::new() };
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
-        let indented = line.len() - line.trim_start_matches(' ').len() > 3;
+        let indented = if markdown {
+            markdown_indented(line)
+        } else {
+            line.starts_with("    ")
+        };
         let text = line.trim();
         i += 1;
         if let Some((mark, len)) = fence {
@@ -1408,9 +1517,12 @@ fn headings(lines: &[&str], markdown: bool) -> Vec<Heading> {
             });
             continue;
         }
-        let next = lines.get(i).and_then(|next| underline(next));
+        if markdown && markdown_block_start(text) {
+            continue;
+        }
+        let next = lines.get(i).and_then(|next| underline(next, markdown));
         let next = next.filter(|mark| !markdown || matches!(mark, '=' | '-'));
-        if let (None, Some(mark)) = (underline(line), next) {
+        if let (None, Some(mark)) = (underline(line, markdown), next) {
             let level = match underlines.iter().position(|&c| c == mark) {
                 Some(position) => position + 1,
                 None => {
@@ -1465,9 +1577,9 @@ struct Readme {
     headings: Vec<String>,
 }
 
-fn readme_sections(readme: &str, markdown: bool) -> Readme {
+fn readme_sections(readme: &str, format: ReadmeFormat) -> Readme {
     let lines: Vec<&str> = readme.lines().collect();
-    let found = headings(&lines, markdown);
+    let found = headings(&lines, format);
     let matching: Vec<usize> = (0..found.len())
         .filter(|&k| heading_matches(&found[k].text, k == 0))
         .collect();
@@ -1488,7 +1600,10 @@ fn readme_sections(readme: &str, markdown: bool) -> Readme {
         let mut section = &lines[heading.line..end];
         // Blank lines and the next heading's overline.
         while let [rest @ .., last] = section {
-            if rest.is_empty() || !(last.trim().is_empty() || underline(last).is_some()) {
+            if rest.is_empty()
+                || !(last.trim().is_empty()
+                    || (format == ReadmeFormat::Rst && underline(last, false).is_some()))
+            {
                 break;
             }
             section = rest;
@@ -1869,11 +1984,22 @@ impl Listing {
         let stem = stem(name);
         // `README.md`, `readme.rst`, `README`; not `README.cross`. A README
         // that is a symbolic link is reported as one, with its target.
-        let root_readme = !org && dir.is_empty() && stem == "readme" && is_text_file(name);
-        // With `README` and `README.md`, the one with an extension.
+        let root_readme = !org
+            && dir.is_empty()
+            && stem == "readme"
+            && (is_text_file(name)
+                || matches!(
+                    split_name(name).1.as_deref(),
+                    Some("textile" | "pod" | "rdoc" | "mediawiki" | "creole")
+                ));
+
+        // Prefer a parsable README, then one with an explicit extension.
         let readme = root_readme
             && !symlink
-            && (self.readme.as_ref()).is_none_or(|old| !old.contains('.') && name.contains('.'));
+            && (self.readme.as_ref()).is_none_or(|old| {
+                is_text_file(name)
+                    && (!is_text_file(old) || (!old.contains('.') && name.contains('.')))
+            });
         let policy = (root_readme && symlink)
             || match folder {
                 Some(Folder::Templates) => is_text_file(name),
@@ -2204,14 +2330,13 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
             }
             let full = blob["text"].as_str().unwrap_or_default();
             if !w.org && Some(path) == readme_path.as_ref() {
-                let markdown = matches!(
-                    split_name(path).1.as_deref(),
-                    Some("md" | "markdown" | "mdx")
-                );
-                let parts = readme_sections(full, markdown);
+                let parts = readme_sections(full, ReadmeFormat::from_path(path));
                 readme_headings = parts.headings;
                 if w.readme {
                     if parts.matched.is_empty() {
+                        if readme_headings.is_empty() && !full.trim().is_empty() {
+                            not_read.push(path.clone());
+                        }
                         continue;
                     }
                     let (text, truncated) = truncate(&parts.text, README_SECTION_CHARS);
@@ -2452,67 +2577,68 @@ mod tests {
 
     #[test]
     fn finds_readme_sections() {
-        // (README, Markdown, matched headings, kept text)
-        let cases: &[(&str, bool, &[&str], &str)] = &[
+        use ReadmeFormat::{Markdown, Rst};
+        // (README, format, matched headings, kept text)
+        let cases: &[(&str, ReadmeFormat, &[&str], &str)] = &[
             (
                 "# Tool\nintro\n## Install\nx\n## Contributing\nPRs welcome!\n### Setup\nrun it\n## License\nMIT\n",
-                true,
+                Markdown,
                 &["Contributing"],
                 "## Contributing\nPRs welcome!\n### Setup\nrun it",
             ),
             (
                 "# T\n## Contributors\navatars\n## Contributing\nPRs welcome\n## License\nMIT",
-                true,
+                Markdown,
                 &["Contributing"],
                 "## Contributing\nPRs welcome",
             ),
             (
                 "# pugixml\nintro\n## AI policy\nAI-generated pull requests will be closed.\n",
-                true,
+                Markdown,
                 &["AI policy"],
                 "## AI policy\nAI-generated pull requests will be closed.",
             ),
             (
                 "## Contributing\nrun:\n```bash\n# Install dependencies\nnpm i\n```\n~~~c\n#include <x>\n~~~\nthen PR\n## License\nx",
-                true,
+                Markdown,
                 &["Contributing"],
                 "## Contributing\nrun:\n```bash\n# Install dependencies\nnpm i\n```\n~~~c\n#include <x>\n~~~\nthen PR",
             ),
             (
                 "Tool\n====\nintro\n\nContributing\n------------\nPRs welcome\n\nLicense\n-------\nMIT",
-                true,
+                Markdown,
                 &["Contributing"],
                 "Contributing\n------------\nPRs welcome",
             ),
             (
                 "=====\nnumpy\n=====\nintro\n\nContributing\n============\nsee guide\n\nSub\n---\nmore\n\n=======\nLicense\n=======\nBSD",
-                false,
+                Rst,
                 &["Contributing"],
                 "Contributing\n============\nsee guide\n\nSub\n---\nmore",
             ),
             (
                 "<h1 align=\"center\">X</h1>\n<h2>Contributing</h2>\nsend PRs\n<h2>License</h2>\nMIT",
-                true,
+                Markdown,
                 &["Contributing"],
                 "<h2>Contributing</h2>\nsend PRs",
             ),
             (
                 "# T\n  ## Contributing\nok\n    ## not a heading\nstill\n## Next",
-                true,
+                Markdown,
                 &["Contributing"],
                 "  ## Contributing\nok\n    ## not a heading\nstill",
             ),
-            ("# 项目\n## 贡献\n欢迎\n## 许可\nMIT", true, &["贡献"], "## 贡献\n欢迎"),
+            ("# 项目\n## 贡献\n欢迎\n## 许可\nMIT", Markdown, &["贡献"], "## 贡献\n欢迎"),
             // A match inside another one is a part of its own, not skipped.
             (
                 "# T\n## Contributing\nx\n### AI use\ny\n### Tests\nt\n## License\nz",
-                true,
+                Markdown,
                 &["Contributing", "AI use"],
                 "## Contributing\nx\n\n### AI use\ny\n### Tests\nt",
             ),
             (
                 "# Contributing\nintro\n## AI policy\nno AI\n## Style\ntabs",
-                true,
+                Markdown,
                 &["Contributing", "AI policy"],
                 "# Contributing\nintro\n\n## AI policy\nno AI\n## Style\ntabs",
             ),
@@ -2521,55 +2647,70 @@ mod tests {
             // heading is a section like any other.
             (
                 "# AI Agents for Beginners - A Course\nintro\n## Lessons\nx\n## Contributing\nPRs\n## Trademarks\nt",
-                true,
+                Markdown,
                 &["Contributing"],
                 "## Contributing\nPRs",
             ),
             (
                 "# LSD\n### Pochi is an AI agent designed for software development.\nsponsor\n# AI usage\nx\n# Contributing\nyes",
-                true,
+                Markdown,
                 &["AI usage", "Contributing"],
                 "# AI usage\nx\n\n# Contributing\nyes",
             ),
             (
                 "# T\n## Contributors Guide\na\n## For Contributors\nb\n## Contributors ✨\nc\n## Thanks to our contributors\nd\n## Code Contributors\ne",
-                true,
+                Markdown,
                 &["Contributors Guide", "For Contributors"],
                 "## Contributors Guide\na\n\n## For Contributors\nb",
             ),
             // A one-line code span opens no fence; `~~~` under a line opens one.
-            ("# T\n```x```\n## Contributing\nok", true, &["Contributing"], "## Contributing\nok"),
-            ("# T\nContributing\n~~~\ncode\n~~~\n## Hacking\nh", true, &["Hacking"], "## Hacking\nh"),
+            ("# T\n```x```\n## Contributing\nok", Markdown, &["Contributing"], "## Contributing\nok"),
+            ("# T\nContributing\n~~~\ncode\n~~~\n## Hacking\nh", Markdown, &["Hacking"], "## Hacking\nh"),
             (
                 "# T\n## AI Policy\nno AI\n## Install\nx\n## Contributing\nPRs\n",
-                true,
+                Markdown,
                 &["AI Policy", "Contributing"],
                 "## AI Policy\nno AI\n\n## Contributing\nPRs",
             ),
-            ("# Tool\n#hashtag contributing\n", true, &[], ""),
-            ("# T\n## Install\nx", true, &[], ""),
+            ("# Tool\n#hashtag contributing\n", Markdown, &[], ""),
+            ("# T\n## Install\nx", Markdown, &[], ""),
         ];
-        for (readme, markdown, matched, text) in cases {
-            let parts = readme_sections(readme, *markdown);
+        for (readme, format, matched, text) in cases {
+            let parts = readme_sections(readme, *format);
             assert_eq!(parts.matched, *matched, "{readme}");
             assert_eq!(parts.text, *text, "{readme}");
+        }
+        // Code and block markers cannot start a setext heading.
+        for body in [
+            "\t# run tests\n \tmake test\nNo AI PRs.",
+            "A paragraph\n\t---\nNo AI PRs.",
+            "- Run tests\n- Sign the CLA\n---",
+            "12) Send a PR\n---",
+            "> Review it\n---",
+            "| Rule |\n---",
+        ] {
+            let section = format!("## Contributing\n{body}");
+            let readme = format!("# Project\n{section}\n## License\nMIT");
+            let parts = readme_sections(&readme, Markdown);
+            assert_eq!(parts.headings, ["Project", "Contributing", "License"]);
+            assert_eq!(parts.text, section);
         }
         // Badges and link targets are not part of a heading's text.
         assert_eq!(
             readme_sections(
                 "# pugixml [![Actions Status](https://x/badge.svg)](https://x) [x\n## [Contributing](CONTRIBUTING.md)",
-                true
+                Markdown
             )
             .headings,
             ["pugixml [x", "Contributing"]
         );
         // Every heading is listed, matched or not, fenced lines excluded.
         assert_eq!(
-            readme_sections("# T\n## Install\nx", true).headings,
+            readme_sections("# T\n## Install\nx", Markdown).headings,
             ["T", "Install"]
         );
         assert_eq!(
-            readme_sections(cases[3].0, true).headings,
+            readme_sections(cases[3].0, Markdown).headings,
             ["Contributing", "License"]
         );
     }
@@ -3335,6 +3476,62 @@ mod tests {
         assert_eq!(links[1], "docs/b.md");
         assert_eq!(links[2], "https://x.org/0");
         assert!(!links.contains(&json!("AGENTS.md")));
+    }
+
+    #[test]
+    fn policy_reads_asciidoc_and_org_sections_outside_blocks() {
+        for (path, title, section, next) in [
+            (
+                "README.adoc",
+                "= Project",
+                "== AI policy\n----\n== Example\n----\nNo AI PRs.",
+                "== License",
+            ),
+            (
+                "README.asciidoc",
+                "= Project",
+                "== AI policy\n====\n== Example\n====",
+                "== License",
+            ),
+            (
+                "README.org",
+                "* Project",
+                "** AI policy\n#+begin_SRC text\n* Example\n#+END_src\nNo AI PRs.",
+                "** License",
+            ),
+        ] {
+            let full = format!("{title}\n{section}\n{next}\nMIT");
+            let api = fake(
+                listing(vec![blob(path)], vec![], vec![]),
+                &[(path, text(&full))],
+            );
+            let out = run(&api, &[]);
+            assert_eq!(
+                out["readme_headings"],
+                json!(["Project", "AI policy", "License"])
+            );
+            assert_eq!(out["files"][0]["section"], "AI policy");
+            assert_eq!(out["files"][0]["text"], section);
+        }
+    }
+
+    #[test]
+    fn policy_names_nonempty_readmes_with_no_recognised_heading() {
+        for (path, content) in [
+            ("README.textile", "h1. Project"),
+            ("README.md", "Read CONTRIBUTING.md."),
+        ] {
+            let api = fake(
+                listing(vec![blob(path)], vec![], vec![]),
+                &[(path, text(content))],
+            );
+            let out = run(&api, &[]);
+            assert_eq!(out["files"], json!([]));
+            assert_eq!(out["not_read"], json!([path]));
+            let out = run(&api, &[path]);
+            assert_eq!(out["files"][0]["text"], content);
+            assert_eq!(out["not_read"], json!([]));
+        }
     }
 
     #[test]
