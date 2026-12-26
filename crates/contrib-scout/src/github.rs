@@ -1844,8 +1844,8 @@ struct Listing {
     /// Policy files and the README, in listing order.
     wanted: Vec<Wanted>,
     readme: Option<String>,
-    rule_docs: Vec<String>,
-    other_docs: Vec<String>,
+    /// (owner/.github, lower-priority general document, path).
+    other_docs: Vec<(bool, bool, String)>,
     /// Every repository file seen, and those that are symbolic links.
     known: HashSet<String>,
     symlinks: HashSet<String>,
@@ -1893,13 +1893,10 @@ impl Listing {
             self.wanted.retain(|w| !w.readme);
             self.readme = Some(path.clone());
         } else if !policy {
-            if !org && folder.is_none() && is_other_doc(name, dir) {
+            if folder.is_none() && is_other_doc(name, dir) {
                 let squashed = squash(&stem);
-                if RULE_DOCS.iter().any(|d| squashed.starts_with(d)) {
-                    self.rule_docs.push(path);
-                } else {
-                    self.other_docs.push(path);
-                }
+                let rule = RULE_DOCS.iter().any(|d| squashed.starts_with(d));
+                self.other_docs.push((org, !rule, path));
             }
             return;
         }
@@ -2023,7 +2020,9 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
             _ => 2,
         }
     });
-    listing.folders.truncate(MAX_FILES);
+    let skipped_folders = listing
+        .folders
+        .split_off(MAX_FILES.min(listing.folders.len()));
     if !listing.folders.is_empty() {
         let paths = listing
             .folders
@@ -2041,8 +2040,7 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
     let Listing {
         mut wanted,
         readme: readme_path,
-        rule_docs,
-        other_docs,
+        mut other_docs,
         known,
         symlinks,
         ..
@@ -2107,7 +2105,14 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
         )
     });
     let mut dropped: HashSet<usize> = HashSet::new();
-    let mut not_read: Vec<String> = Vec::new();
+    let mut not_read: Vec<String> = if only_paths {
+        Vec::new()
+    } else {
+        skipped_folders
+            .iter()
+            .map(|(_, org, path)| format!("{}/", shown(*org, path)))
+            .collect()
+    };
     let mut per_folder: HashMap<(bool, &str), usize> = HashMap::new();
     let mut kept = 0;
     for &i in &ranked {
@@ -2284,10 +2289,12 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
     let links_truncated = outbound.len() > MAX_LINKS;
     outbound.truncate(MAX_LINKS);
 
-    let docs: Vec<String> = rule_docs
+    let other_docs_truncated = !only_paths && other_docs.len() > MAX_OTHER_DOCS;
+    other_docs.sort_by_key(|(org, general, _)| (*org, *general));
+    let docs: Vec<String> = other_docs
         .into_iter()
-        .chain(other_docs)
         .take(if only_paths { 0 } else { MAX_OTHER_DOCS })
+        .map(|(org, _, path)| shown(org, &path))
         .collect();
     let mut searched = format!(
         "{}: /, .github/, docs/, doc/, Documentation/ (and one level into PR-template, contributing, AI and process folders)",
@@ -2332,6 +2339,7 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
         "files": files,
         "not_read": not_read,
         "other_docs": docs,
+        "other_docs_truncated": other_docs_truncated,
         "readme_headings": readme_headings,
         "links": outbound,
         "links_truncated": links_truncated,
@@ -3165,6 +3173,22 @@ mod tests {
     }
 
     #[test]
+    fn reports_skipped_folders_and_the_other_docs_limit() {
+        for n in [30, 35] {
+            let mut root: Vec<Value> = (0..n).map(|i| blob(&format!("guide-{i}.md"))).collect();
+            root.extend((0..14).map(|i| folder(&format!("contributing-{i}"), vec![])));
+            let api = fake(listing(root, vec![], vec![]), &[]);
+            let out = run(&api, &[]);
+            assert_eq!(
+                out["not_read"],
+                json!(["contributing-12/", "contributing-13/"])
+            );
+            assert_eq!(out["other_docs"].as_array().unwrap().len(), 30);
+            assert_eq!(out["other_docs_truncated"], n > 30);
+        }
+    }
+
+    #[test]
     fn reads_at_most_three_files_of_one_folder() {
         let agents: Vec<Value> = ["a", "b", "c", "d", "e"]
             .iter()
@@ -3271,7 +3295,7 @@ mod tests {
             vec![],
             vec![blob("guide.md"), blob("SECURITY.md")],
         );
-        data["org"] = json!({ "root": null, "github": { "entries": [blob("CONTRIBUTING.md")] } });
+        data["org"] = json!({ "root": null, "github": { "entries": [blob("CONTRIBUTING.md"), blob("GOVERNANCE.md")] } });
         let api = Fake {
             listing: data,
             files: vec![(
@@ -3301,7 +3325,8 @@ mod tests {
                 "CODE_OF_CONDUCT.md",
                 "MAINTAINERS",
                 "docs/SECURITY.md",
-                "BUILDING.md"
+                "BUILDING.md",
+                "https://github.com/o/.github/blob/HEAD/.github/GOVERNANCE.md"
             ])
         );
     }

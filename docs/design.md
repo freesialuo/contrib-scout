@@ -74,6 +74,8 @@ issue 列表里的 `last_human_comment` / `maintainer_replied` 忽略 bot 评论
 | `issue owner/repo#n` | 历史证据额外 0–5 次 GraphQL。基础详情 1 次 GraphQL，正文、最近 100 条评论、关联 PR、开放提及、历史 PR 和弱交叉引用（缓存 10min） |
 | `mark` / `unmark` / `marks` / `tags` | 0 |
 
+`policy` 把超过 12 个目录上限的路径列在 `not_read`，目录名以 `/` 结尾。`other_docs` 先列本仓库的文档，再列 `owner/.github` 的文档链接；超过 30 个时，`other_docs_truncated` 为真。
+
 ## 刻意不做的
 
 v0.2 的门禁（gate start / gate pr）、本地 claim 租约、配额预留与共享暂停、策略复核提醒、gate 审计日志、sync/track 索引、doctor、config 文件。
