@@ -1,6 +1,6 @@
 //! Optional reads have their own locks and clocks. Enrich only the output
 //! copy, never the issue/list snapshot that dates a mark.
-use crate::{github, meta, App, Repo, ISSUES_TTL, ISSUE_TTL};
+use crate::{clip, github, meta, App, Repo, ISSUES_TTL, ISSUE_TTL};
 use anyhow::Result;
 use chrono::Utc;
 use serde_json::{json, Value};
@@ -8,6 +8,16 @@ use std::time::Duration;
 
 const MAX_HISTORY: usize = 5;
 const MAX_BATCHES: usize = 4;
+
+fn error_message(error: &anyhow::Error) -> String {
+    const MAX_CHARS: usize = 300;
+    let message = format!("{error:#}");
+    if message.chars().nth(MAX_CHARS).is_some() {
+        clip(&message, MAX_CHARS - 1) // Include the ellipsis in the limit.
+    } else {
+        message
+    }
+}
 
 impl App<'_> {
     fn evidence(
@@ -69,7 +79,11 @@ impl App<'_> {
                         }
                         history
                     }
-                    Err(_) => unavailable("read_failed"),
+                    Err(error) => {
+                        let mut history = unavailable("read_failed");
+                        history["error"] = json!(error_message(&error));
+                        history
+                    }
                 };
             }
         }
@@ -84,7 +98,8 @@ impl App<'_> {
         unmarked: &mut [Value],
         changed: &mut [Value],
         marked: &mut [Value],
-    ) {
+    ) -> Vec<String> {
+        let mut errors = Vec::new();
         let mut rows: Vec<_> = unmarked.iter_mut().chain(changed).chain(marked).collect();
         for (index, batch) in rows.chunks_mut(github::counts::MAX_ISSUES).enumerate() {
             let mut numbers: Vec<_> = batch
@@ -99,6 +114,12 @@ impl App<'_> {
                 self.evidence(&format!("pr-counts:{repo}:{numbers:?}"), ISSUES_TTL, || {
                     github::counts::read(self.api, repo, &numbers)
                 })
+                .inspect_err(|error| {
+                    let message = error_message(error);
+                    if !errors.contains(&message) {
+                        errors.push(message);
+                    }
+                })
                 .ok()
             };
             for row in batch {
@@ -110,5 +131,6 @@ impl App<'_> {
                     json!(limited || count["truncated"] == true);
             }
         }
+        errors
     }
 }

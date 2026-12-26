@@ -1265,6 +1265,10 @@ fn evidence_batch_failure_does_not_poison_list_or_claim() {
     let unavailable = run();
     assert_eq!(unavailable["unmarked_total"], 2);
     assert_eq!(
+        unavailable["counts_errors"],
+        json!(["GitHub GraphQL error: unavailable"])
+    );
+    assert_eq!(
         unavailable["unmarked"][0]["closed_unmerged_prs_count_complete"],
         false
     );
@@ -1272,11 +1276,44 @@ fn evidence_batch_failure_does_not_poison_list_or_claim() {
     assert_eq!(unavailable["marked"][0]["number"], 2);
     let fresh = run();
     assert_eq!(fresh["meta"]["cached"], true);
+    assert!(fresh.get("counts_errors").is_none());
     assert_eq!(fresh["marked"][0]["closed_unmerged_prs_count"], 0);
     assert_eq!(fresh["unmarked"][0]["closed_unmerged_prs_count"], 0);
     assert_eq!(run()["unmarked"], fresh["unmarked"]);
     assert_eq!(api.calls.get(), 3);
     assert_eq!(store.mark(&target).unwrap(), before);
+}
+
+#[test]
+fn evidence_distinct_counts_errors_keep_batch_order() {
+    let mut store = store("count-errors");
+    let api = FakeApi::default();
+    let rows: Vec<_> = (1..=100).map(|n| json!({"number":n})).collect();
+    store
+        .fetch("issues:o/r", ISSUES_TTL, false, || {
+            Ok(json!({"issues":rows}))
+        })
+        .unwrap();
+    for message in ["timeout", "timeout", "API rate limit exceeded", "timeout"] {
+        api.graphql
+            .borrow_mut()
+            .push(json!({"errors":[{"message":message}]}));
+    }
+    let out = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .issues(&"o/r".parse().unwrap(), 0)
+    .unwrap();
+    assert_eq!(
+        out["counts_errors"],
+        json!([
+            "GitHub GraphQL error: timeout",
+            "GitHub GraphQL error: API rate limit exceeded"
+        ])
+    );
+    assert_eq!(out["unmarked_total"], 100);
 }
 
 fn counts_page(numbers: &[u64]) -> Value {
@@ -1520,10 +1557,11 @@ fn evidence_history_cap_preserves_unread_prs() {
         .collect();
     response["data"]["repository"]["issueOrPullRequest"]["allLinks"]["nodes"] = json!(nodes);
     api.graphql.borrow_mut().push(response);
+    let message = format!("API rate limit exceeded {}", "界".repeat(300));
     for _ in 0..5 {
         api.graphql
             .borrow_mut()
-            .push(json!({"errors":[{"message":"timeout"}]}));
+            .push(json!({"errors":[{"message":message}]}));
     }
     let out = App {
         store: &mut store,
@@ -1536,6 +1574,11 @@ fn evidence_history_cap_preserves_unread_prs() {
     let prs = out["issue"]["closed_unmerged_prs"].as_array().unwrap();
     assert_eq!(prs.len(), 7);
     assert_eq!(prs[4]["history"]["unavailable"], "read_failed");
+    let error = prs[4]["history"]["error"].as_str().unwrap();
+    assert!(error.contains("API rate limit exceeded"));
+    assert_eq!(error.chars().count(), 300);
+    assert!(error.ends_with('…'));
+    assert!(prs[5]["history"].get("error").is_none());
     assert_eq!(prs[5]["history"]["truncated"], true);
     assert_eq!(prs[6]["history"]["closure"]["status"], "unknown");
 }
