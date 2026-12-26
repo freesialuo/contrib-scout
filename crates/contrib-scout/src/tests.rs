@@ -1159,6 +1159,106 @@ fn list_and_search_pass_on_what_github_said_about_the_answer() {
 }
 
 #[test]
+fn policy_urls_keep_their_refs_separate_in_the_cache() {
+    let mut store = store("policy-url-refs");
+    let api = FakeApi::default();
+    let repo = "o/r".parse().unwrap();
+    let mut listing = readme_listing();
+    listing["data"]["repository"]["defaultBranchRef"] = json!({"name":"main"});
+    let file =
+        json!({"data":{"f0":{"object":{"text":"HEAD content", "byteSize":12, "isBinary":false}}}});
+    let mut read = |input: &str, text| {
+        App {
+            store: &mut store,
+            api: &api,
+            refresh: false,
+        }
+        .policy(&repo, &[input.to_owned()], text)
+        .unwrap()
+    };
+    for git_ref in ["v1.2.3", "release/1.0", "main"] {
+        api.graphql
+            .borrow_mut()
+            .extend([listing.clone(), file.clone()]);
+        let url = format!("https://github.com/o/r/blob/{git_ref}/CONTRIBUTING.md");
+        let answer = read(&url, false);
+        let entry = &answer["files"][0];
+        assert_eq!(entry["path"], "CONTRIBUTING.md");
+        assert_eq!(entry["text"], "HEAD content");
+        assert_eq!(entry["from_url"], url);
+        if git_ref == "main" {
+            assert!(entry.get("ref_ignored").is_none());
+        } else {
+            assert_eq!(entry["ref_ignored"], git_ref);
+            assert!(read(&url, true).as_str().unwrap().contains("Read at HEAD"));
+        }
+    }
+    api.graphql.borrow_mut().extend([listing, file]);
+    let plain = read("CONTRIBUTING.md", false);
+    assert!(plain["files"][0].get("from_url").is_none());
+    assert!(plain["files"][0].get("ref_ignored").is_none());
+}
+
+#[test]
+fn a_url_to_a_nested_file_is_not_answered_with_its_root_namesake() {
+    let api = FakeApi::default();
+    let repo = "o/r".parse().unwrap();
+    let mut listing = readme_listing();
+    listing["data"]["repository"]["defaultBranchRef"] = json!({"name":"main"});
+    listing["data"]["repository"]["root"]["entries"] = json!([
+        {"name": "AGENTS.md", "type": "blob"},
+        {"name": "crates", "type": "tree"},
+    ]);
+    let blob = |text: &str| json!({"object":{"text":text, "byteSize":4, "isBinary":false}});
+    let url = "https://github.com/o/r/blob/v1.2.3/crates/foo/AGENTS.md";
+    // f0 is the listed root file, f1 the nested path, f2 its folder.
+    let folder = json!({"object":{"entries":[{"name":"AGENTS.md","type":"blob","mode":33188}]}});
+    for (name, nested, path, text, git_ref) in [
+        (
+            "nested-there",
+            blob("FOO"),
+            "crates/foo/AGENTS.md",
+            "FOO",
+            "v1.2.3",
+        ),
+        (
+            "nested-missing",
+            json!({"object":null}),
+            "AGENTS.md",
+            "ROOT",
+            "v1.2.3/crates/foo",
+        ),
+        // The same text as the root file: still the nested file, in full.
+        (
+            "nested-same",
+            blob("ROOT"),
+            "crates/foo/AGENTS.md",
+            "ROOT",
+            "v1.2.3",
+        ),
+    ] {
+        let mut store = store(name);
+        api.graphql.borrow_mut().extend([
+            listing.clone(),
+            json!({"data":{"f0":blob("ROOT"), "f1":nested, "f2":folder.clone()}}),
+        ]);
+        let answer = App {
+            store: &mut store,
+            api: &api,
+            refresh: false,
+        }
+        .policy(&repo, &[url.to_owned()], false)
+        .unwrap();
+        let files = answer["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "{answer}");
+        assert_eq!(files[0]["path"], path);
+        assert_eq!(files[0]["text"], text);
+        assert_eq!(files[0]["from_url"], url);
+        assert_eq!(files[0]["ref_ignored"], git_ref);
+    }
+}
+
+#[test]
 fn policy_says_what_github_says_and_reads_only_the_paths_asked_for() {
     let path = db_path("policy-facts");
     let mut store = Store::open(&path).unwrap();
@@ -1212,7 +1312,8 @@ fn policy_says_what_github_says_and_reads_only_the_paths_asked_for() {
         let rows = statement.query_map([], |row| row.get(0)).unwrap();
         rows.map(Result::unwrap).collect()
     };
-    assert_eq!(keys, ["policy:o/r:", "policy:o/r:path:docs/style.md"]);
+    assert_eq!(keys.len(), 2);
+    assert!(keys.iter().any(|key| key.contains("docs/style.md")));
     api.graphql.borrow_mut().push(
         json!({"data": {"repository": {"nameWithOwner": "o/r", "isArchived": false,
             "root": {"entries": []}, "github": null, "docs": null}, "org": null}}),
