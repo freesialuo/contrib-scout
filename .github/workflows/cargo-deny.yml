@@ -4,6 +4,7 @@
 name: cargo-deny
 
 on:
+  workflow_call:
   pull_request:
   push:
     branches: [main]

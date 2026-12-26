@@ -45,11 +45,21 @@ jobs:
         with:
           node-version: '22'
           package-manager-cache: false
-      - name: Test release decisions offline
-        run: node --test scripts/*.test.mjs
       - name: Match tag, npm version, and Rust workspace versions
         id: validate
         run: node scripts/npm-release.mjs validate "$GITHUB_REF_NAME"
+
+  checks:
+    name: Release CI checks
+    needs: version
+    uses: ./.github/workflows/ci.yml
+    with:
+      skip-native: true
+
+  deny:
+    name: Release dependency policy
+    needs: version
+    uses: ./.github/workflows/cargo-deny.yml
 
   native:
     name: Build and test release binaries
@@ -60,7 +70,7 @@ jobs:
 
   pack:
     name: Assemble and verify release tarball
-    needs: [version, native]
+    needs: [version, checks, deny, native]
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     outputs:
