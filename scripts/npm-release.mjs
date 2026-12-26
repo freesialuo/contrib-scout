@@ -41,7 +41,7 @@ async function verifyPackage(archive, { version, tarball }) {
 
   const files = execFileSync('tar', ['-tf', archive], { encoding: 'utf8' }).trim().split(/\r?\n/);
   const expected = [
-    'package/package.json', 'package/README.md', 'package/LICENSE-MIT', 'package/LICENSE-APACHE',
+    'package/package.json', 'package/README.md', 'package/LICENSE-MIT', 'package/LICENSE-APACHE', 'package/THIRD-PARTY-LICENSES.txt',
     `package/${launcher}`, 'package/targets.json',
     ...Object.entries(targets).map(([target, executable]) => `package/native/${target}/${executable}`),
   ];
