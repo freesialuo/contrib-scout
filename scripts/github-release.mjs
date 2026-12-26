@@ -116,15 +116,15 @@ function latestReleaseTag() {
   }
 }
 
-async function publish(tag, release, directory) {
-  const { prerelease } = release;
+async function publish(tag, version, directory) {
+  const { prerelease } = version;
   const local = await localAssets(tag, directory);
   const releases = await remoteReleases(tag);
   const plan = planRelease({ tag, releases, local });
   if (plan.action !== 'none') throw new Error(`GitHub Release ${tag} must hold the tested assets before publishing`);
 
   if (plan.draft) {
-    const latest = makeLatest(release, latestReleaseTag());
+    const latest = makeLatest(version, latestReleaseTag());
     console.log(`Publishing ${tag} with --latest=${latest}.`);
     gh(['release', 'edit', tag, '--tag', tag, '--verify-tag', '--draft=false', `--prerelease=${prerelease}`, `--latest=${latest}`], { stdio: 'inherit' });
   }
@@ -134,15 +134,15 @@ async function publish(tag, release, directory) {
 }
 
 const [operation, tag, ...paths] = process.argv.slice(2);
-const release = parseRelease(tag, manifest.version);
-const { prerelease } = release;
+const version = parseRelease(tag, manifest.version);
+const { prerelease } = version;
 
 if (operation === 'assets' && paths.length === 3) {
   await buildAssets(tag, ...paths.map(path => resolve(path)));
 } else if (operation === 'draft' && paths.length === 1) {
   await draft(tag, prerelease, resolve(paths[0]));
 } else if (operation === 'publish' && paths.length === 1) {
-  await publish(tag, release, resolve(paths[0]));
+  await publish(tag, version, resolve(paths[0]));
 } else {
   throw new Error('Usage: node scripts/github-release.mjs assets TAG BINARIES_DIR NPM_TARBALL OUT_DIR | draft TAG ASSETS_DIR | publish TAG ASSETS_DIR');
 }
