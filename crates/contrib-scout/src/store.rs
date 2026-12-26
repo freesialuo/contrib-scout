@@ -466,7 +466,7 @@ fn query_marks(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Res
             },
             status: status.parse()?,
             note,
-            tags: serde_json::from_str(&tags).unwrap_or_default(),
+            tags: stored_tags(&tags),
             agent,
             marked_at: from_unix(at),
             seen_at: seen.map(from_unix),
@@ -527,6 +527,20 @@ fn fnv1a(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     })
+}
+
+/// Tags as they are written now. Marks written before tags were lowercased
+/// by Unicode rules kept capitals outside ASCII (`École:x`); read them the
+/// way a filter or a new mark spells them, so they are still found.
+fn stored_tags(json: &str) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    for tag in serde_json::from_str::<Vec<String>>(json).unwrap_or_default() {
+        let tag = tag.to_lowercase();
+        if !tags.contains(&tag) {
+            tags.push(tag);
+        }
+    }
+    tags
 }
 
 #[cfg(test)]
@@ -606,6 +620,26 @@ mod tests {
             .fetch("k", Duration::from_secs(60), false, || unreachable!())
             .unwrap();
         assert_eq!(again.value, json!(1));
+    }
+
+    #[test]
+    fn older_tags_read_as_they_are_written_now() {
+        let (mut store, _) = temp_store("legacy-tags");
+        let repo: Target = "a/b".parse().unwrap();
+        // As an older version stored them: only ASCII was lowercased.
+        store
+            .set_marks(
+                std::slice::from_ref(&repo),
+                Status::Info,
+                "note",
+                &["École:x".into(), "école:x".into(), "ai:banned".into()],
+                "x",
+                false,
+            )
+            .unwrap();
+        let expected = vec!["école:x".to_owned(), "ai:banned".to_owned()];
+        assert_eq!(store.mark(&repo).unwrap().unwrap().tags, expected);
+        assert_eq!(store.marks(None).unwrap()[0].tags, expected);
     }
 
     #[test]

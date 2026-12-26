@@ -1060,6 +1060,16 @@ fn marked_issue_notes_are_clipped_on_a_char_boundary() {
 #[test]
 fn policy_text_shows_what_the_json_knows() {
     let mut store = store("policy-text");
+    store
+        .set_marks(
+            &["o/r".parse().unwrap()],
+            Status::Info,
+            "old\x1bnote",
+            &[],
+            "old\tagent",
+            false,
+        )
+        .unwrap();
     let api = FakeApi::default();
     let mut listing = readme_listing();
     listing["data"]["repository"]["isArchived"] = json!(true);
@@ -1089,6 +1099,8 @@ fn policy_text_shows_what_the_json_knows() {
         "{text}"
     );
     assert!(text.contains("==> o/r/CONTRIBUTING.md <== (truncated)\n"));
+    assert!(text.contains("by old�agent [] old�note"));
+    assert!(!text.contains('\x1b'));
     // The headings that were not returned are still named, so a rule under
     // a heading the matcher does not know is not invisible.
     assert!(
