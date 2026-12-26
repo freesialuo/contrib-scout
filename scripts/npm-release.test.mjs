@@ -1,3 +1,4 @@
+import { resolveTarget } from '../npm/bin/contrib-scout.cjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
@@ -6,10 +7,16 @@ import { assertNotDiverged, parseRelease, publishOnce } from './npm-release-deci
 test('limits npm installs to the operating systems and CPUs that have bundled binaries', () => {
   const read = file => JSON.parse(readFileSync(new URL(`../npm/${file}`, import.meta.url), 'utf8'));
   const manifest = read('package.json');
-  const targets = Object.keys(read('targets.json')).map(target => target.split('-'));
+  const targets = read('targets.json');
+  for (const os of manifest.os) {
+    for (const cpu of manifest.cpu) {
+      assert.ok(targets[resolveTarget(os, cpu)], `no bundled binary for ${os}-${cpu}`);
+    }
+  }
+  const nativeTargets = Object.keys(targets).map(target => target.split('-'));
   const unique = values => [...new Set(values)].sort();
-  assert.deepEqual(unique(manifest.os), unique(targets.map(([os]) => os)));
-  assert.deepEqual(unique(manifest.cpu), unique(targets.map(([, cpu]) => cpu)));
+  assert.deepEqual(unique(manifest.os), unique(nativeTargets.map(([os]) => os)));
+  assert.deepEqual(unique(manifest.cpu), unique(nativeTargets.map(([, cpu]) => cpu)));
 });
 
 test('rejects malformed tags, leading zeroes, and build metadata', () => {
