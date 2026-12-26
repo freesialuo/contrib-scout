@@ -87,7 +87,7 @@ pub(crate) fn read(api: &dyn Api, repo: &Repo, number: u64) -> Result<Value> {
     }
     entries.sort_by(|a, b| a["created_at"].as_str().cmp(&b["created_at"].as_str()));
     Ok(json!({
-        "state":state, "complete":!truncated && interval_known, "truncated":truncated,
+        "state":state, "partial":!interval_known, "complete":!truncated && interval_known, "truncated":truncated,
         "closure":closure(&entries, state == "CLOSED" && interval_known, reopened_at), "entries":entries
     }))
 }
@@ -437,6 +437,7 @@ mod tests {
             assert_eq!(result["closure"]["status"], "discussion_only");
             assert_eq!(result["complete"], false);
             assert_eq!(result["truncated"], truncated);
+            assert_eq!(result["partial"], true);
         }
     }
 
@@ -486,6 +487,7 @@ mod tests {
             page["pageInfo"]["hasPreviousPage"] = json!(true);
             let result = run(&api).unwrap();
             assert_eq!(result["truncated"], true);
+            assert_eq!(result["partial"], field == "timelineItems");
             assert_eq!(result["complete"], false);
         }
         for field in ["url", "createdAt", "authorAssociation"] {

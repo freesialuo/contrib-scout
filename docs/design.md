@@ -37,12 +37,12 @@ issue 列表里的 `last_human_comment` / `maintainer_replied` 忽略 bot 评论
 
 ## 可追溯的补充信息
 
-基础列表与详情仍使用原来的键、有效期和单飞锁。先分组、应用用户的 `--limit`，再为输出行补充计数。详情同样只在输出副本上附加证据。补充查询各自按键单飞，只有 `complete: true` 且 `truncated: false` 才写入，部分结果只供本次查看，刷新失败不会覆盖旧的完整副本。基础 `meta` 只描述基础读取。补充查询不参与 `seen_at`、排序、过滤、认领或打标记。旧版详情缓存如果缺少评论链接，原评论仍可读，意见覆盖标成不完整，刷新或到期后再取链接。新取回的评论缺少必要的身份、时间、正文或链接时，标记 `comment_evidence_incomplete`，仍返回本次详情但不替换缓存。
+基础列表与详情仍使用原来的键、有效期和单飞锁。先分组、应用用户的 `--limit`，再为输出行补充计数。详情同样只在输出副本上附加证据。补充查询各自按键单飞，`partial: false` 的结果会写入缓存，即使达到采样上限，也保留原有的 `truncated` 和覆盖范围。GraphQL 错误、缺失字段、状态冲突或无法确定的关闭区间会使结果无法缓存，刷新时仍保留先前的有效副本。旧缓存没有 `partial` 字段时，沿用 `complete: true` 且 `truncated: false` 的条件。基础 `meta` 只描述基础读取。补充查询不参与 `seen_at`、排序、过滤、认领或打标记。旧版详情缓存如果缺少评论链接，原评论仍可读，意见覆盖标成不完整，刷新或到期后再取链接。新取回的评论缺少必要的身份、时间、正文或链接时，标记 `comment_evidence_incomplete`，仍返回本次详情但不替换缓存。
 
 - **历史 PR**。按 `closed_unmerged_prs`、`merged_prs` 的原顺序最多查 5 个，跨 issue 复用 `pr-history:owner/repo#n`（10 分钟）。每个 PR 取最近 50 条已提交审查、100 条讨论、20 个审查线程各最近 10 条行内评论、10 次关闭或重开事件。保留原文、链接、时间、作者、GitHub 身份和机器人标记。关闭事件只有操作人，不推测其身份。超限、读取失败和目标缺失分别标 `history.unavailable` 为 `limit`、`read_failed` 和 `missing_target`，状态与基础快照不一致时标 `state_changed`。
 - **关闭缘由**。`history.closure.status` 的 `stated` 只采信最后关闭者本人在最近一次重开之后（未重开则从头算）明确说明原因的部分中英文句式。沿 `evidence_urls` 查看原文。只有其他人工讨论时标 `discussion_only`，没有可用说明时标 `unknown`。实机验证不足、要求修改、关闭未合并均不能单独证明需求遭到否定。
 - **意见**。`maintainer_opinions.entries` 收录 issue 评论和同仓库历史 PR 中带来源的维护者发言，使用 OWNER、MEMBER、COLLABORATOR 排除机器人后作为身份依据。保留不同人及同一人先后的原话。仅对少量直接表态的中英文开头标 `support` 或 `opposition`，其他保留为 `discussion`。区分 `request`、`implementation`、`unknown`。PR 中的批准只支持该实现，要求修改本身只表示讨论。一个 PR 可以涉及多个 issue，不能把 PR 里的泛称归给某一个需求。不汇总成结论。
-- **近期活动**。`maintainers:owner/repo`（30 分钟）取最近更新的 30 个 PR，各看最近 10 条审查和前 20 个文件。按创建或提交时间筛选 `since` 到 `until` 的 30 天，`coverage` 列出看不到和截断的部分。活动中的 `inferred_paths` 只表示相关 PR 涉及的路径。按 `.github/CODEOWNERS`、根目录、`docs/` 次序保留首份文件原文（最多 20,000 字符）及链接，不推断团队成员、规则有效性或某人负责的模块。
+- **近期活动**。`maintainers:owner/repo`（30 分钟）取最近更新的 30 个 PR，各看最近 10 条审查和前 20 个文件。按创建或提交时间筛选 `since` 到 `until` 的 30 天，`coverage` 列出看不到和截断的部分。如果第 30 个 PR 的最后更新时间早于 `since`，后续 PR 也都在观察期之前。活动中的 `inferred_paths` 只表示相关 PR 涉及的路径。按 `.github/CODEOWNERS`、根目录、`docs/` 次序保留首份文件原文（最多 20,000 字符）及链接，不推断团队成员、规则有效性或某人负责的模块。
 - **列表计数**。按未标记、变更、已标记的输出顺序取前 100 条，每批最多 25 条，按仓库和批内排序后的编号集合缓存 30 分钟（`pr-counts:`）。每条取前 10 条明确关联、最近 10 条交叉引用。只计算明确关联或当前标题、正文确有链接的 CLOSED PR，按小写仓库名和 PR 编号去重。状态冲突的记录不计入。三组都显示 `closed_unmerged_prs_count`，`closed_unmerged_prs_count_complete` 为 false 时正数是下界，null 表示未知。`closed_unmerged_prs_count_truncated` 表示关联窗口或批次预算用尽。计数和详情的时间、窗口可能不同。
 
 ## 标记

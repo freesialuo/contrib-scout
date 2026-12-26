@@ -20,11 +20,18 @@ impl App<'_> {
             key,
             ttl,
             self.refresh,
-            |v| v["complete"] == true && v["truncated"] == false,
+            |v| match v.get("partial") {
+                Some(partial) => partial.as_bool() == Some(false),
+                None => v["complete"] == true && v["truncated"] == false, // Legacy cache row.
+            },
             read,
         )?;
         let info = meta(&fetched);
         let mut value = fetched.value;
+        // A validated legacy hit is complete under the old, stricter rule.
+        if value.get("partial").is_none() {
+            value["partial"] = json!(false);
+        }
         value["meta"] = info;
         Ok(value)
     }
