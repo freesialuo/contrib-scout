@@ -75,8 +75,12 @@ fn event(
         .parse::<DateTime<Utc>>()?;
     let url = field(item, "url").context("missing activity link")?;
     let association = field(item, "authorAssociation").context("missing association")?;
-    let author = field(&item["author"], "login").context("unknown author")?;
-    let actor = field(&item["author"], "__typename").context("missing actor type")?;
+    let author = item.get("author").context("missing author")?;
+    if author.is_null() {
+        return Ok(None);
+    }
+    let actor = field(author, "__typename").context("missing actor type")?;
+    let author = field(author, "login").context("unknown author")?;
     if !window.contains(&at) || !is_maintainer(item) || is_bot(item) || actor != "User" {
         return Ok(None);
     }
@@ -310,11 +314,33 @@ mod tests {
         let mut data = sample(vec![review("b", "MEMBER", NOW)]);
         let pr = &mut data["data"]["repository"]["pullRequests"]["nodes"][0];
         pr["files"] = Value::Null;
-        pr["author"] = Value::Null;
+        let out = run(data).unwrap();
+        assert_eq!(out["activity"].as_array().unwrap().len(), 2);
+        assert_eq!(out["activity"][0]["inferred_paths"], Value::Null);
+        assert_eq!(out["coverage"]["unavailable"], json!(["files"]));
+        assert_eq!(out["complete"], false);
+    }
+
+    #[test]
+    fn deleted_authors_are_skipped_without_losing_coverage() {
+        let mut deleted_review = review("former", "MEMBER", NOW);
+        deleted_review["author"] = Value::Null;
+        let mut data = sample(vec![deleted_review, review("b", "MEMBER", NOW)]);
+        data["data"]["repository"]["pullRequests"]["nodes"][0]["author"] = Value::Null;
         let out = run(data).unwrap();
         assert_eq!(out["activity"].as_array().unwrap().len(), 1);
-        assert_eq!(out["activity"][0]["inferred_paths"], Value::Null);
-        assert_eq!(out["coverage"]["unavailable"], json!(["activity", "files"]));
+        assert_eq!(out["activity"][0]["author"], "b");
+        assert_eq!(out["coverage"]["unavailable"], json!([]));
+        assert_eq!(out["complete"], true);
+    }
+
+    #[test]
+    fn missing_author_marks_activity_unavailable() {
+        let mut data = sample(vec![]);
+        let pr = &mut data["data"]["repository"]["pullRequests"]["nodes"][0];
+        pr.as_object_mut().unwrap().remove("author");
+        let out = run(data).unwrap();
+        assert_eq!(out["coverage"]["unavailable"], json!(["activity"]));
         assert_eq!(out["complete"], false);
     }
 
