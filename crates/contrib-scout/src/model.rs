@@ -196,9 +196,9 @@ impl FromStr for Status {
 /// A free-form tag: lowercase, no spaces, at most 48 characters, e.g.
 /// `ai:banned`, `ai:human-review-required`, `issue:assigned`.
 pub fn normalize_tag(tag: &str) -> Result<String> {
-    let tag = tag.trim().to_ascii_lowercase();
+    let tag = tag.trim().to_lowercase();
     if tag.is_empty()
-        || tag.len() > 48
+        || tag.chars().count() > 48
         || tag
             .chars()
             .any(|c| c.is_whitespace() || c.is_control() || c == ',')
@@ -250,6 +250,9 @@ mod tests {
         assert!(Status::Skip.hides() && Status::Wip.hides());
         assert!(!Status::Info.hides() && !Status::Shortlist.hides());
         assert_eq!(normalize_tag(" AI:Banned ").unwrap(), "ai:banned");
+        assert_eq!(normalize_tag("ÉCOLE:x").unwrap(), "école:x");
+        assert_eq!(normalize_tag(&"é".repeat(48)).unwrap(), "é".repeat(48));
+        assert!(normalize_tag(&"é".repeat(49)).is_err());
         assert!(
             normalize_tag("a b").is_err()
                 && normalize_tag("").is_err()

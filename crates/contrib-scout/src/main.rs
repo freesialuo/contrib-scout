@@ -401,6 +401,13 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
+fn one_line<'a>(flag: &str, value: &'a str) -> Result<&'a str> {
+    if value.chars().any(char::is_control) {
+        bail!("{flag} must be one line without control characters");
+    }
+    Ok(value.trim())
+}
+
 /// Each target once, in the order given (`O/R` and its URL are one target).
 fn unique(mut targets: Vec<Target>) -> Vec<Target> {
     let mut seen = std::collections::HashSet::new();
@@ -415,7 +422,6 @@ fn meta(fetched: &store::Fetched) -> Value {
 impl App<'_> {
     /// `agent` is the caller's name, empty when none was given.
     fn dispatch(self, command: Command, agent: &str) -> Result<Value> {
-        let agent = agent.trim();
         match command {
             Command::Search {
                 what: SearchKind::Repos(args),
@@ -433,16 +439,11 @@ impl App<'_> {
                 note,
                 tags,
             } => {
+                let agent = one_line("--agent", agent)?;
                 if agent.is_empty() {
                     bail!("set CONTRIB_SCOUT_AGENT (or --agent) before marking: claims and marks are told apart by agent name");
                 }
-                if agent.contains(['\n', '\r']) {
-                    bail!("--agent must be one line");
-                }
-                let note = note.trim();
-                if note.contains(['\n', '\r']) {
-                    bail!("--note must be one line");
-                }
+                let note = one_line("--note", &note)?;
                 if matches!(status, Status::Skip | Status::Info) && note.is_empty() {
                     bail!("--note is required for {}: say what you found, so others need not reread it", status.as_str());
                 }
@@ -477,7 +478,7 @@ impl App<'_> {
                 Ok(out)
             }
             Command::Unmark { targets } => {
-                let outcome = self.store.unmark(&unique(targets), agent)?;
+                let outcome = self.store.unmark(&unique(targets), agent.trim())?;
                 let unmarked: Vec<&str> =
                     outcome.removed.iter().map(|m| m.target.as_str()).collect();
                 Ok(json!({
@@ -718,9 +719,9 @@ impl App<'_> {
                 out += &format!(
                     "mark: {}{expired} by {} [{}] {}\n",
                     mark.status.as_str(),
-                    mark.agent,
+                    mark.agent.replace(char::is_control, "�"),
                     mark.tags.join(", "),
-                    mark.note
+                    mark.note.replace(char::is_control, "�")
                 );
             }
             out += &format!(

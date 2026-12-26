@@ -11,7 +11,7 @@ pub(crate) fn read(api: &dyn Api, repo: &Repo, numbers: &[u64]) -> Result<Value>
         bail!("too many issues for a PR count batch");
     }
     if numbers.is_empty() {
-        return Ok(json!({"complete": true, "truncated": false, "counts": {}}));
+        return Ok(json!({"partial": false, "complete": true, "truncated": false, "counts": {}}));
     }
     let aliases: String = numbers
         .iter()
@@ -41,26 +41,31 @@ pub(crate) fn read(api: &dyn Api, repo: &Repo, numbers: &[u64]) -> Result<Value>
     let vars = json!({"owner": repo.owner, "name": repo.name});
     let (data, errors) = api.graphql(&query, &vars)?;
     let mut counts = json!({});
-    let mut complete = true;
+    let mut partial = false;
     let mut truncated = false;
     for (index, number) in numbers.iter().enumerate() {
         let issue = &data["repository"][format!("i{index}")];
         // Api preserves only the first path component ("repository"), so
         // a partial GraphQL answer cannot certify any individual zero.
-        let entry = count(issue, *number, errors.is_empty());
-        complete &= entry["complete"] == true;
+        let (entry, row_partial) = count(issue, *number, !errors.is_empty());
+        partial |= row_partial;
         truncated |= entry["truncated"] == true;
         counts[number.to_string()] = entry;
     }
-    Ok(json!({"complete": complete, "truncated": truncated, "counts": counts}))
+    Ok(
+        json!({"partial": partial, "complete": !partial && !truncated, "truncated": truncated, "counts": counts}),
+    )
 }
 
-fn count(issue: &Value, number: u64, mut complete: bool) -> Value {
+fn count(issue: &Value, number: u64, mut partial: bool) -> (Value, bool) {
     if issue["number"].as_u64() != Some(number) {
-        return json!({"count": null, "complete": false, "truncated": false});
+        return (
+            json!({"count": null, "complete": false, "truncated": false}),
+            true,
+        );
     }
     let url = issue["url"].as_str().unwrap_or_default();
-    complete &= !url.is_empty();
+    partial |= url.is_empty();
     let mut attempts = HashSet::new();
     let mut open_or_merged = HashSet::new();
     let mut truncated = false;
@@ -71,10 +76,10 @@ fn count(issue: &Value, number: u64, mut complete: bool) -> Value {
         let connection = &issue[field];
         match connection["pageInfo"][page].as_bool() {
             Some(more) => truncated |= more,
-            None => complete = false,
+            None => partial = true,
         }
         let Some(nodes) = connection["nodes"].as_array() else {
-            complete = false;
+            partial = true;
             continue;
         };
         for node in nodes {
@@ -85,17 +90,17 @@ fn count(issue: &Value, number: u64, mut complete: bool) -> Value {
                     Some("Issue") => continue,
                     Some("PullRequest") => &node["source"],
                     _ => {
-                        complete = false;
+                        partial = true;
                         continue;
                     }
                 }
             };
             let Some((repo, number, state)) = pr_identity(pr) else {
-                complete = false;
+                partial = true;
                 continue;
             };
             if !explicit {
-                complete &= pr["bodyHTML"].is_string() && pr["titleHTML"].is_string();
+                partial |= !pr["bodyHTML"].is_string() || !pr["titleHTML"].is_string();
             }
             if state != "CLOSED" {
                 open_or_merged.insert((repo, number));
@@ -109,9 +114,13 @@ fn count(issue: &Value, number: u64, mut complete: bool) -> Value {
     }
     // Repeated reads in one response may disagree during a state change.
     let confirmed = attempts.difference(&open_or_merged).count();
-    complete &= !truncated && confirmed == attempts.len();
+    partial |= confirmed != attempts.len();
+    let complete = !partial && !truncated;
     let count = (complete || confirmed > 0).then_some(confirmed);
-    json!({"count": count, "complete": complete, "truncated": truncated})
+    (
+        json!({"count": count, "complete": complete, "truncated": truncated}),
+        partial,
+    )
 }
 
 fn pr_identity(pr: &Value) -> Option<(Repo, u64, &str)> {
@@ -242,6 +251,7 @@ mod tests {
         late["mentions"]["pageInfo"]["hasPreviousPage"] = json!(true);
         let api = fake(vec![early, late, issue(3, vec![], vec![])]);
         let result = read(&api, &repo(), &[1, 2, 3]).unwrap();
+        assert_eq!(result["partial"], false);
         assert_eq!(result["truncated"], true);
         assert_eq!(result["complete"], false);
         assert_eq!(
@@ -273,6 +283,7 @@ mod tests {
             issue(7, vec![], vec![Value::Null]),
         ]);
         let result = read(&api, &repo(), &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        assert_eq!(result["partial"], true);
         assert_eq!(result["complete"], false);
         for number in 1..=8 {
             assert_eq!(
@@ -287,6 +298,7 @@ mod tests {
         let mut api = fake(vec![issue(1, vec![pr(2, "CLOSED")], vec![])]);
         api.response["errors"] = json!([{"message":"incomplete", "path":["repository","i0"]}]);
         let result = read(&api, &repo(), &[1]).unwrap();
+        assert_eq!(result["partial"], true);
         assert_eq!(result["complete"], false);
         assert_eq!(result["counts"]["1"]["complete"], false);
         assert_eq!(result["counts"]["1"]["count"], 1);
@@ -301,6 +313,7 @@ mod tests {
         );
         let api = fake(vec![issue(42, vec![pr(1, "MERGED")], vec![conflict])]);
         let result = read(&api, &repo(), &[42]).unwrap();
+        assert_eq!(result["partial"], true);
         assert_eq!(
             result["counts"]["42"],
             json!({"count":null, "complete":false, "truncated":false})
