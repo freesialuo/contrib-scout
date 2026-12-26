@@ -1438,6 +1438,9 @@ fn prefixed_headings(lines: &[&str], format: ReadmeFormat) -> Vec<Heading> {
     } else {
         ('*', usize::MAX)
     };
+    let all = lines;
+    // The line the last heading ended on.
+    let mut heading_end: Option<usize> = None;
     let mut lines = lines.iter().copied().enumerate().peekable();
     while let Some((line, raw)) = lines.next() {
         let text = raw.trim_end();
@@ -1460,24 +1463,48 @@ fn prefixed_headings(lines: &[&str], format: ReadmeFormat) -> Vec<Heading> {
         if block.is_some() {
             continue;
         }
+        // AsciiDoc also takes Markdown's `## Title`.
+        let mark = if format == ReadmeFormat::AsciiDoc && text.starts_with('#') {
+            '#'
+        } else {
+            mark
+        };
         let rest = text.trim_start_matches(mark);
         let level = text.len() - rest.len();
+        // A two-line title starts a block. Below a paragraph or a list
+        // item, a line of `----` that is repeated further down opens a
+        // listing instead, and the line above it is not a title.
+        let starts_block = line.checked_sub(1).is_none_or(|above| {
+            all[above].trim().is_empty()
+                || all[above].starts_with('[')
+                || heading_end == Some(above)
+        });
+        let opens_block = || {
+            all.get(line + 1).is_some_and(|next| {
+                let next = next.trim_end();
+                all[line + 2..].iter().any(|later| later.trim_end() == next)
+            })
+        };
         if (1..=max_level).contains(&level) && rest.starts_with(' ') {
             found.push(Heading {
                 line,
                 level,
                 text: rest.trim().to_owned(),
             });
+            heading_end = Some(line);
         } else if format == ReadmeFormat::AsciiDoc {
+            // Only a line that could be a title is worth the look ahead.
             if let Some(level) = lines
                 .peek()
                 .and_then(|(_, next)| asciidoc_underlined_level(text, next))
+                .filter(|_| starts_block || !opens_block())
             {
                 found.push(Heading {
                     line,
                     level,
                     text: text.to_owned(),
                 });
+                heading_end = Some(line + 1);
                 lines.next();
             }
         }
@@ -3924,6 +3951,20 @@ mod tests {
                 "README.adoc",
                 "= Project",
                 "== AI policy\n////\n== Hidden\n////\n.Demo\n----\n== Code\n----\nNo AI PRs.",
+                "== License",
+            ),
+            // The line above a listing is as long as its delimiter: not a title.
+            (
+                "README.adoc",
+                "= Project",
+                "== AI policy\nTo build it\nrun:\n----\nmake\n----\n* foo\n----\nx\n----\nNo AI PRs.",
+                "== License",
+            ),
+            // Markdown-style headings are AsciiDoc too.
+            (
+                "README.adoc",
+                "# Project",
+                "## AI policy\nNo AI PRs.",
                 "== License",
             ),
             (
