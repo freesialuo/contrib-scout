@@ -62,13 +62,36 @@ jobs:
           "RUST_TOOLCHAIN=$toolchain" >> $env:GITHUB_ENV
       # Tests run against a fake GitHub API; nothing here reaches the network.
       - name: Run fixture-based tests
+        if: ${{ !inputs.release }}
         run: cargo "+$env:RUST_TOOLCHAIN" test --locked --workspace
+      - name: Run fixture-based tests against the optimized binary
+        if: ${{ inputs.release }}
+        run: cargo "+$env:RUST_TOOLCHAIN" test --locked --workspace --release
       - name: Build binary
         if: ${{ !inputs.release }}
         run: cargo "+$env:RUST_TOOLCHAIN" build --locked -p contrib-scout --bin contrib-scout
       - name: Build optimized binary
         if: ${{ inputs.release }}
         run: cargo "+$env:RUST_TOOLCHAIN" build --locked --release -p contrib-scout --bin contrib-scout
+      # The packers copy and hash the binaries. One host build can exercise every archive layout.
+      - name: Verify all-target release packaging offline
+        if: ${{ !inputs.release && matrix.target == 'linux-x64' }}
+        shell: bash
+        run: |
+          work=$(mktemp -d "$RUNNER_TEMP/pack-check.XXXXXX")
+          strip -o "$work/fixture" target/debug/contrib-scout
+          jq -r 'to_entries[] | [.key, .value] | @tsv' npm/targets.json |
+            while IFS=$'\t' read -r target executable; do
+              install -D "$work/fixture" "$work/binaries/binary-$target/$executable"
+            done
+          # Fixture for the generated notices that accompany the native binaries.
+          echo 'Fixture third-party notice' > target/THIRD-PARTY-LICENSES.txt
+          tag="v$(node -p "require('./npm/package.json').version")"
+          node scripts/stage-npm.mjs "$work/stage" "$work/binaries"
+          tarball=$(npm pack "$work/stage" --offline --ignore-scripts --silent --pack-destination "$work")
+          node scripts/npm-release.mjs verify "$tag" "$work/$tarball"
+          node scripts/github-release.mjs assets "$tag" "$work/binaries" "$work/$tarball" "$work/assets"
+          (cd "$work/assets" && sha256sum --check --strict SHA256SUMS)
       - name: Stage native npm smoke package
         env:
           PROFILE: ${{ inputs.release && 'release' || 'debug' }}
