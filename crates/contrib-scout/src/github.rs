@@ -1492,10 +1492,12 @@ fn prefixed_headings(lines: &[&str], format: ReadmeFormat) -> Vec<Heading> {
                 text: rest.trim().to_owned(),
             });
             heading_end = Some(line);
-        } else if format == ReadmeFormat::AsciiDoc && (starts_block || !opens_block()) {
+        } else if format == ReadmeFormat::AsciiDoc {
+            // Only a line that could be a title is worth the look ahead.
             if let Some(level) = lines
                 .peek()
                 .and_then(|(_, next)| asciidoc_underlined_level(text, next))
+                .filter(|_| starts_block || !opens_block())
             {
                 found.push(Heading {
                     line,
