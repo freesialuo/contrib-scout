@@ -1724,28 +1724,97 @@ fn percent_encode(path: &str) -> String {
     out
 }
 
-/// The path of a `https://github.com/{repo}/blob|tree/{ref}/{path}` URL.
-pub fn own_path(url: &str, repo: &Repo) -> Option<String> {
-    let mut parts = url.split_once("://")?.1.splitn(6, '/');
-    let host = parts.next()?;
-    let (owner, name, kind, _ref, path) = (
+/// The ref and path of a file URL, still URL-encoded. The listing disambiguates
+/// slashes in a branch name from slashes in the path.
+fn url_tail<'a>(url: &'a str, repo: &Repo) -> Option<&'a str> {
+    let (_, rest) = url.split_once("://")?;
+    let mut parts = rest.split(['?', '#']).next()?.splitn(5, '/');
+    let (host, owner, name, kind, tail) = (
         parts.next()?,
         parts.next()?,
         parts.next()?,
         parts.next()?,
         parts.next()?,
     );
-    let path = normalize(&percent_decode(
-        path.split(['#', '?']).next().unwrap_or_default(),
-    ));
+    let (git_ref, path) = tail.split_once('/')?;
     (matches!(
         host.to_ascii_lowercase().as_str(),
         "github.com" | "www.github.com"
     ) && owner.eq_ignore_ascii_case(&repo.owner)
         && name.eq_ignore_ascii_case(&repo.name)
         && matches!(kind, "blob" | "tree")
-        && !path.is_empty())
-    .then_some(path)
+        && !git_ref.is_empty()
+        && !path.trim_matches('/').is_empty())
+    .then_some(tail)
+}
+
+/// Prefer a split supported by the HEAD listing. For an explicit URL outside
+/// the listing, retain the default branch when it matches, or the first split.
+fn own_path(tail: &str, known: &HashSet<String>, default_branch: Option<&str>) -> (String, String) {
+    let (first_ref, rest) = tail.split_once('/').expect("validated ref/path URL");
+    let git_ref = percent_decode(first_ref);
+    let path = normalize(&percent_decode(rest));
+    if git_ref == "HEAD"
+        || (git_ref.len() == 40 && git_ref.bytes().all(|c| c.is_ascii_hexdigit()))
+        || default_branch == Some(&git_ref)
+        || known.contains(&path)
+    {
+        return (git_ref, path);
+    }
+
+    let decoded = percent_decode(tail);
+    if let Some(branch) = default_branch {
+        if let Some(rest) = decoded
+            .strip_prefix(branch)
+            .and_then(|p| p.strip_prefix('/'))
+        {
+            return (branch.to_owned(), normalize(rest));
+        }
+    }
+
+    // The longest listed suffix corresponds to the first viable ref/path split.
+    let matched = known
+        .iter()
+        .filter_map(|candidate| {
+            let prefix = decoded
+                .strip_suffix(candidate.as_str())?
+                .strip_suffix('/')?;
+            Some((prefix, candidate))
+        })
+        .max_by_key(|(_, candidate)| candidate.len());
+    match matched {
+        Some((prefix, candidate)) => (prefix.to_owned(), candidate.clone()),
+        None => (git_ref, path),
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+pub enum PolicyPath {
+    Path(String),
+    Url {
+        original: String,
+        #[serde(skip)]
+        tail: String,
+    },
+}
+
+impl PolicyPath {
+    pub fn parse(path: &str, repo: &Repo) -> Result<Self> {
+        let lower = path.to_ascii_lowercase();
+        if !lower.starts_with("https://") && !lower.starts_with("http://") {
+            return Ok(Self::Path(clean_path(path)));
+        }
+        let Some(tail) = url_tail(path, repo) else {
+            bail!("--path reads files of {repo}; {path} is not one of them: open it yourself");
+        };
+        if let Some(path) = tail.strip_prefix("HEAD/") {
+            return Ok(Self::Path(normalize(&percent_decode(path))));
+        }
+        Ok(Self::Url {
+            original: path.to_owned(),
+            tail: tail.to_owned(),
+        })
+    }
 }
 
 /// A raw target found in the file at `path`: external URLs as they are,
@@ -1759,6 +1828,7 @@ fn classify(
     path: &str,
     repo: &Repo,
     known: &HashSet<String>,
+    default_branch: Option<&str>,
 ) -> Option<Link> {
     let raw = raw.trim();
     let raw = (raw.strip_prefix('<').and_then(|r| r.strip_suffix('>'))).unwrap_or(raw);
@@ -1768,8 +1838,13 @@ fn classify(
     }
     let lower = raw.to_ascii_lowercase();
     if lower.starts_with("https://") || lower.starts_with("http://") {
-        if let Some(path) = own_path(raw, repo) {
-            return Some(Link::Repo(path));
+        if let Some(tail) = url_tail(raw, repo) {
+            let (_, path) = own_path(tail, known, default_branch);
+            return Some(if known.contains(&path) {
+                Link::Repo(path)
+            } else {
+                Link::Web(raw.to_owned())
+            });
         }
         let page = lower.split("://").nth(1)?;
         let front = format!("github.com/{}", repo.key());
@@ -1975,7 +2050,7 @@ fn read_objects<'a>(
 /// contribution / AI sections, and any `extra` repository paths. One request
 /// lists the directories, one more the folders looked into (when there are
 /// any), one reads the files.
-pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Value> {
+pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[PolicyPath]) -> Result<Value> {
     let tree = |alias: &str, dir: &str| {
         format!(
             "{alias}: object(expression: {}) {{ ... on Tree {{ entries {{ name type mode }} }} }}",
@@ -1996,7 +2071,7 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
     };
     let query = format!(
         "query($owner: String!, $name: String!) {{
-          repository(owner: $owner, name: $name) {{ nameWithOwner description isArchived pushedAt hasIssuesEnabled hasPullRequestsEnabled pullRequestCreationPolicy isFork parent {{ nameWithOwner }} {trees} }}
+          repository(owner: $owner, name: $name) {{ nameWithOwner description isArchived pushedAt hasIssuesEnabled hasPullRequestsEnabled pullRequestCreationPolicy defaultBranchRef {{ name }} isFork parent {{ nameWithOwner }} {trees} }}
           {org}
         }}"
     );
@@ -2038,6 +2113,21 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
         listing = list(&data);
     }
 
+    let listed_dirs: HashSet<&str> = POLICY_DIRS
+        .iter()
+        .map(|(_, dir)| *dir)
+        .chain(
+            listing
+                .folders
+                .iter()
+                .filter(|(pointer, org, _)| {
+                    !org && data
+                        .pointer(pointer)
+                        .is_some_and(|entry| entry["object"]["entries"].is_array())
+                })
+                .map(|(_, _, path)| path.as_str()),
+        )
+        .collect();
     let Listing {
         mut wanted,
         readme: readme_path,
@@ -2048,7 +2138,20 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
         ..
     } = listing;
     let mut extras: Vec<String> = Vec::new();
-    for path in extra.iter().map(|p| normalize(p.trim())) {
+    let default_branch = data["repository"]["defaultBranchRef"]["name"].as_str();
+    let mut origins: HashMap<String, Vec<(&str, String)>> = HashMap::new();
+    for request in extra {
+        let path = match request {
+            PolicyPath::Path(path) => path.clone(),
+            PolicyPath::Url { original, tail } => {
+                let (git_ref, path) = own_path(tail, &known, default_branch);
+                origins
+                    .entry(path.clone())
+                    .or_default()
+                    .push((original, git_ref));
+                path
+            }
+        };
         if !extras.contains(&path) {
             extras.push(path);
         }
@@ -2143,14 +2246,39 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
     };
     let no_files: HashSet<String> = HashSet::new();
     if !wanted.is_empty() {
-        let paths = wanted.iter().map(|w| (w.org, w.path.as_str()));
+        // A blob has no file mode. Read the unlisted parents in the same
+        // batch so explicit paths can be recognized as symbolic links.
+        let mut parents: Vec<_> = wanted
+            .iter()
+            .filter(|w| w.extra && !known.contains(&w.path))
+            .map(|w| parent(&w.path))
+            .filter(|dir| !listed_dirs.contains(dir))
+            .collect();
+        parents.sort_unstable();
+        parents.dedup();
+        let paths = wanted
+            .iter()
+            .map(|w| (w.org, w.path.as_str()))
+            .chain(parents.iter().map(|dir| (false, *dir)));
         let blob_data = read_objects(api, repo, paths, "reading policy files")?;
         let object = |i: usize| &blob_data[format!("f{i}")]["object"];
+        let mut extra_symlinks = HashSet::new();
+        for (i, dir) in parents.iter().enumerate() {
+            for entry in entries(object(wanted.len() + i)) {
+                if entry["mode"].as_u64() == Some(SYMLINK_MODE) {
+                    if let Some(name) = entry["name"].as_str() {
+                        extra_symlinks.insert(join(dir, name));
+                    }
+                }
+            }
+        }
         // Symbolic links: their text is the target path.
         let targets: HashMap<usize, String> = wanted
             .iter()
             .enumerate()
-            .filter(|(i, w)| w.symlink && object(*i)["entries"].is_null())
+            .filter(|(i, w)| {
+                (w.symlink || extra_symlinks.contains(&w.path)) && object(*i)["entries"].is_null()
+            })
             .filter_map(|(i, w)| {
                 let target = object(i)["text"].as_str()?.trim();
                 Some((i, normalize(&join(parent(&w.path), target))))
@@ -2194,7 +2322,7 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
                 let read = wanted
                     .iter()
                     .any(|other| other.org == w.org && other.path == *target)
-                    || (!w.org && Some(target) == readme_path.as_ref());
+                    || (!only_paths && !w.org && Some(target) == readme_path.as_ref());
                 let target_shown = shown(w.org, target);
                 if !read && !not_read.contains(&target_shown) {
                     not_read.push(target_shown);
@@ -2216,7 +2344,14 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
                     }
                     let (text, truncated) = truncate(&parts.text, README_SECTION_CHARS);
                     for (raw, plain) in raw_links(&text) {
-                        found_links.extend(classify(&raw, plain, path, repo, &known));
+                        found_links.extend(classify(
+                            &raw,
+                            plain,
+                            path,
+                            repo,
+                            &known,
+                            default_branch,
+                        ));
                     }
                     files.push(json!({
                         "source": source,
@@ -2243,7 +2378,14 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
                 (repo, &known)
             };
             for (raw, plain) in raw_links(&text) {
-                match classify(&raw, plain, path, home, listed) {
+                match classify(
+                    &raw,
+                    plain,
+                    path,
+                    home,
+                    listed,
+                    if w.org { None } else { default_branch },
+                ) {
                     Some(Link::Repo(target)) if w.org => {
                         found_links.push(Link::Web(shown(true, &target)));
                     }
@@ -2265,6 +2407,33 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[String]) -> Result<Valu
                 "text": text,
             }));
         }
+    }
+
+    // Different URLs can refer to the same HEAD object. Read it once, then
+    // return each URL with the ref that the HEAD read could not honor.
+    if !origins.is_empty() {
+        let mut annotated = Vec::new();
+        for file in files {
+            let path = file["path"].as_str().unwrap_or_default();
+            if let Some(urls) = origins.get(path) {
+                for (url, git_ref) in urls {
+                    let mut entry = file.clone();
+                    entry["from_url"] = json!(url);
+                    if Some(git_ref.as_str()) != default_branch {
+                        entry["ref_ignored"] = json!(git_ref);
+                        entry["note"] = json!(if known.contains(path) {
+                            "Read at HEAD. The ref in the original URL was ignored."
+                        } else {
+                            "Read at HEAD. The URL ref was ignored. The ref/path split is unconfirmed for this unlisted path."
+                        });
+                    }
+                    annotated.push(entry);
+                }
+            } else {
+                annotated.push(file);
+            }
+        }
+        files = annotated;
     }
 
     // Repository paths before URLs, in reading order; none to a file whose
@@ -2577,19 +2746,26 @@ mod tests {
     #[test]
     fn a_pasted_url_names_the_file_it_shows() {
         let repo: Repo = "o/r".parse().unwrap();
-        let path = |url: &str| own_path(url, &repo);
+        let known = HashSet::from(["docs/AI Policy.md".to_owned()]);
+        let path = |url: &str| own_path(url_tail(url, &repo).unwrap(), &known, None);
         assert_eq!(
-            path("https://github.com/o/r/blob/main/docs/AI%20Policy.md").as_deref(),
-            Some("docs/AI Policy.md")
+            path("https://github.com/o/r/blob/main/docs/AI%20Policy.md"),
+            ("main".into(), "docs/AI Policy.md".into())
         );
         assert_eq!(
-            path("https://github.com/o/r/blob/main/docs/%E6%96%87.md#L3").as_deref(),
-            Some("docs/文.md")
+            path("https://github.com/o/r/blob/release/1.0/docs/AI%20Policy.md"),
+            ("release/1.0".into(), "docs/AI Policy.md".into())
         );
-        // An escaped `..` leaves the path no more than a written one does.
+        let sha = "a".repeat(40);
         assert_eq!(
-            path("https://github.com/o/r/blob/main/docs/%2E%2E/%2E%2E/x.md").as_deref(),
-            path("https://github.com/o/r/blob/main/docs/../../x.md").as_deref()
+            path(&format!(
+                "https://github.com/o/r/blob/{sha}/docs/%E6%96%87.md#L3"
+            )),
+            (sha, "docs/文.md".into())
+        );
+        assert_eq!(
+            path("https://github.com/o/r/blob/main/docs/%2E%2E/%2E%2E/x.md"),
+            path("https://github.com/o/r/blob/main/docs/../../x.md")
         );
         // Not an escape, not text, a control character: as written.
         for same in ["100%.md", "a%2", "a%ZZb.md", "a%FFb.md", "a%00b.md"] {
@@ -2602,7 +2778,7 @@ mod tests {
         let repo: Repo = "o/r".parse().unwrap();
         let mut out: Vec<String> = Vec::new();
         for (raw, plain) in raw_links(text) {
-            let target = match classify(&raw, plain, path, &repo, &known) {
+            let target = match classify(&raw, plain, path, &repo, &known, None) {
                 Some(Link::Repo(p) | Link::Web(p)) => p,
                 None => continue,
             };
@@ -2702,6 +2878,8 @@ mod tests {
             ),
         ];
         let known = [
+            "docs/z.md",
+            "docs/AI Policy.md",
             "SubmittingPatches",
             "docs/AGENT_POLICY.md",
             "docs/devel/llm-usage.rst",
@@ -2841,7 +3019,10 @@ mod tests {
     }
 
     fn run(api: &Fake, extra: &[&str]) -> Value {
-        let extra: Vec<String> = extra.iter().map(|p| (*p).to_owned()).collect();
+        let extra: Vec<PolicyPath> = extra
+            .iter()
+            .map(|p| PolicyPath::Path(normalize(p)))
+            .collect();
         policy_files(api, &"o/r".parse().unwrap(), &extra).unwrap()
     }
 
@@ -2899,6 +3080,45 @@ mod tests {
             out["readme_headings"],
             json!(["Linux kernel", "AI Coding Assistant", "Other"])
         );
+    }
+
+    #[test]
+    fn explicit_paths_read_parent_modes_in_the_blob_batch() {
+        let api = fake(
+            listing(vec![blob("README.md")], vec![], vec![]),
+            &[
+                (
+                    "crates/foo",
+                    json!({"entries":[symlink("AGENTS.md"), blob("guide.md")]}),
+                ),
+                ("crates/foo/AGENTS.md", text("../../README.md")),
+                ("crates/foo/guide.md", text("The guide.")),
+                ("README.md", text("# Project")),
+            ],
+        );
+        let out = run(&api, &["crates/foo/AGENTS.md", "crates/foo/guide.md"]);
+        assert_eq!(out["files"][0]["symlink_to"], "README.md");
+        assert_eq!(out["files"][1]["text"], "The guide.");
+        assert_eq!(out["not_read"], json!(["README.md"]));
+        assert_eq!(api.queries.borrow().len(), 2);
+        assert_eq!(
+            api.queries.borrow()[1]
+                .matches(r#""HEAD:crates/foo""#)
+                .count(),
+            1
+        );
+        let out = run(&api, &["crates/foo/AGENTS.md", "README.md"]);
+        assert_eq!(out["not_read"], json!([]));
+    }
+
+    #[test]
+    fn file_urls_use_listed_paths_and_keep_unresolved_links() {
+        let url = "https://github.com/o/r/blob/release/1.0/docs/AI.md";
+        assert_eq!(
+            links_of(url, "CONTRIBUTING.md", &["docs/AI.md"]),
+            ["docs/AI.md"]
+        );
+        assert_eq!(links_of(url, "CONTRIBUTING.md", &[]), [url]);
     }
 
     #[test]
