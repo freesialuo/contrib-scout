@@ -1748,18 +1748,41 @@ fn url_tail<'a>(url: &'a str, repo: &Repo) -> Option<&'a str> {
     .then_some(tail)
 }
 
+/// How the `{ref}/{path}` tail of a file URL divides.
+#[derive(Debug, PartialEq)]
+struct UrlSplit {
+    git_ref: String,
+    path: String,
+    /// A listed path that also ends the URL, after a longer ref. It is set
+    /// only while the first split may still name an unlisted file, so that
+    /// neither reading is taken for the other.
+    listed: Option<(String, String)>,
+}
+
 /// Prefer a split supported by the HEAD listing. For an explicit URL outside
 /// the listing, retain the default branch when it matches, or the first split.
-fn own_path(tail: &str, known: &HashSet<String>, default_branch: Option<&str>) -> (String, String) {
+/// `root_dirs` names the folders of the root: a first split under none of
+/// them cannot be a file, so a listed path after a longer ref is certain.
+fn own_path(
+    tail: &str,
+    known: &HashSet<String>,
+    root_dirs: &HashSet<String>,
+    default_branch: Option<&str>,
+) -> UrlSplit {
     let (first_ref, rest) = tail.split_once('/').expect("validated ref/path URL");
     let git_ref = percent_decode(first_ref);
     let path = normalize(&percent_decode(rest));
+    let sure = |git_ref: String, path: String| UrlSplit {
+        git_ref,
+        path,
+        listed: None,
+    };
     if git_ref == "HEAD"
         || (git_ref.len() == 40 && git_ref.bytes().all(|c| c.is_ascii_hexdigit()))
         || default_branch == Some(&git_ref)
         || known.contains(&path)
     {
-        return (git_ref, path);
+        return sure(git_ref, path);
     }
 
     let decoded = percent_decode(tail);
@@ -1768,7 +1791,7 @@ fn own_path(tail: &str, known: &HashSet<String>, default_branch: Option<&str>) -
             .strip_prefix(branch)
             .and_then(|p| p.strip_prefix('/'))
         {
-            return (branch.to_owned(), normalize(rest));
+            return sure(branch.to_owned(), normalize(rest));
         }
     }
 
@@ -1779,12 +1802,25 @@ fn own_path(tail: &str, known: &HashSet<String>, default_branch: Option<&str>) -
             let prefix = decoded
                 .strip_suffix(candidate.as_str())?
                 .strip_suffix('/')?;
-            Some((prefix, candidate))
+            Some((prefix.to_owned(), candidate.clone()))
         })
         .max_by_key(|(_, candidate)| candidate.len());
-    match matched {
-        Some((prefix, candidate)) => (prefix.to_owned(), candidate.clone()),
-        None => (git_ref, path),
+    let Some(listed) = matched else {
+        return sure(git_ref, path);
+    };
+    // `v1/crates/x/AGENTS.md` is `crates/x/AGENTS.md` at `v1` as readily as
+    // `AGENTS.md` at `v1/crates/x`: only a root without `crates/` settles it.
+    let may_exist = path
+        .split_once('/')
+        .is_some_and(|(top, _)| root_dirs.contains(top));
+    if may_exist {
+        UrlSplit {
+            git_ref,
+            path,
+            listed: Some(listed),
+        }
+    } else {
+        sure(listed.0, listed.1)
     }
 }
 
@@ -1821,13 +1857,15 @@ impl PolicyPath {
 /// repository targets resolved against the file's directory, without
 /// `#anchor` or `?query`. Plain tokens (`plain`) are read from the root
 /// unless they start with `./` or `../`, and must name a listed file (`known`
-/// holds every listed repository file).
+/// holds every listed repository file). A file URL whose ref and path cannot
+/// be told apart stays a URL.
 fn classify(
     raw: &str,
     plain: bool,
     path: &str,
     repo: &Repo,
     known: &HashSet<String>,
+    root_dirs: &HashSet<String>,
     default_branch: Option<&str>,
 ) -> Option<Link> {
     let raw = raw.trim();
@@ -1839,9 +1877,9 @@ fn classify(
     let lower = raw.to_ascii_lowercase();
     if lower.starts_with("https://") || lower.starts_with("http://") {
         if let Some(tail) = url_tail(raw, repo) {
-            let (_, path) = own_path(tail, known, default_branch);
-            return Some(if known.contains(&path) {
-                Link::Repo(path)
+            let split = own_path(tail, known, root_dirs, default_branch);
+            return Some(if split.listed.is_none() && known.contains(&split.path) {
+                Link::Repo(split.path)
             } else {
                 Link::Web(raw.to_owned())
             });
@@ -1924,6 +1962,8 @@ struct Listing {
     /// Every repository file seen, and those that are symbolic links.
     known: HashSet<String>,
     symlinks: HashSet<String>,
+    /// Folders of the repository's root, looked into or not.
+    root_dirs: HashSet<String>,
     /// Folders looked into: (JSON pointer of the entry, in `owner/.github`, path).
     folders: Vec<(String, bool, String)>,
 }
@@ -1997,6 +2037,9 @@ fn list(data: &Value) -> Listing {
                     Some("blob") => listing.file(org, dir, entry, None),
                     Some("tree") => {
                         let name = entry["name"].as_str().unwrap_or_default();
+                        if !org && dir.is_empty() {
+                            listing.root_dirs.insert(name.to_owned());
+                        }
                         let in_docs = !matches!(*dir, "" | ".github");
                         let Some(folder) = policy_folder(name, in_docs) else {
                             continue;
@@ -2135,23 +2178,38 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[PolicyPath]) -> Result<
         other_docs,
         known,
         symlinks,
+        root_dirs,
         ..
     } = listing;
     let mut extras: Vec<String> = Vec::new();
     let default_branch = data["repository"]["defaultBranchRef"]["name"].as_str();
     let mut origins: HashMap<String, Vec<(&str, String)>> = HashMap::new();
+    // URLs with two readings: (URL, first path, listed path, its ref). Both
+    // paths are read in the one batch, and the listed one answers only when
+    // the first is missing.
+    let mut two_readings: Vec<(&str, String, String, String)> = Vec::new();
+    // Paths read only as such a second reading.
+    let mut second_only: HashSet<String> = HashSet::new();
     for request in extra {
         let path = match request {
             PolicyPath::Path(path) => path.clone(),
             PolicyPath::Url { original, tail } => {
-                let (git_ref, path) = own_path(tail, &known, default_branch);
+                let split = own_path(tail, &known, &root_dirs, default_branch);
                 origins
-                    .entry(path.clone())
+                    .entry(split.path.clone())
                     .or_default()
-                    .push((original, git_ref));
-                path
+                    .push((original, split.git_ref));
+                if let Some((listed_ref, listed)) = split.listed {
+                    if !extras.contains(&listed) {
+                        extras.push(listed.clone());
+                        second_only.insert(listed.clone());
+                    }
+                    two_readings.push((original, split.path.clone(), listed, listed_ref));
+                }
+                split.path
             }
         };
+        second_only.remove(&path);
         if !extras.contains(&path) {
             extras.push(path);
         }
@@ -2350,6 +2408,7 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[PolicyPath]) -> Result<
                             path,
                             repo,
                             &known,
+                            &root_dirs,
                             default_branch,
                         ));
                     }
@@ -2384,6 +2443,7 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[PolicyPath]) -> Result<
                     path,
                     home,
                     listed,
+                    if w.org { &no_files } else { &root_dirs },
                     if w.org { None } else { default_branch },
                 ) {
                     Some(Link::Repo(target)) if w.org => {
@@ -2408,6 +2468,31 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[PolicyPath]) -> Result<
             }));
         }
     }
+
+    // A URL with two readings names its first path when that file exists,
+    // and the listed path otherwise.
+    let is_missing = |files: &[Value], path: &str| {
+        files
+            .iter()
+            .any(|f| f["path"] == path && f["missing"] == json!(true))
+    };
+    for (url, first, listed, listed_ref) in two_readings {
+        if !is_missing(&files, &first) {
+            continue;
+        }
+        if let Some(urls) = origins.get_mut(&first) {
+            urls.retain(|(from, _)| *from != url);
+            if urls.is_empty() {
+                origins.remove(&first);
+                files.retain(|f| f["path"] != first.as_str());
+            }
+        }
+        origins.entry(listed).or_default().push((url, listed_ref));
+    }
+    files.retain(|f| {
+        let path = f["path"].as_str().unwrap_or_default();
+        !second_only.contains(path) || origins.contains_key(path)
+    });
 
     // Different URLs can refer to the same HEAD object. Read it once, then
     // return each URL with the ref that the HEAD read could not honor.
@@ -2746,8 +2831,14 @@ mod tests {
     #[test]
     fn a_pasted_url_names_the_file_it_shows() {
         let repo: Repo = "o/r".parse().unwrap();
-        let known = HashSet::from(["docs/AI Policy.md".to_owned()]);
-        let path = |url: &str| own_path(url_tail(url, &repo).unwrap(), &known, None);
+        let known = HashSet::from(["docs/AI Policy.md".to_owned(), "AGENTS.md".to_owned()]);
+        let root_dirs = HashSet::from(["docs".to_owned(), "crates".to_owned()]);
+        let split = |url: &str| own_path(url_tail(url, &repo).unwrap(), &known, &root_dirs, None);
+        let path = |url: &str| {
+            let split = split(url);
+            assert_eq!(split.listed, None, "{url}");
+            (split.git_ref, split.path)
+        };
         assert_eq!(
             path("https://github.com/o/r/blob/main/docs/AI%20Policy.md"),
             ("main".into(), "docs/AI Policy.md".into())
@@ -2755,6 +2846,25 @@ mod tests {
         assert_eq!(
             path("https://github.com/o/r/blob/release/1.0/docs/AI%20Policy.md"),
             ("release/1.0".into(), "docs/AI Policy.md".into())
+        );
+        assert_eq!(
+            path("https://github.com/o/r/blob/v1.2.3/AGENTS.md"),
+            ("v1.2.3".into(), "AGENTS.md".into())
+        );
+        // No root folder `1.0`: only the listed reading can be a file.
+        assert_eq!(
+            path("https://github.com/o/r/blob/release/1.0/AGENTS.md"),
+            ("release/1.0".into(), "AGENTS.md".into())
+        );
+        // A nested file that shares its name with a listed root file is not
+        // that root file: both readings are kept, the first one first.
+        assert_eq!(
+            split("https://github.com/o/r/blob/v1.2.3/crates/foo/AGENTS.md"),
+            UrlSplit {
+                git_ref: "v1.2.3".into(),
+                path: "crates/foo/AGENTS.md".into(),
+                listed: Some(("v1.2.3/crates/foo".into(), "AGENTS.md".into())),
+            }
         );
         let sha = "a".repeat(40);
         assert_eq!(
@@ -2778,7 +2888,7 @@ mod tests {
         let repo: Repo = "o/r".parse().unwrap();
         let mut out: Vec<String> = Vec::new();
         for (raw, plain) in raw_links(text) {
-            let target = match classify(&raw, plain, path, &repo, &known, None) {
+            let target = match classify(&raw, plain, path, &repo, &known, &HashSet::new(), None) {
                 Some(Link::Repo(p) | Link::Web(p)) => p,
                 None => continue,
             };
@@ -3119,6 +3229,17 @@ mod tests {
             ["docs/AI.md"]
         );
         assert_eq!(links_of(url, "CONTRIBUTING.md", &[]), [url]);
+        // `crates/` exists, so the link may be to a nested file that the
+        // listing does not show: it is not taken for the root file.
+        let nested = "https://github.com/o/r/blob/develop/crates/foo/CONTRIBUTING.md";
+        let repo: Repo = "o/r".parse().unwrap();
+        let known = HashSet::from(["CONTRIBUTING.md".to_owned()]);
+        let root_dirs = HashSet::from(["crates".to_owned()]);
+        let link = |root_dirs| classify(nested, false, "README.md", &repo, &known, root_dirs, None);
+        assert!(matches!(link(&root_dirs), Some(Link::Web(url)) if url == nested));
+        assert!(
+            matches!(link(&HashSet::new()), Some(Link::Repo(path)) if path == "CONTRIBUTING.md")
+        );
     }
 
     #[test]
