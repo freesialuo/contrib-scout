@@ -1924,14 +1924,8 @@ fn own_path(
         path,
         listed: None,
     };
-    if git_ref == "HEAD"
-        || (git_ref.len() == 40 && git_ref.bytes().all(|c| c.is_ascii_hexdigit()))
-        || default_branch == Some(&git_ref)
-        || known.contains(&path)
-    {
-        return sure(git_ref, path);
-    }
-
+    // The default branch first, whole: `release/docs` is not `release`
+    // with a path under `docs/`, even when such a path is listed.
     let decoded = percent_decode(tail);
     if let Some(branch) = default_branch {
         if let Some(rest) = decoded
@@ -1940,6 +1934,12 @@ fn own_path(
         {
             return sure(branch.to_owned(), normalize(rest));
         }
+    }
+    if git_ref == "HEAD"
+        || (git_ref.len() == 40 && git_ref.bytes().all(|c| c.is_ascii_hexdigit()))
+        || known.contains(&path)
+    {
+        return sure(git_ref, path);
     }
 
     // The longest listed suffix corresponds to the first viable ref/path split.
@@ -3052,6 +3052,24 @@ mod tests {
                 listed: Some(("v1.2.3/crates/foo".into(), "AGENTS.md".into())),
             }
         );
+        // A default branch with a slash is matched whole, also when the
+        // other reading names a listed file.
+        let known = HashSet::from(["AGENTS.md".to_owned(), "docs/AGENTS.md".to_owned()]);
+        let on = |branch| {
+            let url = "https://github.com/o/r/blob/release/docs/AGENTS.md";
+            let split = own_path(url_tail(url, &repo).unwrap(), &known, &root_dirs, branch);
+            assert_eq!(split.listed, None);
+            (split.git_ref, split.path)
+        };
+        assert_eq!(
+            on(Some("release/docs")),
+            ("release/docs".into(), "AGENTS.md".into())
+        );
+        assert_eq!(
+            on(Some("main")),
+            ("release".into(), "docs/AGENTS.md".into())
+        );
+        assert_eq!(on(None), ("release".into(), "docs/AGENTS.md".into()));
         let sha = "a".repeat(40);
         assert_eq!(
             path(&format!(
