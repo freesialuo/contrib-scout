@@ -27,6 +27,10 @@ writeFileSync(join(stage, 'package.json'), `${JSON.stringify(manifest, null, 2)}
 for (const file of ['npm/bin/contrib-scout.cjs', 'npm/targets.json', 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE']) {
   copyFileSync(new URL(file, root), join(stage, file.replace(/^npm\//, '')));
 }
+if (mode !== '--host-only') {
+  const notices = 'THIRD-PARTY-LICENSES.txt';
+  copyFileSync(new URL(`target/${notices}`, root), join(stage, notices));
+}
 chmodSync(join(stage, 'bin', 'contrib-scout.cjs'), 0o755);
 
 for (const target of selected) {

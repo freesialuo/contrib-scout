@@ -27,7 +27,7 @@
   },
   "os": ["darwin", "linux", "win32"],
   "cpu": ["x64", "arm64"],
-  "files": ["bin/", "native/", "targets.json", "LICENSE-MIT", "LICENSE-APACHE"],
+  "files": ["bin/", "native/", "targets.json", "LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-LICENSES.txt"],
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org/"
