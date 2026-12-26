@@ -1216,6 +1216,14 @@ fn a_url_to_a_nested_file_is_not_answered_with_its_root_namesake() {
             "ROOT",
             "v1.2.3/crates/foo",
         ),
+        // The same text as the root file: still the nested file, in full.
+        (
+            "nested-same",
+            blob("ROOT"),
+            "crates/foo/AGENTS.md",
+            "ROOT",
+            "v1.2.3",
+        ),
     ] {
         let mut store = store(name);
         api.graphql.borrow_mut().extend([

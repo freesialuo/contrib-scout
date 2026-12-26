@@ -2342,8 +2342,38 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[PolicyPath]) -> Result<
                 Some((i, normalize(&join(parent(&w.path), target))))
             })
             .collect();
+        // A URL with two readings names its first path when that file
+        // exists, and the listed path otherwise. The reading not used is
+        // left out before equal texts are compared, so that no file is
+        // shown as a copy of one that is not in the answer.
+        let mut unused: HashSet<String> = HashSet::new();
+        for (url, first, listed, listed_ref) in two_readings {
+            let exists = wanted
+                .iter()
+                .position(|w| !w.org && w.path == first)
+                .is_some_and(|i| !object(i).is_null());
+            if exists {
+                continue;
+            }
+            if let Some(urls) = origins.get_mut(&first) {
+                urls.retain(|(from, _)| *from != url);
+                if urls.is_empty() {
+                    origins.remove(&first);
+                    unused.insert(first);
+                }
+            }
+            origins.entry(listed).or_default().push((url, listed_ref));
+        }
+        unused.extend(
+            second_only
+                .into_iter()
+                .filter(|path| !origins.contains_key(path)),
+        );
         let mut seen: HashMap<&str, String> = HashMap::new();
         for (i, w) in wanted.iter().enumerate() {
+            if !w.org && unused.contains(&w.path) {
+                continue;
+            }
             let blob = object(i);
             let source = if w.org {
                 format!("{}/.github", repo.owner)
@@ -2468,31 +2498,6 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[PolicyPath]) -> Result<
             }));
         }
     }
-
-    // A URL with two readings names its first path when that file exists,
-    // and the listed path otherwise.
-    let is_missing = |files: &[Value], path: &str| {
-        files
-            .iter()
-            .any(|f| f["path"] == path && f["missing"] == json!(true))
-    };
-    for (url, first, listed, listed_ref) in two_readings {
-        if !is_missing(&files, &first) {
-            continue;
-        }
-        if let Some(urls) = origins.get_mut(&first) {
-            urls.retain(|(from, _)| *from != url);
-            if urls.is_empty() {
-                origins.remove(&first);
-                files.retain(|f| f["path"] != first.as_str());
-            }
-        }
-        origins.entry(listed).or_default().push((url, listed_ref));
-    }
-    files.retain(|f| {
-        let path = f["path"].as_str().unwrap_or_default();
-        !second_only.contains(path) || origins.contains_key(path)
-    });
 
     // Different URLs can refer to the same HEAD object. Read it once, then
     // return each URL with the ref that the HEAD read could not honor.
