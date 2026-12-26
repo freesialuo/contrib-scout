@@ -33,6 +33,8 @@ npm install -g @freesialuo/contrib-scout     # prebuilt binaries
 cargo install --path crates/contrib-scout     # Rust 1.95+
 ```
 
+The prebuilt binaries support macOS (x64 and arm64), Windows (x64), and Linux (x64 and arm64). Both v0.4.0 Linux binaries require glibc 2.34 or later. For an older glibc or a musl distribution such as Alpine, build from source with the Cargo command above.
+
 ## Use
 
 ```sh
