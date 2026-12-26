@@ -1,6 +1,12 @@
 name: CI
 
 on:
+  workflow_call:
+    inputs:
+      skip-native:
+        description: The caller runs its own native build matrix
+        type: boolean
+        default: false
   pull_request:
   push:
     branches: [main]
@@ -64,4 +70,5 @@ jobs:
 
   native:
     name: Native tests and npm smoke
+    if: ${{ !inputs.skip-native }}
     uses: ./.github/workflows/native-build.yml

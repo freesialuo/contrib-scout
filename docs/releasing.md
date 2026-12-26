@@ -4,9 +4,9 @@ Tag pushes matching `vX.Y.Z` or `vX.Y.Z-<prerelease>` (no build metadata) trigge
 
 ## Pipeline
 
-1. **version** fails unless the tagged commit is on `main`, checks that the tag, `npm/package.json`, and every Cargo workspace package agree, and runs `node --test scripts/*.test.mjs`.
-2. **native** builds and tests release binaries for all five targets with the pinned toolchain from [`.github/rust-toolchain/rust-toolchain.toml`](../.github/rust-toolchain/rust-toolchain.toml).
-3. **pack** stages and packs `@freesialuo/contrib-scout`, verifies its contents and SHA-512 integrity, smoke-installs it offline, then builds the GitHub Release assets from the same binaries: `contrib-scout-vX.Y.Z-<target>.tar.gz` (`.zip` for `win32-x64`, each holding the binary, README, and licenses), the exact npm tarball, and `SHA256SUMS`.
+1. **version** fails unless the tagged commit is on `main` and the tag, `npm/package.json`, and every Cargo workspace package agree.
+2. **checks** runs rustfmt, clippy, rustdoc, the MSRV check, and the Node script tests. **deny** checks the locked dependencies against the cargo-deny policy. In parallel, **native** builds and tests release binaries for all five targets with the pinned toolchain from [`.github/rust-toolchain/rust-toolchain.toml`](../.github/rust-toolchain/rust-toolchain.toml).
+3. Once all three jobs pass, **pack** stages and packs `@freesialuo/contrib-scout`, verifies its contents and SHA-512 integrity, smoke-installs it offline, then builds the GitHub Release assets from the same binaries: `contrib-scout-vX.Y.Z-<target>.tar.gz` (`.zip` for `win32-x64`, each holding the binary, README, and licenses), the exact npm tarball, and `SHA256SUMS`.
 4. **draft** refuses to continue if npm already holds this version with a different tarball, then creates the GitHub Release as a **draft** with those assets and generated notes (marked prerelease when the tag has a `-` suffix).
 5. **publish** publishes the tarball through npm trusted publishing (OIDC, with provenance). Stable versions go to dist-tag `latest`, prereleases to `next`. The `npm` environment requires a maintainer's approval under **Review deployments**.
 6. **release** re-checks the draft's assets and makes it public only after npm holds the same tarball.

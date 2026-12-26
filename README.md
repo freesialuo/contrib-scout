@@ -88,5 +88,8 @@ Check `complete`, `truncated` and any `unavailable` fields before relying on cov
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+cargo +1.95 check --locked --workspace --all-targets  # rust-version in Cargo.toml
+cargo deny --locked check
 node --test scripts/*.test.mjs
 ```
