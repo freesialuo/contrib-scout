@@ -57,10 +57,17 @@ jobs:
         with:
           persist-credentials: false
           clean: false
-      # Keep in sync with rust-version in Cargo.toml.
-      - name: Install Rust 1.95
-        run: rustup toolchain install 1.95 --profile minimal --no-self-update
-      - run: cargo +1.95 check --locked --workspace --all-targets
+      # The minimum comes from rust-version in Cargo.toml, so it cannot drift from the job.
+      - name: Install the minimum supported Rust
+        run: |
+          msrv=$(sed -n 's/^rust-version = "\([0-9][0-9]*\.[0-9][0-9]*\(\.[0-9][0-9]*\)\{0,1\}\)"[[:space:]]*$/\1/p' Cargo.toml)
+          if [ -z "$msrv" ]; then
+            echo '::error::Cargo.toml must set rust-version = "X.Y" or "X.Y.Z"'
+            exit 1
+          fi
+          rustup toolchain install "$msrv" --profile minimal --no-self-update
+          echo "MSRV=$msrv" >> "$GITHUB_ENV"
+      - run: cargo "+$MSRV" check --locked --workspace --all-targets
 
   native:
     name: Native tests and npm smoke
