@@ -1,7 +1,7 @@
+import { resolveTarget } from '../npm/bin/contrib-scout.cjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { resolveTarget } from '../npm/bin/contrib-scout.cjs';
 import { assertNotDiverged, parseRelease, publishOnce } from './npm-release-decisions.mjs';
 
 test('limits npm installs to the operating systems and CPUs that have bundled binaries', () => {
