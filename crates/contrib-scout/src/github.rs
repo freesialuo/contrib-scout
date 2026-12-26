@@ -1400,8 +1400,27 @@ fn markdown_block_start(text: &str) -> bool {
 
 fn asciidoc_delimiter(line: &str) -> bool {
     line.len() >= 4
-        && line.starts_with(['-', '=', '.', '*', '_', '+'])
+        && line.starts_with(['-', '=', '.', '*', '_', '+', '/'])
         && line.bytes().all(|b| b == line.as_bytes()[0])
+}
+
+/// Legacy AsciiDoc titles have an underline within one character of the
+/// title's length. A block attribute or caption can precede a delimited
+/// block and is not a section title.
+fn asciidoc_underlined_level(title: &str, next: &str) -> Option<usize> {
+    if title.is_empty()
+        || title.starts_with(char::is_whitespace)
+        || title.starts_with(['[', '.', ':', '/'])
+    {
+        return None;
+    }
+    let underline = next.trim_end();
+    let marker = underline.chars().next()?;
+    let level = "=-~^+".find(marker)? + 1;
+    (underline.len() >= 2
+        && title.chars().count().abs_diff(underline.len()) <= 1
+        && underline.chars().all(|c| c == marker))
+    .then_some(level)
 }
 
 fn org_block<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
@@ -1419,7 +1438,8 @@ fn prefixed_headings(lines: &[&str], format: ReadmeFormat) -> Vec<Heading> {
     } else {
         ('*', usize::MAX)
     };
-    for (line, raw) in lines.iter().enumerate() {
+    let mut lines = lines.iter().copied().enumerate().peekable();
+    while let Some((line, raw)) = lines.next() {
         let text = raw.trim_end();
         if let Some(end) = block {
             let closed = if format == ReadmeFormat::AsciiDoc {
@@ -1448,6 +1468,18 @@ fn prefixed_headings(lines: &[&str], format: ReadmeFormat) -> Vec<Heading> {
                 level,
                 text: rest.trim().to_owned(),
             });
+        } else if format == ReadmeFormat::AsciiDoc {
+            if let Some(level) = lines
+                .peek()
+                .and_then(|(_, next)| asciidoc_underlined_level(text, next))
+            {
+                found.push(Heading {
+                    line,
+                    level,
+                    text: text.to_owned(),
+                });
+                lines.next();
+            }
         }
     }
     found
@@ -3491,6 +3523,18 @@ mod tests {
                 "README.asciidoc",
                 "= Project",
                 "== AI policy\n====\n== Example\n====",
+                "== License",
+            ),
+            (
+                "README.adoc",
+                "Project\n=======",
+                "AI policy\n---------\nNo AI PRs.",
+                "License\n-------",
+            ),
+            (
+                "README.adoc",
+                "= Project",
+                "== AI policy\n////\n== Hidden\n////\n.Demo\n----\n== Code\n----\nNo AI PRs.",
                 "== License",
             ),
             (
