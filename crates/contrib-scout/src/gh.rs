@@ -52,6 +52,9 @@ impl Gh {
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1")
             .env("NO_COLOR", "1")
+            .env_remove("CLICOLOR_FORCE")
+            .env("CLICOLOR", "0")
+            .env("GH_PAGER", "cat")
             // GH_REPO would fill {owner}/{repo} placeholders from the caller's shell.
             .env_remove("GH_REPO")
             .env_remove("GH_FORCE_TTY")
@@ -115,6 +118,14 @@ struct Output {
 }
 
 impl Output {
+    fn invalid_json(&self, path: &str) -> String {
+        let preview: String = String::from_utf8_lossy(&self.stdout)
+            .chars()
+            .take(80)
+            .collect();
+        format!("gh api {path}: gh succeeded but its output is not JSON (starts with {preview:?})")
+    }
+
     fn stderr_text(&self) -> String {
         let text = String::from_utf8_lossy(&self.stderr).trim().to_owned();
         if text.is_empty() {
@@ -171,7 +182,7 @@ impl Api for Gh {
             }
             bail!("gh api {path}: {stderr} ({})", reasons.join("; "));
         }
-        serde_json::from_slice(&output.stdout).with_context(|| format!("gh api {path}: bad JSON"))
+        serde_json::from_slice(&output.stdout).with_context(|| output.invalid_json(path))
     }
 
     fn graphql(&self, query: &str, variables: &Value) -> Result<(Value, Vec<GraphqlError>)> {
@@ -182,6 +193,9 @@ impl Api for Gh {
         let output = self.run(&args, Some(body))?;
         // gh exits 1 when the body carries `errors`, even with usable `data`.
         let Ok(response) = serde_json::from_slice::<Value>(&output.stdout) else {
+            if output.success {
+                bail!("{}", output.invalid_json("graphql"));
+            }
             let stderr = output.stderr_text();
             // GitHub answers a query that ran too long with 502 / 504.
             let hint = if stderr.contains("HTTP 50") {
