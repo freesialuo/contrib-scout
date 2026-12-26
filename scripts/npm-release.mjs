@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, createReadStream, readFileSync } from 'node:fs';
 import { basename } from 'node:path';
-import { assertNotDiverged, parseRelease, publishOnce } from './npm-release-decisions.mjs';
+import { assertNotDiverged, distTag, parseRelease, publishOnce } from './npm-release-decisions.mjs';
 
 const root = new URL('../', import.meta.url);
 const manifest = JSON.parse(readFileSync(new URL('npm/package.json', root), 'utf8'));
@@ -63,19 +63,19 @@ async function verifyPackage(archive, { version, tarball }) {
   return `sha512-${hash.digest('base64')}`;
 }
 
-async function publishedIntegrity(version) {
+async function publishedState(version) {
   const registryName = manifest.name.replace('/', '%2f');
   const response = await fetch(`${registry}/${registryName}`, {
     headers: { 'Cache-Control': 'no-cache' }, signal: AbortSignal.timeout(15_000),
   });
-  if (response.status === 404) return null;
+  if (response.status === 404) return { integrity: null, latest: null };
   if (!response.ok) throw new Error(`npm registry returned HTTP ${response.status} loading ${manifest.name}@${version}`);
 
-  const { versions } = await response.json();
+  const { versions, 'dist-tags': tags } = await response.json();
+  if (!tags || typeof tags !== 'object' || Array.isArray(tags)) throw new Error(`Missing npm dist-tags for ${manifest.name}`);
   const published = versions[version];
-  if (!published) return null;
-  if (!published.dist?.integrity) throw new Error(`Missing npm integrity for published ${manifest.name}@${version}`);
-  return published.dist.integrity;
+  if (published && !published.dist?.integrity) throw new Error(`Missing npm integrity for published ${manifest.name}@${version}`);
+  return { integrity: published?.dist.integrity ?? null, latest: tags.latest ?? null };
 }
 
 async function publish(archive, release, integrity) {
@@ -83,10 +83,14 @@ async function publish(archive, release, integrity) {
   const result = await publishOnce({
     packageVersion,
     integrity,
-    lookup: () => publishedIntegrity(release.version),
-    publish: () => spawnSync('npm', [
-      'publish', archive, '--registry', registry, '--access', 'public', '--tag', release.dist_tag,
-    ], { stdio: 'inherit' }),
+    lookup: () => publishedState(release.version),
+    publish: latest => {
+      const tag = distTag(release, latest);
+      console.log(`Publishing ${packageVersion} with npm dist-tag ${tag}.`);
+      return spawnSync('npm', [
+        'publish', archive, '--registry', registry, '--access', 'public', '--tag', tag,
+      ], { stdio: 'inherit' });
+    },
   });
   if (result === 'already-published') {
     console.log(`${packageVersion} already published with the same integrity.`);
@@ -106,7 +110,8 @@ if (operation === 'validate') {
 } else if (operation === 'check' && archive) {
   // `archive` holds the expected integrity here: check TAG INTEGRITY.
   const state = await assertNotDiverged({
-    packageVersion: `${manifest.name}@${release.version}`, integrity: archive, lookup: () => publishedIntegrity(release.version),
+    packageVersion: `${manifest.name}@${release.version}`, integrity: archive,
+    lookup: async () => (await publishedState(release.version)).integrity,
   });
   console.log(`${manifest.name}@${release.version} is ${state} on npm.`);
 } else if (operation === 'publish' && archive && expectedIntegrity) {

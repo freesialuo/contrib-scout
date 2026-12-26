@@ -118,8 +118,7 @@ async function publish(tag, prerelease, directory) {
 }
 
 const [operation, tag, ...paths] = process.argv.slice(2);
-const release = parseRelease(tag, manifest.version);
-const prerelease = release.dist_tag !== 'latest';
+const { prerelease } = parseRelease(tag, manifest.version);
 
 if (operation === 'assets' && paths.length === 3) {
   await buildAssets(tag, ...paths.map(path => resolve(path)));
