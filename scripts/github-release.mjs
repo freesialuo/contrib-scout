@@ -39,6 +39,9 @@ async function buildAssets(tag, binaries, npmTarball, out) {
     chmodSync(join(stage, executable), 0o755);
     for (const file of ['README.md', 'LICENSE-MIT', 'LICENSE-APACHE']) copyFileSync(new URL(file, root), join(stage, file));
 
+    const notices = 'THIRD-PARTY-LICENSES.txt';
+    copyFileSync(new URL(`target/${notices}`, root), join(stage, notices));
+
     if (archive.endsWith('.zip')) {
       execFileSync('zip', ['-qrX', join(out, archive), directory], { cwd: work, stdio: 'inherit' });
     } else {
