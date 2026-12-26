@@ -2,6 +2,9 @@
 name = "contrib-scout"
 version.workspace = true
 edition.workspace = true
+# Shipped through npm and release archives, not crates.io. This also keeps the crate
+# itself out of the third-party notices (about.toml: private.ignore).
+publish = false
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true

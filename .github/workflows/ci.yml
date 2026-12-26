@@ -49,6 +49,16 @@ jobs:
           echo "RUST_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
       - run: cargo "+$RUST_TOOLCHAIN" fmt --all --check
       - run: cargo "+$RUST_TOOLCHAIN" clippy --locked --workspace --all-targets -- -D warnings
+      # release.yml generates the notices only for a tag: a dependency whose license is not
+      # accepted in about.toml, or a broken template, should fail here first.
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-about@0.9.3
+          fallback: none
+      - name: Generate third-party license notices
+        run: |
+          mkdir -p target
+          cargo about generate --locked --fail about.hbs -o target/THIRD-PARTY-LICENSES.txt
       - name: Check rustdoc
         env:
           RUSTDOCFLAGS: -D warnings
