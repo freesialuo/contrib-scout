@@ -16,14 +16,16 @@
 
 ## 数据模型
 
-一个 SQLite 文件（默认是用户数据目录下的 `state.db`：macOS 为 `~/Library/Application Support/contrib-scout/state.db`，Linux 为 `~/.local/share/contrib-scout/state.db`，Windows 在 `contrib-scout\data\` 下），两张表：
+一个 SQLite 文件（默认是用户数据目录下的 `state.db`：macOS 为 `~/Library/Application Support/contrib-scout/state.db`，Linux 为 `~/.local/share/contrib-scout/state.db`，Windows 在 `contrib-scout\data\` 下），两张数据表：
 
 - `cache(key, value, fetched_at)`：规范化后的 JSON 结果。key 形如 `issues:owner/repo`、`policy:owner/repo:<--path 列表>`、`issue:owner/repo#12`、`search:repos:30::<query>`。只有完整的结果才写入：GraphQL 在数据旁边返回 `errors`、搜索结果形状不对，都算失败，不缓存。
 - `marks(repo, number, status, note, tags, agent, marked_at, seen_at)`：`number = 0` 表示仓库本身。每个目标一行。`seen_at` 是打标记时 agent 所依据的那份缓存数据的获取时间。
 
 0.2 及更早版本的数据库（默认文件名 `contrib-scout.db`）布局不同，不读取也不迁移；把 `--db` 指向这样的文件会得到明确的报错。库的 `user_version` 为 10；版本一致时打开数据库不执行任何写语句，读命令因此不会排在写命令后面。
 
-单飞：`<db>.locks/<fnv(key)>.lock` 文件锁。拿锁后再查一次缓存，命中就直接返回。
+首次写入缓存时，工具创建一张只有一行的 `cache_maintenance` 表，记录清理时间，同时清理获取时间早于七天前的缓存行。此后，距上次清理满 24 小时的第一次缓存写入会再次清理，包括刷新已有键。清理和时间记录在同一个写事务中提交，所有进程共用这份记录。SQLite 会复用释放的页。最长的读取有效期为一天，标记仍单独保存在 `marks` 表中。
+
+单飞：`<db>.locks/<fnv(key)>.lock` 文件锁。拿锁后再查一次缓存，命中就直接返回。进程可能已经打开一个锁文件、正在等锁或即将加锁，在线删除会让同一个键出现两把锁。锁目录只能在所有使用这个数据库的进程都已退出、且清理期间没有新进程启动时删除。
 
 认领：`mark --status wip` 在一个 `BEGIN IMMEDIATE` 事务里“检查 + 写入”，并且从不覆盖已有的标记：其他 agent 的标记在 `held_by_others` 里返回；自己已有的最终结论原样保留，在 `already_marked_by_you` 里返回（否则“先认领再读”会把自己的结论连同备注一起抹掉）。`wip` 15 分钟后过期（防止 agent 崩溃后目标永久卡住）：过期的认领在所有输出里带 `expired: true`、视为未标记，可被原子接管，输出 `took_over_expired`。最终标记可以覆盖别人的标记（信息可以更新），输出在 `replaced` 里列出被覆盖的内容。`unmark` 在 `removed` 里列出删掉的标记，但不删别人仍有效的认领（过期后被接管的 agent 清理自己的 `wip` 时，不应删掉接管者的），而是放进 `held_by_others`。
 

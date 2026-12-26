@@ -1,9 +1,11 @@
 //! The shared state: one SQLite file every agent on the machine opens.
 //!
-//! Two tables and nothing else:
+//! Two data tables:
 //! - `cache`: the last answer GitHub gave for a key (search, issue list,
 //!   issue, policy files), so a second agent reads it instead of asking again;
 //! - `marks`: what agents concluded about a repository or an issue.
+//!
+//! A singleton maintenance row records when stale cache entries were last pruned.
 //!
 //! [`Store::fetch`] is the single-flight: a per-key lock file makes a second
 //! process wait for the first one's answer instead of sending its own request.
@@ -22,6 +24,10 @@ use std::time::Duration;
 /// larger number can only mean a newer schema of this layout. Version 1 was
 /// this layout before `seen_at`, upgraded in place.
 const SCHEMA_VERSION: i64 = 10;
+
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+/// Longer than every cache TTL (the longest, for policy reads, is one day).
+const CACHE_RETENTION_MS: i64 = 7 * DAY_MS;
 
 /// A table both 0.1 and 0.2 databases have and this layout never will.
 const OLD_LAYOUT_TABLE: &str = "policy_marks";
@@ -198,11 +204,32 @@ impl Store {
         let value = fetch()?;
         let now = Utc::now().timestamp_millis();
         if valid(&value) {
-            self.conn.execute(
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute(
                 "INSERT INTO cache (key, value, fetched_at) VALUES (?1, ?2, ?3)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value, fetched_at = excluded.fetched_at",
                 params![key, serde_json::to_string(&value)?, now],
             )?;
+            // Initialize on a cache write, so opening an existing database for reading
+            // never needs a schema migration or a writer lock.
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS cache_maintenance (
+                    id INTEGER PRIMARY KEY CHECK(id = 1), pruned_at INTEGER NOT NULL
+                )",
+            )?;
+            let due = tx.execute(
+                "INSERT INTO cache_maintenance (id, pruned_at) VALUES (1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET pruned_at = excluded.pruned_at
+                 WHERE pruned_at <= ?2",
+                params![now, now - DAY_MS],
+            )?;
+            if due == 1 {
+                tx.execute(
+                    "DELETE FROM cache WHERE fetched_at < ?1",
+                    [now - CACHE_RETENTION_MS],
+                )?;
+            }
+            tx.commit()?;
         }
         Ok(Fetched {
             value,
@@ -569,6 +596,55 @@ mod tests {
             .fetch("k", Duration::ZERO, false, || Ok(json!({"n": 3})))
             .unwrap();
         assert!(!expired.cached);
+    }
+
+    #[test]
+    fn repeated_refreshes_prune_on_a_shared_schedule_and_preserve_locks() {
+        let (store, path) = temp_store("cache-retention");
+        let now = Utc::now().timestamp_millis();
+        let stale = now - CACHE_RETENTION_MS - 1000;
+        store
+            .fetch("hot", Duration::ZERO, false, || Ok(json!(1)))
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO cache (key, value, fetched_at)
+                 VALUES ('stale', '1', ?1), ('fresh', '2', ?2)",
+                params![stale, now],
+            )
+            .unwrap();
+        let other = Store::open(&path).unwrap();
+        let held = other.lock("stale").unwrap();
+
+        // Another process refreshing the same key observes the previous maintenance time.
+        other
+            .fetch("hot", Duration::ZERO, true, || Ok(json!(2)))
+            .unwrap();
+        assert!(other.cached("stale").unwrap().is_some());
+        store
+            .conn
+            .execute(
+                "UPDATE cache_maintenance SET pruned_at = ?1",
+                [now - DAY_MS - 1000],
+            )
+            .unwrap();
+        other
+            .fetch("hot", Duration::ZERO, true, || Ok(json!(3)))
+            .unwrap();
+        assert!(store.cached("stale").unwrap().is_none());
+        let fresh = store
+            .fetch("fresh", Duration::from_secs(60), false, || unreachable!())
+            .unwrap();
+        assert!(fresh.cached);
+        assert_eq!(fresh.value, json!(2));
+        let lock =
+            File::open(store.lock_dir.join(format!("{:016x}.lock", fnv1a("stale")))).unwrap();
+        assert!(matches!(
+            lock.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(held);
     }
 
     #[test]
