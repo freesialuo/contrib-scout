@@ -13,7 +13,7 @@ query($owner: String!, $name: String!) {
     pullRequests(first: 30, orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo { hasNextPage }
       nodes {
-        author { login __typename } authorAssociation createdAt url
+        author { login __typename } authorAssociation createdAt updatedAt url
         files(first: 20) { pageInfo { hasNextPage } nodes { path } }
         reviews(last: 10) {
           pageInfo { hasPreviousPage }
@@ -75,8 +75,12 @@ fn event(
         .parse::<DateTime<Utc>>()?;
     let url = field(item, "url").context("missing activity link")?;
     let association = field(item, "authorAssociation").context("missing association")?;
-    let author = field(&item["author"], "login").context("unknown author")?;
-    let actor = field(&item["author"], "__typename").context("missing actor type")?;
+    let author = item.get("author").context("missing author")?;
+    if author.is_null() {
+        return Ok(None);
+    }
+    let actor = field(author, "__typename").context("missing actor type")?;
+    let author = field(author, "login").context("unknown author")?;
     if !window.contains(&at) || !is_maintainer(item) || is_bot(item) || actor != "User" {
         return Ok(None);
     }
@@ -93,7 +97,7 @@ pub(crate) fn read(api: &dyn Api, repo: &Repo, now: DateTime<Utc>) -> Result<Val
     let repository = &data["repository"];
     let pulls = &repository["pullRequests"];
     let nodes = pulls["nodes"].as_array().context("missing pull requests")?;
-    let prs_cut = pulls["pageInfo"]["hasNextPage"]
+    let more_prs = pulls["pageInfo"]["hasNextPage"]
         .as_bool()
         .context("missing PR page info")?;
     // GraphqlError only retains the top-level path. With errors, a null
@@ -108,6 +112,20 @@ pub(crate) fn read(api: &dyn Api, repo: &Repo, now: DateTime<Utc>) -> Result<Val
     let mut reviews_cut = false;
     let mut files_cut = false;
     let mut unavailable = BTreeSet::new();
+    // Older PRs cannot contain activity within the window once the last
+    // update on this page predates it (the query is newest-update first).
+    let prs_cut = more_prs
+        && match nodes
+            .get(29)
+            .and_then(|pr| field(pr, "updatedAt"))
+            .and_then(|time| time.parse::<DateTime<Utc>>().ok())
+        {
+            Some(last_update) => last_update >= *window.start(),
+            None => {
+                unavailable.insert("activity");
+                true
+            }
+        };
     if !errors.is_empty() {
         unavailable.insert("graphql");
     }
@@ -155,7 +173,7 @@ pub(crate) fn read(api: &dyn Api, repo: &Repo, now: DateTime<Utc>) -> Result<Val
     let truncated = prs_cut || reviews_cut || files_cut || owners["truncated"] == true;
     Ok(json!({
         "repo":repo, "since":window.start(), "until":now,
-        "complete":unavailable.is_empty() && !truncated, "truncated":truncated,
+        "partial":!unavailable.is_empty(), "complete":unavailable.is_empty() && !truncated, "truncated":truncated,
         "coverage":{
             "unavailable":unavailable,
             "pull_requests_scanned":nodes.len(), "pull_requests_truncated":prs_cut,
@@ -192,6 +210,7 @@ mod tests {
                 "files(first: 20",
                 "submittedAt",
                 "authorAssociation",
+                "updatedAt",
                 "HEAD:.github/CODEOWNERS",
             ] {
                 assert!(query.contains(field), "query missing {field}");
@@ -300,6 +319,28 @@ mod tests {
     }
 
     #[test]
+    fn last_pr_update_bounds_activity_coverage() {
+        for (updated, cut, partial) in [
+            (json!(SINCE), true, false),
+            (json!("2026-04-30T23:59:59Z"), false, false),
+            (Value::Null, true, true),
+        ] {
+            let mut data = sample(vec![]);
+            let pulls = &mut data["data"]["repository"]["pullRequests"];
+            let mut pr = pulls["nodes"][0].clone();
+            pr["updatedAt"] = json!(NOW);
+            let mut nodes = vec![pr; 30];
+            nodes[29]["updatedAt"] = updated;
+            pulls["nodes"] = nodes.into();
+            pulls["pageInfo"]["hasNextPage"] = json!(true);
+            let out = run(data).unwrap();
+            assert_eq!(out["coverage"]["pull_requests_truncated"], cut);
+            assert_eq!(out["partial"], partial);
+            assert_eq!(out["complete"], !cut && !partial);
+        }
+    }
+
+    #[test]
     fn unavailable_evidence_does_not_mask_valid_events_or_look_complete() {
         let mut data = sample(vec![review("b", "MEMBER", NOW)]);
         data["errors"] = json!([{"message":"forbidden","path":["repository","githubOwners"]}]);
@@ -310,11 +351,33 @@ mod tests {
         let mut data = sample(vec![review("b", "MEMBER", NOW)]);
         let pr = &mut data["data"]["repository"]["pullRequests"]["nodes"][0];
         pr["files"] = Value::Null;
-        pr["author"] = Value::Null;
+        let out = run(data).unwrap();
+        assert_eq!(out["activity"].as_array().unwrap().len(), 2);
+        assert_eq!(out["activity"][0]["inferred_paths"], Value::Null);
+        assert_eq!(out["coverage"]["unavailable"], json!(["files"]));
+        assert_eq!(out["complete"], false);
+    }
+
+    #[test]
+    fn deleted_authors_are_skipped_without_losing_coverage() {
+        let mut deleted_review = review("former", "MEMBER", NOW);
+        deleted_review["author"] = Value::Null;
+        let mut data = sample(vec![deleted_review, review("b", "MEMBER", NOW)]);
+        data["data"]["repository"]["pullRequests"]["nodes"][0]["author"] = Value::Null;
         let out = run(data).unwrap();
         assert_eq!(out["activity"].as_array().unwrap().len(), 1);
-        assert_eq!(out["activity"][0]["inferred_paths"], Value::Null);
-        assert_eq!(out["coverage"]["unavailable"], json!(["activity", "files"]));
+        assert_eq!(out["activity"][0]["author"], "b");
+        assert_eq!(out["coverage"]["unavailable"], json!([]));
+        assert_eq!(out["complete"], true);
+    }
+
+    #[test]
+    fn missing_author_marks_activity_unavailable() {
+        let mut data = sample(vec![]);
+        let pr = &mut data["data"]["repository"]["pullRequests"]["nodes"][0];
+        pr.as_object_mut().unwrap().remove("author");
+        let out = run(data).unwrap();
+        assert_eq!(out["coverage"]["unavailable"], json!(["activity"]));
         assert_eq!(out["complete"], false);
     }
 

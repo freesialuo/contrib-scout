@@ -1060,6 +1060,16 @@ fn marked_issue_notes_are_clipped_on_a_char_boundary() {
 #[test]
 fn policy_text_shows_what_the_json_knows() {
     let mut store = store("policy-text");
+    store
+        .set_marks(
+            &["o/r".parse().unwrap()],
+            Status::Info,
+            "old\x1bnote",
+            &[],
+            "old\tagent",
+            false,
+        )
+        .unwrap();
     let api = FakeApi::default();
     let mut listing = readme_listing();
     listing["data"]["repository"]["isArchived"] = json!(true);
@@ -1089,6 +1099,8 @@ fn policy_text_shows_what_the_json_knows() {
         "{text}"
     );
     assert!(text.contains("==> o/r/CONTRIBUTING.md <== (truncated)\n"));
+    assert!(text.contains("by old�agent [] old�note"));
+    assert!(!text.contains('\x1b'));
     // The headings that were not returned are still named, so a rule under
     // a heading the matcher does not know is not invisible.
     assert!(
@@ -1265,6 +1277,10 @@ fn evidence_batch_failure_does_not_poison_list_or_claim() {
     let unavailable = run();
     assert_eq!(unavailable["unmarked_total"], 2);
     assert_eq!(
+        unavailable["counts_errors"],
+        json!(["GitHub GraphQL error: unavailable"])
+    );
+    assert_eq!(
         unavailable["unmarked"][0]["closed_unmerged_prs_count_complete"],
         false
     );
@@ -1272,11 +1288,44 @@ fn evidence_batch_failure_does_not_poison_list_or_claim() {
     assert_eq!(unavailable["marked"][0]["number"], 2);
     let fresh = run();
     assert_eq!(fresh["meta"]["cached"], true);
+    assert!(fresh.get("counts_errors").is_none());
     assert_eq!(fresh["marked"][0]["closed_unmerged_prs_count"], 0);
     assert_eq!(fresh["unmarked"][0]["closed_unmerged_prs_count"], 0);
     assert_eq!(run()["unmarked"], fresh["unmarked"]);
     assert_eq!(api.calls.get(), 3);
     assert_eq!(store.mark(&target).unwrap(), before);
+}
+
+#[test]
+fn evidence_distinct_counts_errors_keep_batch_order() {
+    let mut store = store("count-errors");
+    let api = FakeApi::default();
+    let rows: Vec<_> = (1..=100).map(|n| json!({"number":n})).collect();
+    store
+        .fetch("issues:o/r", ISSUES_TTL, false, || {
+            Ok(json!({"issues":rows}))
+        })
+        .unwrap();
+    for message in ["timeout", "timeout", "API rate limit exceeded", "timeout"] {
+        api.graphql
+            .borrow_mut()
+            .push(json!({"errors":[{"message":message}]}));
+    }
+    let out = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .issues(&"o/r".parse().unwrap(), 0)
+    .unwrap();
+    assert_eq!(
+        out["counts_errors"],
+        json!([
+            "GitHub GraphQL error: timeout",
+            "GitHub GraphQL error: API rate limit exceeded"
+        ])
+    );
+    assert_eq!(out["unmarked_total"], 100);
 }
 
 fn counts_page(numbers: &[u64]) -> Value {
@@ -1295,32 +1344,75 @@ fn counts_page(numbers: &[u64]) -> Value {
 }
 
 #[test]
-fn evidence_maintainers_command_retries_an_incomplete_answer() {
+fn evidence_maintainers_command_retries_partial_and_reuses_bounded_samples() {
     let mut store = store("maintainers");
     let api = FakeApi::default();
-    let page = |more| {
-        json!({"data":{"repository":{
-            "nameWithOwner":"o/r", "pullRequests":{"pageInfo":{"hasNextPage":more},"nodes":[]},
-            "githubOwners":null,"rootOwners":null,"docsOwners":null
-        }}})
-    };
-    api.graphql.borrow_mut().extend([page(true), page(false)]);
-    let mut run = || {
+    let now = Utc::now();
+    let pr = json!({
+        "author":{"login":"someone","__typename":"User"}, "authorAssociation":"NONE",
+        "createdAt":now,"updatedAt":now,"url":"https://github.com/o/r/pull/1",
+        "files":{"pageInfo":{"hasNextPage":false},"nodes":[]},
+        "reviews":{"pageInfo":{"hasPreviousPage":false},"nodes":[]}
+    });
+    let page = json!({"data":{"repository":{
+        "pullRequests":{"pageInfo":{"hasNextPage":true},"nodes":vec![pr; 30]},
+        "githubOwners":null,"rootOwners":null,"docsOwners":null
+    }}});
+    let mut partial = page.clone();
+    partial["errors"] = json!([{"message":"unavailable", "path":["repository","rootOwners"]}]);
+    api.graphql
+        .borrow_mut()
+        .extend([partial.clone(), page, partial]);
+    let mut run = |refresh| {
         let cli = Cli::try_parse_from(["cs", "maintainers", "o/r"]).expect("maintainers command");
         App {
             store: &mut store,
             api: &api,
-            refresh: false,
+            refresh,
         }
         .dispatch(cli.command, "")
         .unwrap()
     };
-    assert_eq!(run()["complete"], false);
-    let complete = run();
-    assert_eq!(complete["complete"], true);
-    assert_eq!(complete["repo_mark"], Value::Null);
-    assert_eq!(run()["meta"]["cached"], true);
+    assert_eq!(run(false)["partial"], true);
+    let bounded = run(false);
+    assert_eq!(bounded["partial"], false);
+    assert_eq!(bounded["complete"], false);
+    assert_eq!(bounded["coverage"]["pull_requests_truncated"], true);
+    assert_eq!(bounded["repo_mark"], Value::Null);
+    assert_eq!(run(false)["meta"]["cached"], true);
     assert_eq!(api.calls.get(), 2);
+    assert_eq!(run(true)["partial"], true);
+    let cached = run(false);
+    assert_eq!(cached["meta"]["cached"], true);
+    assert_eq!(cached["coverage"], bounded["coverage"]);
+    assert_eq!(api.calls.get(), 3);
+}
+
+#[test]
+fn evidence_legacy_cache_rows_require_complete_untruncated_data() {
+    for (complete, truncated) in [(true, false), (false, false), (true, true)] {
+        let mut store = store("legacy-evidence");
+        store
+            .fetch("maintainers:o/r", ISSUES_TTL, false, || {
+                Ok(json!({"complete": complete, "truncated": truncated}))
+            })
+            .unwrap();
+        let api = FakeApi::default();
+        api.graphql.borrow_mut().push(json!({"data":{"repository":{
+            "pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[]},
+            "githubOwners":null,"rootOwners":null,"docsOwners":null
+        }}}));
+        let out = App {
+            store: &mut store,
+            api: &api,
+            refresh: false,
+        }
+        .maintainers(&"o/r".parse().unwrap())
+        .unwrap();
+        assert_eq!(out["partial"], false);
+        assert_eq!(out["meta"]["cached"], complete && !truncated);
+        assert_eq!(api.calls.get(), usize::from(!complete || truncated));
+    }
 }
 
 fn maaend_issue(number: u64, pr: u64, linked: bool) -> Value {
@@ -1447,9 +1539,19 @@ fn evidence_bounded_batches_preserve_list_order_and_unknown_tail() {
         })
         .unwrap();
     for last in [1000, 975, 950, 925] {
-        api.graphql
-            .borrow_mut()
-            .push(counts_page(&((last - 24)..=last).collect::<Vec<_>>()));
+        let mut page = counts_page(&((last - 24)..=last).collect::<Vec<_>>());
+        if last == 1000 {
+            let links = &mut page["data"]["repository"]["i24"]["allLinks"];
+            links["pageInfo"]["hasNextPage"] = json!(true);
+            links["nodes"] = (1..=10)
+                .map(|number| {
+                    json!({
+                        "number":number, "state":"CLOSED", "repository":{"nameWithOwner":"o/r"}
+                    })
+                })
+                .collect();
+        }
+        api.graphql.borrow_mut().push(page);
     }
     let out = App {
         store: &mut store,
@@ -1460,10 +1562,12 @@ fn evidence_bounded_batches_preserve_list_order_and_unknown_tail() {
     .unwrap();
     let shown = out["unmarked"].as_array().unwrap();
     assert_eq!(shown.len(), 1000);
+    assert_eq!(shown[0]["closed_unmerged_prs_count"], 10);
     for (index, row) in shown.iter().enumerate() {
         assert_eq!(row["number"], 1000 - index);
-        assert_eq!(row["closed_unmerged_prs_count_complete"], index < 100);
-        assert_eq!(row["closed_unmerged_prs_count_truncated"], index >= 100);
+        let bounded = index == 0 || index >= 100;
+        assert_eq!(row["closed_unmerged_prs_count_complete"], !bounded);
+        assert_eq!(row["closed_unmerged_prs_count_truncated"], bounded);
         assert_eq!(row["closed_unmerged_prs_count"].is_null(), index >= 100);
     }
     let again = App {
@@ -1520,10 +1624,11 @@ fn evidence_history_cap_preserves_unread_prs() {
         .collect();
     response["data"]["repository"]["issueOrPullRequest"]["allLinks"]["nodes"] = json!(nodes);
     api.graphql.borrow_mut().push(response);
+    let message = format!("API rate limit exceeded {}", "界".repeat(300));
     for _ in 0..5 {
         api.graphql
             .borrow_mut()
-            .push(json!({"errors":[{"message":"timeout"}]}));
+            .push(json!({"errors":[{"message":message}]}));
     }
     let out = App {
         store: &mut store,
@@ -1536,6 +1641,11 @@ fn evidence_history_cap_preserves_unread_prs() {
     let prs = out["issue"]["closed_unmerged_prs"].as_array().unwrap();
     assert_eq!(prs.len(), 7);
     assert_eq!(prs[4]["history"]["unavailable"], "read_failed");
+    let error = prs[4]["history"]["error"].as_str().unwrap();
+    assert!(error.contains("API rate limit exceeded"));
+    assert_eq!(error.chars().count(), 300);
+    assert!(error.ends_with('…'));
+    assert!(prs[5]["history"].get("error").is_none());
     assert_eq!(prs[5]["history"]["truncated"], true);
     assert_eq!(prs[6]["history"]["closure"]["status"], "unknown");
 }
