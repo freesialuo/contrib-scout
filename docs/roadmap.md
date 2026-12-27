@@ -2,24 +2,31 @@
 
 取舍标准见 [design.md 的“定位和边界”](design.md#定位和边界)。这里只列方向和先后，具体进度以 issue 为准。
 
-agent 的常见流程是：搜索 issue → 看这个 issue 和它的仓库 → 读 `policy` → 用 `--grep` 细查 → 打标记。普通 agent 走这条路会碰到的问题才留着，其他的关掉，真有人遇到再重开。
+## 0.7.0：做减法
 
-## 1. 不误导 agent
+工具只做两件事：同一个 GitHub 请求只发一次，以及让每个 agent 都看到别人留下的结论。一项功能该不该留，这样分：
 
-- `GH_HOST` 会把别的服务器的数据混进来（[#82](https://github.com/freesialuo/contrib-scout/issues/82)）。
-- 拉取列表期间发生的更新没有提示（[#75](https://github.com/freesialuo/contrib-scout/issues/75)）。
+- 对每个 agent 都一样的，缓存。
+- 查起来费劲、别人也用得上的结论，由 agent 写成标记。
+- 取决于 agent 这次想做什么的，由 agent 临场判断。
 
-## 2. 少发请求，多 agent 一起用更稳
+按这个标准，保留 `search`、`issue`、`mark`、`unmark`、`marks`、`tags`，删除 `policy`、`issues`、`maintainers`、历史 PR 讨论和计数、维护者立场，以及相近标签提示。规则文件和历史 PR 由 agent 用 `gh` 查，skill 里给出现成命令。依据、步骤和代价见 [#118](https://github.com/freesialuo/contrib-scout/issues/118)。
 
-- 每打一个标记，下一次列表就重新请求 PR 计数（[#79](https://github.com/freesialuo/contrib-scout/issues/79)）。
+[#75](https://github.com/freesialuo/contrib-scout/issues/75) 和 [#79](https://github.com/freesialuo/contrib-scout/issues/79) 随 #118 一起解决，不单独修。
+
+## 之后
+
+这几项和保留下来的部分有关，随时可以修：
+
 - 多个 agent 同时首次启动时可能报数据库被锁（[#76](https://github.com/freesialuo/contrib-scout/issues/76)）。
-
-## 3. 安装
-
+- `GH_HOST` 会把别的服务器的数据混进来（[#82](https://github.com/freesialuo/contrib-scout/issues/82)）。
 - Windows 程序依赖 VC++ 运行库，干净的系统上可能打不开（[#93](https://github.com/freesialuo/contrib-scout/issues/93)）。
+
+普通 agent 会碰到的问题才留着，其他的关掉，真有人遇到再重开。
 
 ## 不做
 
 - 替 agent 判断或预先标记仓库。
 - 门禁、配额、写 GitHub。
-- 解析文档的格式和结构。`policy` 只按文件名找、按关键词搜，原文照给。
+- 解析文档的格式和结构。
+- 转发任意 GraphQL 或 REST 请求的通用命令。少见的查询各写各的，缓存很难共用，直接用 `gh` 就行。
