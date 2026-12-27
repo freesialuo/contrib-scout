@@ -253,7 +253,7 @@ fn query_marks(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Res
 fn columns(target: &Target) -> (String, i64) {
     match target {
         Target::Repo(repo) => (repo.key(), 0),
-        Target::Issue(repo, number) => (repo.key(), i64::try_from(*number).unwrap_or(i64::MAX)),
+        Target::Issue(repo, number) => (repo.key(), number.get()),
     }
 }
 

@@ -2,7 +2,7 @@
 //! (`owner/repo#123`). Keys are lowercased, because GitHub names are
 //! case-insensitive and two agents must land on the same row.
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
 use std::fmt;
 use std::str::FromStr;
@@ -90,18 +90,32 @@ impl FromStr for Repo {
     }
 }
 
+/// A SQLite integer greater than zero. Zero names the repository itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IssueNumber(i64);
+
+impl IssueNumber {
+    pub fn new(number: i64) -> Option<Self> {
+        (number > 0).then_some(Self(number))
+    }
+
+    pub fn get(self) -> i64 {
+        self.0
+    }
+}
+
 /// What a mark is attached to.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
     Repo(Repo),
-    Issue(Repo, u64),
+    Issue(Repo, IssueNumber),
 }
 
 impl fmt::Display for Target {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Repo(repo) => write!(f, "{repo}"),
-            Self::Issue(repo, number) => write!(f, "{repo}#{number}"),
+            Self::Issue(repo, number) => write!(f, "{repo}#{}", number.get()),
         }
     }
 }
@@ -126,11 +140,11 @@ impl FromStr for Target {
     }
 }
 
-fn parse_number(text: &str, input: &str) -> Result<u64> {
-    match text.parse::<u64>() {
-        Ok(number) if number > 0 => Ok(number),
-        _ => bail!("bad issue number in {input:?}"),
-    }
+fn parse_number(text: &str, input: &str) -> Result<IssueNumber> {
+    text.parse::<i64>()
+        .ok()
+        .and_then(IssueNumber::new)
+        .ok_or_else(|| anyhow!("bad issue number in {input:?}"))
 }
 
 /// What an agent said about a target; the note and tags carry the precise
@@ -222,6 +236,27 @@ mod tests {
         }
         let repo: Repo = "https://github.com/O/R#readme".parse().unwrap();
         assert_eq!(repo.key(), "o/r");
+    }
+
+    #[test]
+    fn issue_numbers_fit_the_database_key() {
+        assert!("o/r#-1".parse::<Target>().is_err());
+        let max = i64::MAX as u64;
+        for prefix in [
+            "o/r#",
+            "github.com/o/r#",
+            "https://github.com/o/r/issues/",
+            "https://github.com/o/r/pull/",
+        ] {
+            for number in [1, max] {
+                let target: Target = format!("{prefix}{number}").parse().unwrap();
+                assert_eq!(target.to_string(), format!("o/r#{number}"));
+            }
+            for number in [0, max + 1, u64::MAX] {
+                let input = format!("{prefix}{number}");
+                assert!(input.parse::<Target>().is_err(), "{input}");
+            }
+        }
     }
 
     #[test]
