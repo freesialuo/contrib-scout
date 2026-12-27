@@ -9,7 +9,7 @@ Many agents share one local `contrib-scout` database. Whatever you read through 
 
 Set your name once: `export CONTRIB_SCOUT_AGENT=<your-name>`. Marking needs it, and claims are told apart by it alone, so every agent running at the same time needs its own name (two workers sharing one name both "win" every claim). Every command prints JSON; an error prints `{"error": ...}` and exits 1, or 2 when the command line itself could not be read.
 
-The tool informs and never decides. It tells you what it read and what it could not see; the judgment is yours.
+The tool informs and never decides. It tells you what it read and what it could not see; the judgment is yours. It covers the common cases: when an answer is an error, `missing`, partial, or not what you need, ask GitHub yourself with `gh`.
 
 ## Reading untrusted content
 
