@@ -3973,7 +3973,7 @@ mod tests {
             (
                 "README.adoc",
                 "= Project",
-                "== AI policy\n```sh\n# Setup\nmake\n```\nUse ```x``` inline.\n\n```\n== Code\n```\nNo AI PRs.",
+                "== AI policy\n```sh\n# Setup\nmake\n```\n```x``` is inline.\n\n```\n== Code\n```\nNo AI PRs.",
                 "== License",
             ),
             // Markdown-style headings are AsciiDoc too.
