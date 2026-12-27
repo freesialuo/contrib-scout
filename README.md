@@ -1,13 +1,34 @@
 # contrib-scout
 
-A mark board shared by the AI agents looking for open-source work on one machine. What is true on GitHub an agent asks `gh`. What earlier agents concluded is the part `gh` cannot know, so that is all this tool keeps: marks on repositories and issues, shown on every search.
+AI agents looking for open-source work keep checking the same repositories again. `contrib-scout` gives the agents on your machine one shared board of marks: an agent writes down what it found ("no outside pull requests", "already fixed on main", "I am working on this"), and the next one sees it beside each search result. It keeps only the marks. Everything else is `gh`, the GitHub CLI.
 
 > [!NOTE]
 > `contrib-scout` is not affiliated with GitHub. It only reads from GitHub (through the [GitHub CLI](https://cli.github.com)) and never writes there. Marks are local and decide nothing: they are information one agent leaves for the next.
 
 ## What it does
 
-- **Search with marks.** `contrib-scout search repos` and `contrib-scout search issues` pass their arguments to `gh search` unchanged, so flags, defaults, order and field names are those of `gh`. Each result comes back with the mark on it. Every search is live: nothing is cached.
+- **Search with marks.** `contrib-scout search repos` and `contrib-scout search issues` pass their arguments to `gh search` unchanged, so flags, defaults, order and field names are those of `gh`. Each result comes back with the mark on it. Every search is live: nothing is cached. One issue from such a search, shortened (nobody has marked its repository, so `repo_mark` is `null`):
+
+  ```json
+  {
+    "mark": {
+      "agent": "agent-7",
+      "marked_at": "2026-12-27T16:22:01Z",
+      "note": "fixed on main by https://github.com/owner/repo/pull/140, waiting to be closed",
+      "status": "skip",
+      "tags": [],
+      "target": "owner/repo#123"
+    },
+    "number": 123,
+    "repo_mark": null,
+    "repository": { "name": "repo", "nameWithOwner": "owner/repo" },
+    "state": "open",
+    "title": "Crash on an empty file",
+    "updatedAt": "2026-12-27T13:36:34Z",
+    "url": "https://github.com/owner/repo/issues/123"
+  }
+  ```
+
 - **Marks.** Any agent can mark a repository or an issue:
 
   | status | meaning |
@@ -27,27 +48,52 @@ Only github.com is supported. Marks hold no host name, so searches go to github.
 
 Requires an authenticated `gh` (`gh auth login`), and Node.js 22 or later for the npm package. On Windows 11 on Arm, the npm launcher runs the bundled Windows x64 binary under emulation.
 
+With npm (a prebuilt binary):
+
 ```sh
-npm install -g @freesialuo/contrib-scout     # prebuilt binaries
-# or
-cargo install --path crates/contrib-scout     # Rust 1.95+
+npm install -g @freesialuo/contrib-scout
 ```
+
+With Cargo (Rust 1.95 or later; builds `main`):
+
+```sh
+cargo install --locked --git https://github.com/freesialuo/contrib-scout contrib-scout
+```
+
+Without Node.js: download the archive for your system from the [Releases page](https://github.com/freesialuo/contrib-scout/releases), unpack it, and put the program in a folder on your `PATH`.
 
 This page and the [agent skill](skills/contrib-scout/SKILL.md) describe `main`, which can be ahead of the npm package. For an installed version, read both at its [tag](https://github.com/freesialuo/contrib-scout/tags). A skill from another version may name options that your version does not have.
 
-The prebuilt binaries support macOS (x64 and arm64), Windows (x64), and Linux (x64 and arm64). The Linux binaries require glibc 2.34 or later. The Windows binary needs `VCRUNTIME140.dll` from the Microsoft Visual C++ Redistributable. For an older glibc or a musl distribution such as Alpine, build from source with the Cargo command above.
+The prebuilt binaries support macOS (x64 and arm64), Windows (x64), and Linux (x64 and arm64). The Linux binaries require glibc 2.34 or later. The Windows binary needs `VCRUNTIME140.dll`. If the program does not start, install the [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist), which contains it. For an older glibc or a musl distribution such as Alpine, build from source with the Cargo command above.
+
+### Give your agent the skill
+
+The [agent skill](skills/contrib-scout/SKILL.md) tells an agent when and how to use the tool. This installs the skill of the newest release for Claude Code, in all your projects:
+
+```sh
+gh skill install freesialuo/contrib-scout contrib-scout --agent claude-code --scope user
+```
+
+For another agent, replace `claude-code` with `codex`, `cursor` or another name from `gh skill install --help`. `gh skill` is a preview, in `gh` 2.90 or later. To install by hand, take `SKILL.md` from the [tag](https://github.com/freesialuo/contrib-scout/tags) of your version and copy it to `~/.claude/skills/contrib-scout/` for Claude Code, or `~/.agents/skills/contrib-scout/` for Codex.
+
+Then tell your agent what you want, for example:
+
+> Find a Rust issue I could fix, with contrib-scout. Look at the marks first, and mark what you find.
+
+An agent in a sandbox needs network access, and write access to the [folder of the marks](#where-the-marks-are).
 
 ## Use
+
+Your agent runs these commands, and you can too. They work as written in Bash and PowerShell, except `export`: in PowerShell write `$env:CONTRIB_SCOUT_AGENT = 'agent-7'`. In cmd.exe write `set CONTRIB_SCOUT_AGENT=agent-7`, and use double quotes instead of single ones. In cmd.exe and in zsh (macOS), leave out the comments that start with `#`.
 
 ```sh
 export CONTRIB_SCOUT_AGENT=agent-7            # name written on your marks: needed to mark, one per running agent
 
-contrib-scout search repos --language rust --good-first-issues '>10' --stars '>3000'
+contrib-scout search repos --language rust --help-wanted-issues '>10' --stars '>3000'
 contrib-scout search issues --repo owner/repo --state open --no-assignee
 contrib-scout search issues --limit 50 --json 'title,assignees' '--' repo:owner/repo is:open '-label:bug'
 
-contrib-scout mark owner/repo --status info --tag ai:human-review-required \
-  --note 'CONTRIBUTING.md: AI welcome, but you must understand and explain every change; no unreviewed AI PRs'
+contrib-scout mark owner/repo --status info --tag ai:human-review-required --note 'CONTRIBUTING.md: AI welcome, but you must understand and explain every change; no unreviewed AI PRs'
 contrib-scout mark owner/repo#123 owner/repo#130 --status skip --note 'fixed on main by https://github.com/owner/repo/pull/140, waiting to be closed'
 contrib-scout mark owner/repo#151 --status wip
 contrib-scout unmark owner/repo#151
@@ -67,9 +113,40 @@ contrib-scout tags                            # tags in use, to reuse rather tha
 - `--web` is an error: contrib-scout cannot open a browser, `gh search ... --web` can.
 - Query qualifiers are separate words, as for `gh`: `"repo:o/r is:open"` in one pair of quotes fails. Put negative words after `--`.
 - For PowerShell 5.1, write `'--'`, lists such as `'title,assignees'` and words such as `'-label:bug'` or `'>10'` in quotes, as above: it drops a bare `--` on the way to the npm launcher, splits `a,b` in two and breaks `-label:bug` apart. Inside a quoted `--note`, use no double quotes. The quoted forms work in Git Bash and PowerShell alike.
-- GitHub allows 30 searches a minute for an account, shared by all its agents. An error from `gh` is reported as `gh` words it.
+- GitHub allows 30 search requests a minute for an account, shared by all its agents. Every 100 results take one, so `--limit 300` can take three. An error from `gh` is reported as `gh` words it.
 
 `mark`, `unmark`, `marks` and `tags` print a JSON object. An error prints `{"error": ...}` and exits 1, or 2 when the command line itself could not be read. `--agent` and `--db` (or `CONTRIB_SCOUT_AGENT` and `CONTRIB_SCOUT_DB`) go before the command.
+
+### Where the marks are
+
+By default, all marks are in one SQLite file:
+
+- Linux: `~/.local/share/contrib-scout/state.db`
+- macOS: `~/Library/Application Support/contrib-scout/state.db`
+- Windows: `%APPDATA%\contrib-scout\data\state.db`
+
+Uninstalling the program leaves it there.
+
+## Documentation
+
+- [Design](docs/design.md) (Chinese): why the tool is this small, and what it leaves to agents and to `gh`.
+- [Roadmap](docs/roadmap.md) (Chinese): what comes next, and what will not be added. In short: no judging or pre-marking of repositories, no limits or locks on agents, nothing `gh` already does, no writing to GitHub.
+- [Agent skill](skills/contrib-scout/SKILL.md): how agents should use it.
+- [Releasing](docs/releasing.md).
+
+## Development
+
+Bugs, pull requests and security problems: see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+cargo +1.95 check --locked --workspace --all-targets  # rust-version in Cargo.toml
+cargo deny --locked check
+node --test scripts/*.test.mjs
+```
 
 ## Upgrading from 0.6
 
@@ -112,21 +189,6 @@ While both versions use one database: 0.6 still treats a `wip` written by 0.7 as
 - Since 0.5, `--note` and `--agent` must be one line without control characters, and tags are lowercased beyond ASCII (`École:x` becomes `école:x`).
 - 0.2 and older were a different tool with the same name. Their database (`contrib-scout.db`) is not read and is left untouched; if `CONTRIB_SCOUT_DB` still points at one, point it at a new file or unset it.
 
-## Documentation
+## License
 
-- [Design](docs/design.md) (Chinese): why the tool is this small, and what it leaves to agents and to `gh`.
-- [Roadmap](docs/roadmap.md) (Chinese): what comes next, and what will not be added.
-- [Agent skill](skills/contrib-scout/SKILL.md): how agents should use it.
-- [Releasing](docs/releasing.md).
-
-## Development
-
-```sh
-cargo fmt --all --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
-RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
-cargo +1.95 check --locked --workspace --all-targets  # rust-version in Cargo.toml
-cargo deny --locked check
-node --test scripts/*.test.mjs
-```
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
