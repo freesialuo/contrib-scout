@@ -1404,6 +1404,15 @@ fn asciidoc_delimiter(line: &str) -> bool {
         && line.bytes().all(|b| b == line.as_bytes()[0])
 }
 
+/// The line that closes the AsciiDoc block `line` opens: the delimiter again,
+/// or for Markdown's fenced code (three backticks and a language) a bare fence.
+fn asciidoc_block_end(line: &str) -> Option<&str> {
+    match line.strip_prefix("```") {
+        Some(language) => (!language.contains('`')).then_some("```"),
+        None => asciidoc_delimiter(line).then_some(line),
+    }
+}
+
 /// Legacy AsciiDoc titles have an underline within one character of the
 /// title's length. A block attribute or caption can precede a delimited
 /// block and is not a section title.
@@ -1456,7 +1465,7 @@ fn prefixed_headings(lines: &[&str], format: ReadmeFormat) -> Vec<Heading> {
             continue;
         }
         block = if format == ReadmeFormat::AsciiDoc {
-            asciidoc_delimiter(text).then_some(text)
+            asciidoc_block_end(text)
         } else {
             org_block(text, "#+BEGIN")
         };
@@ -4009,6 +4018,13 @@ mod tests {
                 "README.adoc",
                 "= Project",
                 "== AI policy\nTo build it\nrun:\n----\nmake\n----\n* foo\n----\nx\n----\nNo AI PRs.",
+                "== License",
+            ),
+            // So is Markdown's fenced code: its comments are not headings.
+            (
+                "README.adoc",
+                "= Project",
+                "== AI policy\n```sh\n# Setup\nmake\n```\n```x``` is inline.\n\n```\n== Code\n```\nNo AI PRs.",
                 "== License",
             ),
             // Markdown-style headings are AsciiDoc too.
