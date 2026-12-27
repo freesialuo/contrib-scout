@@ -78,6 +78,8 @@ issue 列表里的 `last_human_comment` / `maintainer_replied` 忽略 bot 评论
 
 `policy` 把超过 12 个目录上限的路径列在 `not_read`，目录名以 `/` 结尾。`other_docs` 先列本仓库的文档，再列 `owner/.github` 的文档链接；超过 30 个时，`other_docs_truncated` 为真。
 
+`--path` 也接受本仓库文件的 GitHub URL，去掉查询参数和锚点后作为缓存键，一律按 HEAD 读取；URL 里的 ref 不是默认分支时标 `ref_ignored`。ref 可能含斜杠，单看 URL 分不清 ref 和路径，所以除默认分支外都把第一段当作 ref。读不到就标 `missing`，另一种读法对应的已列出文件只写进 `note`，不代为改读。
+
 ## 刻意不做的
 
 v0.2 的门禁（gate start / gate pr）、本地 claim 租约、配额预留与共享暂停、策略复核提醒、gate 审计日志、sync/track 索引、doctor、config 文件。
