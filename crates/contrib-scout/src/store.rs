@@ -412,7 +412,11 @@ mod tests {
             .collect();
         assert_eq!(written.len(), 2);
         assert_eq!(written[0], written[1], "one write, one time");
-        assert!((before..=before + 5).contains(&written[0]), "{written:?}");
+        // SQLite reads a coarser clock, which can be a tick behind.
+        assert!(
+            (before - 1..=before + 5).contains(&written[0]),
+            "{written:?}"
+        );
         // And read back as that second.
         let read: i64 = store
             .conn

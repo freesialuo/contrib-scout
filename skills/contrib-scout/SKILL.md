@@ -36,7 +36,7 @@ contrib-scout marks --repo O/R
 
 - `community/profile` answers 404 for a fork: list the root, `.github` and `docs` instead.
 - Rules may sit in a linked file, also in the owner's `.github` repository.
-- A timeline URL in another repository is a fork: its merge fixes nothing here.
+- A timeline URL in another repository, usually a fork, fixes nothing here even if merged.
 - `closedByPullRequestsReferences` leaves out closed pull requests: use the timeline.
 
 ## Leave marks
