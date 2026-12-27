@@ -31,7 +31,7 @@ function main() {
     return;
   }
   if (isMuslLinux()) {
-    console.error('contrib-scout does not support musl libc (for example Alpine Linux); a glibc-based Linux is required.');
+    console.error('The prebuilt contrib-scout needs glibc and does not run on musl systems such as Alpine Linux. Build it from source instead: see https://github.com/freesialuo/contrib-scout#install');
     process.exitCode = 1;
     return;
   }

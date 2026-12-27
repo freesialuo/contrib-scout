@@ -70,8 +70,8 @@ enum Command {
         targets: Vec<Target>,
         #[arg(long, value_enum)]
         status: Status,
-        /// What you found, in one line (required for skip and info). Others
-        /// read it instead of the source, so be precise and cite where.
+        /// What you found and where, in your own words (required for skip and
+        /// info).
         #[arg(long, default_value = "")]
         note: String,
         /// Free-form tags, repeatable: ai:banned, ai:human-review-required,
