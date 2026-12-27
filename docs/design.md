@@ -28,7 +28,7 @@ agent 本来就能用 `gh` 查到这些信息。contrib-scout 的用处是让多
 
 一个 SQLite 文件（默认是用户数据目录下的 `state.db`：macOS 为 `~/Library/Application Support/contrib-scout/state.db`，Linux 为 `~/.local/share/contrib-scout/state.db`，Windows 在 `contrib-scout\data\` 下），两张数据表：
 
-- `cache(key, value, fetched_at)`：规范化后的 JSON 结果。key 形如 `issues:owner/repo`、`policy:owner/repo:v3`、`policy-file:owner/repo:<路径>`、`issue:owner/repo#12`、`search:repos:30::<query>`。只有完整的结果才写入：GraphQL 在数据旁边返回 `errors`、搜索结果形状不对，都算失败，不缓存。
+- `cache(key, value, fetched_at)`：规范化后的 JSON 结果。key 形如 `issues:owner/repo`、`policy:owner/repo:v3`、`policy-file:owner/repo:<路径>`、`issue:owner/repo#12`、`search:repos:30::<query>`。各部分只缓存完整结果。搜索时每页单独缓存，第一页沿用原来的键。GitHub 返回 `incomplete_results: true` 时，本次回答带 `incomplete: true`，不写缓存，也不覆盖已有的完整结果。
 - `marks(repo, number, status, note, tags, agent, marked_at, seen_at)`：`number = 0` 表示仓库本身。每个目标一行。`seen_at` 是打标记时 agent 所依据的那份缓存数据的获取时间。
 
 0.2 及更早版本的数据库（默认文件名 `contrib-scout.db`）布局不同，不读取也不迁移；把 `--db` 指向这样的文件会得到明确的报错。库的 `user_version` 为 10；版本一致时打开数据库不执行任何写语句，读命令因此不会排在写命令后面。
@@ -73,9 +73,13 @@ issue 列表里的 `last_human_comment` / `maintainer_replied` 忽略 bot 评论
 
 新标签不拦截：`mark` 照常写入从未出现过的标签；只有当已有标签看起来是同一个意思时（同命名空间，并且有相同或前 5 个字符相同的词，`required`、`needs`、`no` 这类泛词不算），才在输出的 `new_tags` 里列出来作为提示。没有相似标签就没有提示。
 
-“变更”规则只有一条：GitHub 上 issue 的 `updated_at` 晚于标记所依据的那份数据（`seen_at`；没有时退回标记时间），就视为标记过时，issue 回到 `changed_since_marked` 里重新给人看。用 `seen_at` 而不是标记时间，是因为 agent 判断时看的可能是最多 30 分钟前的缓存，缓存之后、标记之前的更新否则永远不会被提示。只认仍在有效期内的缓存行（issue 10 分钟、列表 30 分钟）：过期的行已经不会再被读到，不能代表标记者看到的内容，这时用标记时间。issue 自己的缓存和所在仓库的列表缓存都在有效期内时取较旧的一份：工具不知道标记者读的是哪一份，取旧的最多让一次更新被多提示一遍，取新的则可能把标记者没看到的更新藏起来。从搜索结果直接打的标记也用标记时间。仓库标记不会因为有新 push 而失效。
+列表只对最终标记判断“变更”。有效的 `wip` 即使收到新评论也留在 `marked`，`search --hide-marked` 仍会隐藏它。认领过期后回到 `unmarked`，带 `expired_wip: true`。单条 `issue` 仍报告更新。
+
+GitHub 上 issue 的 `updated_at` 晚于标记所依据的那份数据（`seen_at`；没有时退回标记时间），就视为标记过时，issue 回到 `changed_since_marked` 里重新给人看。用 `seen_at` 而不是标记时间，是因为 agent 判断时看的可能是最多 30 分钟前的缓存，缓存之后、标记之前的更新否则永远不会被提示。只认仍在有效期内的缓存行（issue 10 分钟、列表 30 分钟）：过期的行已经不会再被读到，不能代表标记者看到的内容，这时用标记时间。issue 自己的缓存和所在仓库的列表缓存都在有效期内时取较旧的一份：工具不知道标记者读的是哪一份，取旧的最多让一次更新被多提示一遍，取新的则可能把标记者没看到的更新藏起来。从搜索结果直接打的标记也用标记时间。仓库标记不会因为有新 push 而失效。
 
 ## 命令
+
+`search repos` 和 `search issues` 每次只取 `--page` 指定的那一页，默认第 1 页。`--limit` 指过滤前的每页条数（1–100，默认 30），只能翻到 GitHub 提供的前 1,000 条。`--hide-marked` 隐藏了结果且还有下一页时，返回 `next_page`，由 agent 决定是否继续。
 
 | 命令 | 请求 |
 |---|---|

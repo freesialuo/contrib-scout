@@ -65,6 +65,10 @@ contrib-scout tags                            # tags in use, to reuse rather tha
 
 Everything prints JSON (`policy --text` prints plain text); an error prints `{"error": ...}` and exits 1, or 2 when the command line itself could not be read. Global options: `--agent`, `--db` (or `CONTRIB_SCOUT_DB`), and `--refresh` (ask GitHub again even if the cache is fresh). Cache lifetimes: searches 6 h, policy files 24 h, issue lists 30 min, single issues 10 min.
 
+`search repos` and `search issues` fetch one page at a time. If `--hide-marked` hides results and more are available, repeat the query with `--page N` using the returned `next_page` and the same `--limit`. Each page is cached separately. GitHub exposes the first 1,000 results. An answer with `incomplete: true` is shown once and never cached.
+
+An update brings a skipped issue back into view. A live `wip` claim stays under `marked` in `issues` and hidden by `search --hide-marked` even when someone comments.
+
 In `issue` details, `linked_prs` holds GitHub's open closing links. Other open PRs with a current link to the issue in their body or title appear in `mentioned_in_prs`. Check the PR before assuming someone is working on it. `closed_unmerged_prs` and `merged_prs` give historical leads with titles and URLs.
 
 `cross_referenced_prs` keeps weaker timeline evidence in any state, including comments and references removed by edits. Follow `event_url` for context. If `pr_references_truncated` is true, check GitHub for additional links or earlier events.
@@ -81,6 +85,8 @@ Check `complete`, `truncated` and any `unavailable` fields before relying on cov
 Files are read at HEAD. A file that fits 3,000 characters is shown whole in the summary; of a longer one, `shown` and `matches` say how many matching lines are in the answer. `--path` takes a path as printed, including `owner/.github:FILE`, or any other path in the repository.
 
 ## Upgrading from 0.5
+
+Search now rejects `--limit` values outside 1–100 with exit code 2. The default is still 30. Use `--page` to request more results.
 
 `policy` no longer parses documents, so its output changed:
 

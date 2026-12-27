@@ -5,13 +5,20 @@ use std::cell::{Cell, RefCell};
 
 #[derive(Default)]
 struct FakeApi {
+    rest_params: RefCell<Vec<BTreeMap<String, String>>>,
     rest: RefCell<Vec<Value>>,
     graphql: RefCell<Vec<Value>>,
     calls: Cell<usize>,
 }
 
 impl gh::Api for FakeApi {
-    fn rest_get(&self, _path: &str, _params: &[(&str, String)]) -> Result<Value> {
+    fn rest_get(&self, _path: &str, params: &[(&str, String)]) -> Result<Value> {
+        self.rest_params.borrow_mut().push(
+            params
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        );
         self.calls.set(self.calls.get() + 1);
         Ok(self.rest.borrow_mut().remove(0))
     }
@@ -166,6 +173,7 @@ fn search_annotates_and_hides() {
     let args = |hide| SearchArgs {
         query: vec!["q".into()],
         limit: 30,
+        page: 1,
         sort: None,
         hide_marked: hide,
     };
@@ -759,9 +767,7 @@ fn duplicate_targets_are_processed_once() {
 
 /// Parses as `main` does.
 fn parse(argv: &[&str]) -> Result<Cli, clap::Error> {
-    Cli::try_parse_from(escape_search_words(
-        argv.iter().map(OsString::from).collect(),
-    ))
+    parse_cli(argv.iter().map(OsString::from).collect())
 }
 
 fn search_args(argv: &[&str]) -> (SearchArgs, Cli) {
@@ -772,6 +778,7 @@ fn search_args(argv: &[&str]) -> (SearchArgs, Cli) {
         } => SearchArgs {
             query: std::mem::take(&mut args.query),
             limit: args.limit,
+            page: args.page,
             sort: args.sort.take(),
             hide_marked: args.hide_marked,
         },
@@ -791,6 +798,8 @@ fn search_query_words_may_start_with_a_hyphen() {
             "issues",
             "--limit",
             "5",
+            "--page",
+            "2",
             "--sort",
             "updated",
             "--hide-marked",
@@ -808,6 +817,8 @@ fn search_query_words_may_start_with_a_hyphen() {
             "-label:bug",
             "--limit",
             "5",
+            "--page",
+            "2",
             "--sort",
             "updated",
             "--hide-marked",
@@ -819,6 +830,7 @@ fn search_query_words_may_start_with_a_hyphen() {
         let (args, cli) = search_args(&argv);
         assert_eq!(args.query, ["repo:x/y", "-label:bug"], "{argv:?}");
         assert_eq!(args.limit, 5);
+        assert_eq!(args.page, 2);
         assert_eq!(args.sort.as_deref(), Some("updated"));
         assert!(args.hide_marked && cli.refresh);
         assert_eq!(cli.agent.as_deref(), Some("a"));
@@ -893,34 +905,149 @@ fn usage_errors_are_one_json_message() {
 }
 
 #[test]
-fn search_cache_key_uses_the_limit_sent() {
+fn search_pages_are_separate_and_only_requested_on_demand() {
     let mut store = store("search-key");
     let api = FakeApi::default();
-    api.rest
-        .borrow_mut()
-        .push(json!({"total_count": 0, "items": []}));
-    for limit in [100, 500] {
+    store
+        .set_marks(
+            &["o/r".parse().unwrap()],
+            Status::Skip,
+            "archived",
+            &[],
+            "a",
+            false,
+        )
+        .unwrap();
+    let hidden = json!({"total_count": 1500, "items": [{"full_name": "o/r"}]});
+    api.rest.borrow_mut().extend([
+        hidden.clone(),
+        json!({"total_count": 1500, "items": [{"full_name": "o/new"}]}),
+        hidden,
+    ]);
+    let mut search = |page: &str, limit: &str| {
+        let cli = parse(&[
+            "cs",
+            "search",
+            "repos",
+            "--page",
+            page,
+            "q",
+            "--limit",
+            limit,
+            "--hide-marked",
+        ])
+        .unwrap();
         App {
             store: &mut store,
             api: &api,
             refresh: false,
         }
-        .search(
-            SearchArgs {
-                query: vec!["q".into()],
-                limit,
-                sort: None,
-                hide_marked: false,
-            },
-            true,
-        )
+        .dispatch(cli.command, "")
+        .unwrap()
+    };
+    let first = search("1", "1");
+    assert_eq!(first["items"], json!([]));
+    assert_eq!(first["next_page"], 2);
+    assert_eq!(api.calls.get(), 1);
+    let second = search("2", "1");
+    assert_eq!(second["items"][0]["repo"], "o/new");
+    assert!(second.get("next_page").is_none());
+    assert_eq!(search("1", "1")["meta"]["cached"], true);
+    assert!(search("34", "30").get("next_page").is_none());
+    let sent = api.rest_params.borrow();
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[1]["page"], "2");
+    assert_eq!(sent[2]["per_page"], "30");
+}
+
+#[test]
+fn incomplete_searches_are_never_served_from_cache() {
+    let mut store = store("partial-search");
+    // A partial row left by 0.5.
+    store
+        .fetch("search:issues:30::q", SEARCH_TTL, false, || {
+            Ok(json!({"total": 0, "items": [], "incomplete": true}))
+        })
         .unwrap();
-    }
-    assert_eq!(
-        api.calls.get(),
-        1,
-        "--limit 500 sends what --limit 100 sent"
-    );
+    let api = FakeApi::default();
+    let partial = json!({"total_count": 0, "items": [], "incomplete_results": true});
+    api.rest.borrow_mut().extend([
+        partial.clone(),
+        json!({"total_count": 1, "items": [{"repository_url": "https://api.github.com/repos/o/r", "number": 1}]}),
+        partial,
+    ]);
+    let mut search = |refresh| {
+        let cli = parse(&["cs", "search", "issues", "q"]).unwrap();
+        App {
+            store: &mut store,
+            api: &api,
+            refresh,
+        }
+        .dispatch(cli.command, "")
+        .unwrap()
+    };
+    let first = search(false);
+    assert_eq!(first["incomplete"], true);
+    assert_eq!(first["meta"]["cached"], false);
+    assert_eq!(search(false)["total"], 1);
+    assert_eq!(search(true)["incomplete"], true);
+    let again = search(false);
+    assert_eq!(again["items"][0]["number"], 1);
+    assert_eq!(again["meta"]["cached"], true);
+    assert_eq!(api.calls.get(), 3);
+}
+
+#[test]
+fn an_update_does_not_release_a_live_claim() {
+    let path = db_path("claimed");
+    let mut store = Store::open(&path).unwrap();
+    let api = FakeApi::default();
+    let updated = "2999-01-01T00:00:00Z";
+    let target = "o/r#1".parse().unwrap();
+    store
+        .set_marks(&[target], Status::Wip, "", &[], "a", true)
+        .unwrap();
+    api.graphql.borrow_mut().extend([
+        issues_page(vec![issue_node(1, updated)], None),
+        counts_page(&[1]),
+    ]);
+    api.rest.borrow_mut().push(json!({"total_count": 2, "items": [{
+        "repository_url": "https://api.github.com/repos/o/r", "number": 1, "updated_at": updated,
+    }]}));
+    let mut read = |args: &[&str]| {
+        App {
+            store: &mut store,
+            api: &api,
+            refresh: false,
+        }
+        .dispatch(parse(args).unwrap().command, "b")
+        .unwrap()
+    };
+    let list = ["cs", "issues", "o/r"];
+    let search = [
+        "cs",
+        "search",
+        "issues",
+        "q",
+        "--hide-marked",
+        "--page",
+        "2",
+        "--limit",
+        "1",
+    ];
+    let out = read(&list);
+    assert_eq!(out["marked"][0]["number"], 1);
+    assert_eq!(out["changed_since_marked"], json!([]));
+    let hidden = read(&search);
+    assert_eq!(hidden["hidden_marked"], 1);
+    assert!(hidden.get("next_page").is_none());
+    assert_eq!(api.rest_params.borrow()[0]["page"], "2");
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute("UPDATE marks SET marked_at = marked_at - 901", [])
+        .unwrap();
+    assert_eq!(read(&list)["unmarked"][0]["expired_wip"], true);
+    assert_eq!(read(&search)["items"][0]["number"], 1);
 }
 
 #[test]
@@ -1030,6 +1157,7 @@ fn list_and_search_pass_on_what_github_said_about_the_answer() {
         SearchArgs {
             query: vec!["q".into()],
             limit: 30,
+            page: 1,
             sort: None,
             hide_marked: false,
         },

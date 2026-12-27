@@ -60,15 +60,34 @@ fn search_result(body: &Value, items: Vec<Value>) -> Value {
     out
 }
 
-pub fn search_repos(api: &dyn Api, query: &str, limit: u32, sort: Option<&str>) -> Result<Value> {
+fn search_params(
+    query: &str,
+    limit: u32,
+    page: u32,
+    sort: Option<&str>,
+) -> Vec<(&'static str, String)> {
     let mut params = vec![
         ("q", query.to_owned()),
-        ("per_page", limit.clamp(1, 100).to_string()),
+        ("per_page", limit.to_string()),
+        ("page", page.to_string()),
     ];
     if let Some(sort) = sort {
         params.push(("sort", sort.to_owned()));
     }
-    let body = api.rest_get("search/repositories", &params)?;
+    params
+}
+
+pub fn search_repos(
+    api: &dyn Api,
+    query: &str,
+    limit: u32,
+    page: u32,
+    sort: Option<&str>,
+) -> Result<Value> {
+    let body = api.rest_get(
+        "search/repositories",
+        &search_params(query, limit, page, sort),
+    )?;
     let items: Vec<Value> = search_items(&body, "repos")?
         .iter()
         .map(|item| {
@@ -89,15 +108,14 @@ pub fn search_repos(api: &dyn Api, query: &str, limit: u32, sort: Option<&str>) 
     Ok(search_result(&body, items))
 }
 
-pub fn search_issues(api: &dyn Api, query: &str, limit: u32, sort: Option<&str>) -> Result<Value> {
-    let mut params = vec![
-        ("q", query.to_owned()),
-        ("per_page", limit.clamp(1, 100).to_string()),
-    ];
-    if let Some(sort) = sort {
-        params.push(("sort", sort.to_owned()));
-    }
-    let body = api.rest_get("search/issues", &params)?;
+pub fn search_issues(
+    api: &dyn Api,
+    query: &str,
+    limit: u32,
+    page: u32,
+    sort: Option<&str>,
+) -> Result<Value> {
+    let body = api.rest_get("search/issues", &search_params(query, limit, page, sort))?;
     let items: Vec<Value> = search_items(&body, "issues")?
         .iter()
         .map(|item| {
@@ -750,11 +768,11 @@ mod issue_tests {
             json!([]),
         ] {
             let api = Fake::new([body.clone(), body]);
-            assert!(search_repos(&api, "q", 10, None).is_err());
-            assert!(search_issues(&api, "q", 10, None).is_err());
+            assert!(search_repos(&api, "q", 10, 1, None).is_err());
+            assert!(search_issues(&api, "q", 10, 1, None).is_err());
         }
         let api = Fake::new([json!({"message": "API rate limit exceeded"})]);
-        let error = search_repos(&api, "q", 10, None).unwrap_err();
+        let error = search_repos(&api, "q", 10, 1, None).unwrap_err();
         assert!(error.to_string().contains("rate limit"), "{error}");
     }
 
@@ -764,10 +782,10 @@ mod issue_tests {
             json!({"total_count": 1, "incomplete_results": true, "items": [{"full_name": "o/r"}]}),
             json!({"total_count": 0, "incomplete_results": false, "items": []}),
         ]);
-        let out = search_repos(&api, "q", 10, None).unwrap();
+        let out = search_repos(&api, "q", 10, 1, None).unwrap();
         assert_eq!(out["incomplete"], true);
         assert_eq!(out["items"][0]["repo"], "o/r");
-        let out = search_issues(&api, "q", 10, None).unwrap();
+        let out = search_issues(&api, "q", 10, 1, None).unwrap();
         assert_eq!(out.get("incomplete"), None);
         assert_eq!(out["items"], json!([]));
     }
