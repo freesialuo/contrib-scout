@@ -5,6 +5,7 @@
 //! written by column name, its cache tables and its `user_version` are left
 //! alone, so those versions can go on using it.
 
+use crate::mark::Change;
 use crate::model::{Repo, Status, Target};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, TransactionBehavior};
@@ -97,17 +98,12 @@ impl Store {
         Ok(Self { conn })
     }
 
-    /// Writes the mark on every target in one transaction, over whatever
-    /// mark is there, and returns the marks it replaced.
-    pub fn set_marks(
+    /// Writes all the marks in one transaction and returns the marks they replaced.
+    pub fn set_marks<'a>(
         &mut self,
-        targets: &[Target],
-        status: Status,
-        note: &str,
-        tags: &[String],
+        entries: impl IntoIterator<Item = (&'a Target, &'a Change)>,
         agent: &str,
     ) -> Result<Vec<Mark>> {
-        let tags = serde_json::to_string(tags)?;
         // The write lock is taken first, so a busy file is waited for
         // instead of failing halfway.
         let tx = self
@@ -116,8 +112,10 @@ impl Store {
         // Read once: every target of one write gets the same time.
         let now: i64 = tx.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
         let mut replaced = Vec::new();
-        for target in targets {
-            replaced.extend(mark_in(&tx, target)?);
+        for (i, (target, change)) in entries.into_iter().enumerate() {
+            let context = || format!("entry {} ({target})", i + 1);
+            let previous = mark_in(&tx, target).with_context(context)?;
+            let tags = serde_json::to_string(&change.tags)?;
             let (repo, number) = columns(target);
             // REPLACE writes a new row. In a file 0.6 also uses, that clears
             // its `seen_at` column: 0.6 would date this mark by the copy the
@@ -126,8 +124,18 @@ impl Store {
                 &format!(
                     "INSERT OR REPLACE INTO marks ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
                 ),
-                params![repo, number, status.as_str(), note, tags, agent, now],
-            )?;
+                params![
+                    repo,
+                    number,
+                    change.status.as_str(),
+                    change.note,
+                    tags,
+                    agent,
+                    now
+                ],
+            )
+            .with_context(context)?;
+            replaced.extend(previous);
         }
         tx.commit()?;
         Ok(replaced)
@@ -261,8 +269,9 @@ mod tests {
         let repo: Target = "A/B".parse().unwrap();
         let issue: Target = "a/b#7".parse().unwrap();
         let both = [repo.clone(), issue.clone()];
+        let wip = Change::new(Status::Wip, "", &["ai:banned".into()]).unwrap();
         let first = store
-            .set_marks(&both, Status::Wip, "", &["ai:banned".into()], "x")
+            .set_marks(both.iter().map(|t| (t, &wip)), "x")
             .unwrap();
         assert!(first.is_empty());
         let mark = store.mark(&repo).unwrap().unwrap();
@@ -274,9 +283,8 @@ mod tests {
         // Anyone writes over any mark, a `wip` and their own included.
         for (agent, status) in [("y", Status::Skip), ("y", Status::Wip), ("z", Status::Info)] {
             let before = store.mark(&issue).unwrap().unwrap();
-            let replaced = store
-                .set_marks(std::slice::from_ref(&issue), status, "note", &[], agent)
-                .unwrap();
+            let change = Change::new(status, "note", &[]).unwrap();
+            let replaced = store.set_marks([(&issue, &change)], agent).unwrap();
             assert_eq!(replaced, [before]);
             let now = store.mark(&issue).unwrap().unwrap();
             assert_eq!((now.status, now.agent.as_str()), (status, agent));
@@ -300,8 +308,9 @@ mod tests {
             .iter()
             .map(|t| t.parse().unwrap())
             .collect();
+        let change = Change::new(Status::Shortlist, "", &[]).unwrap();
         store
-            .set_marks(&targets, Status::Shortlist, "", &[], "x")
+            .set_marks(targets.iter().map(|t| (t, &change)), "x")
             .unwrap();
         store
             .conn
@@ -362,9 +371,8 @@ mod tests {
         // The time it was given, to the second.
         assert_eq!(mark.marked_at, "2026-01-02T03:04:05Z");
         assert_eq!(store.marks(None).unwrap().len(), 2);
-        let replaced = store
-            .set_marks(std::slice::from_ref(&issue), Status::Wip, "", &[], "b")
-            .unwrap();
+        let change = Change::new(Status::Wip, "", &[]).unwrap();
+        let replaced = store.set_marks([(&issue, &change)], "b").unwrap();
         assert_eq!(replaced, [mark]);
         store.unmark(&["o/r".parse().unwrap()]).unwrap();
         // Nothing but the marks changed.
@@ -401,8 +409,9 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64;
+        let change = Change::new(Status::Wip, "", &[]).unwrap();
         store
-            .set_marks(&targets, Status::Wip, "", &[], "x")
+            .set_marks(targets.iter().map(|t| (t, &change)), "x")
             .unwrap();
         let mut statement = store.conn.prepare("SELECT marked_at FROM marks").unwrap();
         let written: Vec<i64> = statement

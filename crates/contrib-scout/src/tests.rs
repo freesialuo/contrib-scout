@@ -436,6 +436,159 @@ fn skip_and_info_need_a_note() {
 }
 
 #[test]
+fn mark_file_writes_each_entry_and_reports_what_it_replaced() {
+    let path = db_path("mark-file");
+    let file = path.with_file_name("marks.json");
+    let out = call(&path, &["mark", "O/R", "o/r", "--status", "wip"]).unwrap();
+    assert_eq!(
+        out,
+        json!({
+            "marked": ["o/r"], "status": "wip", "note": "", "tags": [],
+            "agent": "a", "replaced": []
+        })
+    );
+    let before = call(&path, &["marks"]).unwrap();
+    std::fs::write(
+        &file,
+        r#"[
+        {"target":"O/R#2","status":"info","note":"  已有 PR  ","tags":["Z","a","z"]},
+        {"target":"github.com/O/R","status":"shortlist","note":"check tests","tags":["tests"]},
+        {"target":"o/r#1","status":"wip"}
+    ]"#,
+    )
+    .unwrap();
+    let out = call(&path, &["mark", "--file", file.to_str().unwrap()]).unwrap();
+    assert_eq!(out["marked"], json!(["o/r#2", "o/r", "o/r#1"]));
+    assert_eq!(out["agent"], "a");
+    assert_eq!(out["replaced"], before["marks"]);
+    let after = call(&path, &["marks"]).unwrap();
+    let time = &after["marks"][0]["marked_at"];
+    assert!(time.is_string());
+    assert_eq!(
+        after["marks"],
+        json!([
+            {"target":"o/r","status":"shortlist","note":"check tests","tags":["tests"],"agent":"a","marked_at":time},
+            {"target":"o/r#1","status":"wip","note":"","tags":[],"agent":"a","marked_at":time},
+            {"target":"o/r#2","status":"info","note":"已有 PR","tags":["a","z"],"agent":"a","marked_at":time}
+        ])
+    );
+}
+
+#[test]
+fn mark_file_names_the_bad_entry_and_leaves_the_board_alone() {
+    let path = db_path("bad-entry");
+    let file = path.with_file_name("marks.json");
+    call(&path, &["mark", "o/r#2", "--status", "wip"]).unwrap();
+    let before = call(&path, &["marks"]).unwrap();
+    let args = ["mark", "--file", file.to_str().unwrap()];
+    for (bad, reason) in [
+        (json!({"target":"o/r","status":"info"}), "note"),
+        (json!({"target":"o/r","status":"skip","note":"  "}), "note"),
+        (
+            json!({"target":"o/r","status":"wip","note":"a\nb"}),
+            "one line",
+        ),
+        (json!({"target":"o/r#0","status":"wip"}), "issue number"),
+        (
+            json!({"target":"https://github.com/O/R/pull/2","status":"wip"}),
+            "duplicate",
+        ),
+        (json!({"target":"o/r","status":"done"}), "status"),
+        (
+            json!({"target":"o/r","status":"wip","tags":["a b"]}),
+            "bad tag",
+        ),
+        (json!({"target":"o/r","status":"wip","tags":[42]}), "string"),
+        (json!({"target":"o/r"}), "status"),
+        (json!({"status":"wip"}), "target"),
+        (json!({"target":"o/r","status":"wip","tag":["x"]}), "tag"),
+        (json!(["o/r", "wip", "", []]), "object"),
+    ] {
+        let entries = json!([{"target":"o/r#2","status":"shortlist"}, bad]);
+        std::fs::write(&file, entries.to_string()).unwrap();
+        let error = format!("{:#}", call(&path, &args).unwrap_err());
+        assert!(
+            error.contains("entry 2") && error.contains(reason),
+            "{error}"
+        );
+        assert_eq!(call(&path, &["marks"]).unwrap(), before);
+    }
+    std::fs::write(
+        &file,
+        r#"[{"target":"o/r","status":"wip","status":"info"}]"#,
+    )
+    .unwrap();
+    let error = format!("{:#}", call(&path, &args).unwrap_err());
+    assert!(
+        error.contains("entry 1") && error.contains("duplicate field"),
+        "{error}"
+    );
+    for bytes in [&b"{}"[..], b"[]", b"[", b"[\xff]"] {
+        std::fs::write(&file, bytes).unwrap();
+        assert!(call(&path, &args).is_err());
+        assert_eq!(call(&path, &["marks"]).unwrap(), before);
+    }
+}
+
+#[test]
+fn mark_file_rolls_back_a_database_error_after_a_replacement() {
+    let path = db_path("rollback");
+    let file = path.with_file_name("marks.json");
+    call(&path, &["mark", "o/r", "--status", "wip"]).unwrap();
+    let before = call(&path, &["marks"]).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_second BEFORE INSERT ON marks
+             WHEN NEW.number = 2 AND (SELECT status FROM marks WHERE number = 0) = 'shortlist'
+             BEGIN SELECT RAISE(ABORT, 'second insert failed'); END;",
+        )
+        .unwrap();
+    std::fs::write(
+        &file,
+        r#"[
+        {"target":"o/r","status":"shortlist"},
+        {"target":"o/r#2","status":"wip"}
+    ]"#,
+    )
+    .unwrap();
+    let error = call(&path, &["mark", "--file", file.to_str().unwrap()]).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("entry 2 (o/r#2)") && message.contains("second insert failed"),
+        "{message}"
+    );
+    assert_eq!(call(&path, &["marks"]).unwrap(), before);
+}
+
+#[test]
+fn mark_file_is_an_alternative_to_positional_marks() {
+    for extra in [
+        &["o/r"][..],
+        &["--status", "wip"],
+        &["--note", ""],
+        &["--tag", "x"],
+    ] {
+        let mut args = vec!["cs", "mark", "--file", "marks.json"];
+        args.extend(extra);
+        assert_eq!(
+            parse(&args).err().unwrap().kind(),
+            ErrorKind::ArgumentConflict
+        );
+    }
+    for args in [
+        &["cs", "mark"][..],
+        &["cs", "mark", "o/r"],
+        &["cs", "mark", "--status", "wip"],
+    ] {
+        assert_eq!(
+            parse(args).err().unwrap().kind(),
+            ErrorKind::MissingRequiredArgument
+        );
+    }
+}
+
+#[test]
 fn marking_needs_an_agent_name() {
     let path = db_path("anon");
     let db = path.to_str().unwrap();
