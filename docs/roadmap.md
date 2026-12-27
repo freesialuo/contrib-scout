@@ -14,10 +14,9 @@ agent 的常见流程是：搜索 issue → 看这个 issue 和它的仓库 → 
 - 每打一个标记，下一次列表就重新请求 PR 计数（[#79](https://github.com/freesialuo/contrib-scout/issues/79)）。
 - 多个 agent 同时首次启动时可能报数据库被锁（[#76](https://github.com/freesialuo/contrib-scout/issues/76)）。
 
-## 3. 安装和测试
+## 3. 安装
 
 - Windows 程序依赖 VC++ 运行库，干净的系统上可能打不开（[#93](https://github.com/freesialuo/contrib-scout/issues/93)）。
-- 启动器测试在 Windows 上偶尔失败（[#99](https://github.com/freesialuo/contrib-scout/issues/99)）。
 
 ## 不做
 

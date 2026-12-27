@@ -7,13 +7,14 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { resolveTarget } from '../npm/bin/contrib-scout.cjs';
 
-function stageLauncher(t) {
+function stageLauncher(t, { withBinary = true } = {}) {
   const stage = mkdtempSync(join(tmpdir(), 'contrib-scout-launcher-'));
   t.after(() => rmSync(stage, { recursive: true, force: true }));
   mkdirSync(join(stage, 'bin'));
   const launcher = join(stage, 'bin', 'contrib-scout.cjs');
   copyFileSync(new URL('../npm/bin/contrib-scout.cjs', import.meta.url), launcher);
   copyFileSync(new URL('../npm/targets.json', import.meta.url), join(stage, 'targets.json'));
+  if (!withBinary) return launcher;
 
   // Stand in for the native CLI with Node so each test can choose the child's behavior.
   const target = resolveTarget(process.platform, process.arch);
@@ -44,8 +45,7 @@ test('reports an unsupported target', t => {
 });
 
 test('reports a missing bundled executable', t => {
-  const launcher = stageLauncher(t);
-  rmSync(join(dirname(launcher), '..', 'native'), { recursive: true });
+  const launcher = stageLauncher(t, { withBinary: false });
   const result = spawnSync(process.execPath, [launcher], { encoding: 'utf8' });
   assert.equal(result.status, 1);
   assert.match(result.stderr, /could not start its .* binary: .*ENOENT/);
