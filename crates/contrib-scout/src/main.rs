@@ -13,7 +13,7 @@ mod store;
 use anyhow::{anyhow, bail, Result};
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
-use model::{Repo, Status, Target};
+use model::{IssueNumber, Repo, Status, Target};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -411,7 +411,12 @@ fn search(
             Kind::Repos => (&result["fullName"], None),
             Kind::Issues => (
                 &result["repository"]["nameWithOwner"],
-                Some(result["number"].as_u64().ok_or_else(not_results)?),
+                Some(
+                    result["number"]
+                        .as_i64()
+                        .and_then(IssueNumber::new)
+                        .ok_or_else(not_results)?,
+                ),
             ),
         };
         let repo: Repo = repo
