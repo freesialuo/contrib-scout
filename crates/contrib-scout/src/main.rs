@@ -27,6 +27,8 @@ use std::time::Duration;
 use store::{Mark, Store};
 
 const SEARCH_TTL: Duration = Duration::from_secs(6 * 3600);
+/// GitHub exposes only the first 1,000 results of a search.
+const SEARCH_WINDOW: u32 = 1000;
 const ISSUES_TTL: Duration = Duration::from_secs(30 * 60);
 const ISSUE_TTL: Duration = Duration::from_secs(10 * 60);
 const POLICY_TTL: Duration = Duration::from_secs(24 * 3600);
@@ -151,15 +153,18 @@ struct SearchArgs {
     /// Words may start with `-` (GitHub negation, e.g. -label:bug).
     #[arg(required = true, num_args = 1..)]
     query: Vec<String>,
-    /// Most results to return (1-100).
-    #[arg(long, default_value_t = 30)]
+    /// Results per page before hiding marks (1-100).
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=100))]
     limit: u32,
+    /// Page to fetch within GitHub's first 1,000 results.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    page: u32,
     /// GitHub sort key (repos: stars, forks, updated, help-wanted-issues;
     /// issues: comments, created, updated, reactions).
     #[arg(long)]
     sort: Option<String>,
-    /// Leave out results marked skip or wip (an issue comes back once it
-    /// changed after the mark).
+    /// Hide skipped results and live claims. A skipped issue returns
+    /// after an update. Use --page with next_page to keep looking.
     #[arg(long)]
     hide_marked: bool,
 }
@@ -208,7 +213,7 @@ fn usage_error(error: &clap::Error) -> String {
 }
 
 /// Options that take a value, of `search` and global.
-const VALUE_FLAGS: &[&str] = &["--limit", "--sort", "--agent", "--db"];
+const VALUE_FLAGS: &[&str] = &["--limit", "--page", "--sort", "--agent", "--db"];
 
 /// `search` query words may start with `-` (GitHub's negation,
 /// `-label:bug`), which clap would read as flags; and clap's own
@@ -264,8 +269,28 @@ fn escape_search_words(args: Vec<OsString>) -> Vec<OsString> {
     out
 }
 
+fn parse_cli(args: Vec<OsString>) -> Result<Cli, clap::Error> {
+    let cli = Cli::try_parse_from(escape_search_words(args))?;
+    if let Command::Search {
+        what: SearchKind::Repos(args) | SearchKind::Issues(args),
+    } = &cli.command
+    {
+        let last = SEARCH_WINDOW.div_ceil(args.limit);
+        if args.page > last {
+            return Err(clap::Error::raw(
+                ErrorKind::ValueValidation,
+                format!(
+                    "--page must be in 1..={last} with --limit {} (GitHub exposes the first {SEARCH_WINDOW} results)",
+                    args.limit
+                ),
+            ));
+        }
+    }
+    Ok(cli)
+}
+
 fn main() -> ExitCode {
-    let result = match Cli::try_parse_from(escape_search_words(std::env::args_os().collect())) {
+    let result = match parse_cli(std::env::args_os().collect()) {
         Ok(cli) => run(cli).map_err(|error| (error, ExitCode::FAILURE)),
         Err(error)
             if matches!(
@@ -332,10 +357,9 @@ struct App<'a> {
     refresh: bool,
 }
 
-/// Whether an issue mark still hides its issue: only skip and wip hide, and
-/// not once the issue was updated on GitHub after the mark.
-fn hides(mark: &Mark, updated_at: Option<&str>) -> bool {
-    mark.hides(Utc::now().timestamp()) && !changed_since(mark, updated_at)
+/// An update can reopen a conclusion. A claim lasts until it expires.
+fn changed_since_final_mark(mark: &Mark, updated_at: Option<&str>) -> bool {
+    mark.status != Status::Wip && changed_since(mark, updated_at)
 }
 
 /// Words that say nothing about what a tag means.
@@ -557,21 +581,33 @@ impl App<'_> {
         let query = args.query.join(" ");
         let sort = args.sort.as_deref();
         let kind = if issues { "issues" } else { "repos" };
-        // The request asks for 1-100 results: key on what is sent.
+        // Keep complete first pages cached by earlier versions.
+        let prefix = if args.page == 1 {
+            "search".to_owned()
+        } else {
+            format!("search-page:{}", args.page)
+        };
         let key = format!(
-            "search:{kind}:{}:{}:{query}",
-            args.limit.clamp(1, 100),
+            "{prefix}:{kind}:{}:{}:{query}",
+            args.limit,
             sort.unwrap_or("")
         );
-        let fetched = self.store.fetch(&key, SEARCH_TTL, self.refresh, || {
-            if issues {
-                github::search_issues(self.api, &query, args.limit, sort)
-            } else {
-                github::search_repos(self.api, &query, args.limit, sort)
-            }
-        })?;
+        let fetched = self.store.fetch_validated(
+            &key,
+            SEARCH_TTL,
+            self.refresh,
+            |v| v["incomplete"] != true,
+            || {
+                if issues {
+                    github::search_issues(self.api, &query, args.limit, args.page, sort)
+                } else {
+                    github::search_repos(self.api, &query, args.limit, args.page, sort)
+                }
+            },
+        )?;
         let mut items = Vec::new();
         let mut hidden = 0;
+        let now = Utc::now().timestamp();
         for mut item in fetched.value["items"]
             .as_array()
             .cloned()
@@ -580,22 +616,16 @@ impl App<'_> {
             let Ok(repo) = item["repo"].as_str().unwrap_or_default().parse::<Repo>() else {
                 continue;
             };
-            let updated = item["updated_at"]
-                .as_str()
-                .or(item["pushed_at"].as_str())
-                .map(str::to_owned);
             let repo_mark = self.repo_mark(&repo)?;
             let issue_mark = match item["number"].as_u64() {
                 Some(number) if issues => self.store.mark(&Target::Issue(repo.clone(), number))?,
                 _ => None,
             };
             // A repository mark is about the project, not its latest push.
-            let repo_hides = repo_mark
-                .as_ref()
-                .is_some_and(|m| m.hides(Utc::now().timestamp()));
-            let issue_hides = issue_mark
-                .as_ref()
-                .is_some_and(|m| hides(m, updated.as_deref()));
+            let repo_hides = repo_mark.as_ref().is_some_and(|m| m.hides(now));
+            let issue_hides = issue_mark.as_ref().is_some_and(|m| {
+                m.hides(now) && !changed_since_final_mark(m, item["updated_at"].as_str())
+            });
             if args.hide_marked && (repo_hides || issue_hides) {
                 hidden += 1;
                 continue;
@@ -615,6 +645,11 @@ impl App<'_> {
             "items": items,
             "meta": meta(&fetched),
         });
+        let end = args.page * args.limit;
+        let total = fetched.value["total"].as_u64().unwrap_or_default();
+        if hidden > 0 && end < SEARCH_WINDOW && u64::from(end) < total {
+            out["next_page"] = json!(args.page + 1);
+        }
         // GitHub timed out part of the search: the items are not the whole answer.
         if fetched.value["incomplete"] == json!(true) {
             out["incomplete"] = json!(true);
@@ -777,7 +812,7 @@ impl App<'_> {
                     issue["expired_wip"] = json!(true);
                     unmarked.push(issue);
                 }
-                Some(mark) if changed_since(mark, issue["updated_at"].as_str()) => {
+                Some(mark) if changed_since_final_mark(mark, issue["updated_at"].as_str()) => {
                     issue["mark"] = json!(mark);
                     changed.push(issue);
                 }
