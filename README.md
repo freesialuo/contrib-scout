@@ -79,14 +79,19 @@ Removed commands, and what to run instead (`O/R` is the repository, `N` the issu
 
 | 0.6 | 0.7 |
 |---|---|
-| `policy O/R` | `gh api repos/O/R/community/profile --jq '.files \| .contributing.html_url, .pull_request_template.html_url'` finds the guide and the PR template; `gh api repos/O/R/contents --jq '.[].name'` lists files (AI rules, agent files) by name |
+| `policy O/R` | the first command below finds the guide and the PR template; `gh api repos/O/R/contents --jq '.[].name'` lists files (AI rules, agent files) by name |
 | `policy O/R --path PATH` | `gh api repos/O/R/contents/PATH -H 'Accept: application/vnd.github.raw'` |
 | `policy O/R --grep WORDS` | read the file with the command above and search it yourself |
 | `issues O/R` | `contrib-scout search issues --repo O/R --state open` |
 | `issue O/R#N` | `gh issue view URL --json title,body,comments` |
-| linked and earlier PRs of an issue | `gh api repos/O/R/issues/N/timeline --paginate --jq '.[].source.issue \| select(.pull_request) \| {url: .html_url, state, title, merged_at: .pull_request.merged_at}'`. It also lists pull requests in forks: a URL in another repository, usually a fork, fixes nothing here |
-| what was said in a PR, and who closed it | `gh pr view URL --comments`, `gh api repos/O/R/pulls/N/comments --jq '.[].body'` for comments on lines, `gh api repos/O/R/issues/N --jq '.closed_by.login'` |
+| linked and earlier PRs of an issue | the second command below. It also lists pull requests in forks: a URL in another repository, usually a fork, fixes nothing here |
+| what was said in a PR, and who closed it | `gh pr view URL --comments`, `gh api repos/O/R/pulls/N/comments --paginate --jq '.[].body'` for comments on lines, `gh api repos/O/R/issues/N --jq '.closed_by.login'` |
 | `maintainers O/R` | `gh pr list --repo O/R --state merged --limit 30 --json number,author,mergedBy`, and `gh api repos/O/R/contents/.github/CODEOWNERS -H 'Accept: application/vnd.github.raw'` |
+
+```sh
+gh api repos/O/R/community/profile --jq '.files | .contributing.html_url, .pull_request_template.html_url'
+gh api repos/O/R/issues/N/timeline --paginate --jq '.[].source.issue | select(.pull_request) | {url: .html_url, state, title, merged_at: .pull_request.merged_at}'
+```
 
 Changed behavior:
 

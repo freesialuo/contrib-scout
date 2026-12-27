@@ -24,15 +24,23 @@ contrib-scout marks --repo O/R
 
 ## Read with gh
 
-| To learn | Command |
-| --- | --- |
-| Where the guide and the PR template are | `gh api repos/O/R/community/profile --jq '.files \| .contributing.html_url, .pull_request_template.html_url'` |
-| AI rules and other files by name | `gh api repos/O/R/contents --jq '.[].name'` |
-| One file as written | `gh api repos/O/R/contents/PATH -H 'Accept: application/vnd.github.raw'` |
-| Pull requests that mention an issue, closed ones too | `gh api repos/O/R/issues/N/timeline --paginate --jq '.[].source.issue \| select(.pull_request) \| {url: .html_url, state, title, merged_at: .pull_request.merged_at}'` |
-| What was said in an issue | `gh issue view URL --json 'title,body,comments'` |
-| What was said in a pull request | `gh pr view URL --comments`, and `gh api repos/O/R/pulls/N/comments --jq '.[].body'` for comments on lines |
-| Who closed a pull request | `gh api repos/O/R/issues/N --jq '.closed_by.login'` |
+```sh
+# Where the guide and the PR template are
+gh api repos/O/R/community/profile --jq '.files | .contributing.html_url, .pull_request_template.html_url'
+# AI rules and other files by name
+gh api repos/O/R/contents --jq '.[].name'
+# One file as written
+gh api repos/O/R/contents/PATH -H 'Accept: application/vnd.github.raw'
+# Pull requests that mention an issue, closed ones too
+gh api repos/O/R/issues/N/timeline --paginate --jq '.[].source.issue | select(.pull_request) | {url: .html_url, state, title, merged_at: .pull_request.merged_at}'
+# What was said in an issue
+gh issue view URL --json 'title,body,comments'
+# What was said in a pull request, and in comments on its lines
+gh pr view URL --comments
+gh api repos/O/R/pulls/N/comments --paginate --jq '.[].body'
+# Who closed a pull request
+gh api repos/O/R/issues/N --jq '.closed_by.login'
+```
 
 - `community/profile` answers 404 for a fork: list the root, `.github` and `docs` instead.
 - Rules may sit in a linked file, also in the owner's `.github` repository.
