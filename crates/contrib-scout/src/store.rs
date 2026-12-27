@@ -184,6 +184,12 @@ impl Store {
         Ok(removed)
     }
 
+    /// The first read fixes the snapshot for all subsequent reads on this
+    /// store until the transaction ends. Deferred, so it takes no write lock.
+    pub fn read_snapshot(&self) -> Result<rusqlite::Transaction<'_>> {
+        Ok(self.conn.unchecked_transaction()?)
+    }
+
     pub fn mark(&self, target: &Target) -> Result<Option<Mark>> {
         mark_in(&self.conn, target)
     }
@@ -218,6 +224,13 @@ fn mark_in(conn: &Connection, target: &Target) -> Result<Option<Mark>> {
     .pop())
 }
 
+#[cfg(test)]
+thread_local! {
+    // Run a second connection's write between two reads, even if the first found no rows.
+    pub static AFTER_MARK_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 fn query_marks(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Vec<Mark>> {
     let mut statement = conn.prepare(sql)?;
     let rows = statement.query_map(args, |row| {
@@ -246,6 +259,10 @@ fn query_marks(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Res
             agent,
             marked_at,
         });
+    }
+    #[cfg(test)]
+    if let Some(write) = AFTER_MARK_READ.take() {
+        write();
     }
     Ok(marks)
 }
@@ -367,6 +384,17 @@ mod tests {
         assert_eq!(names(store.marks(None).unwrap()), ["a/b#7", "c/d#1", "a/b"]);
         let repo = "A/B".parse().unwrap();
         assert_eq!(names(store.marks(Some(&repo)).unwrap()), ["a/b#7", "a/b"]);
+    }
+
+    #[test]
+    fn search_starts_its_snapshot_after_gh_returns() {
+        let store = temp_store("search-transaction");
+        crate::search(&store, crate::Kind::Repos, &["q".into()], |_| {
+            assert!(store.conn.is_autocommit());
+            Ok(br#"[{"fullName":"o/r"}]"#.to_vec())
+        })
+        .unwrap();
+        assert!(store.conn.is_autocommit());
     }
 
     #[test]

@@ -306,6 +306,33 @@ fn results_keep_gh_order_and_fields_and_get_their_marks() {
 }
 
 #[test]
+fn search_uses_one_snapshot_for_repeated_repositories() {
+    let path = wal_db("search-snapshot");
+    call(&path, &["mark", "o/r", "--status", "info", "--note", "old"]).unwrap();
+    let store = Store::open(&path).unwrap();
+    let printed = issues(&[("O/R", 3), ("x/y", 2), ("o/r", 1)]);
+    let hide = ["q".to_owned(), "--hide-marked".to_owned()];
+    let lookup = || search(&store, Kind::Issues, &hide, |_| Ok(printed.clone())).unwrap();
+
+    // The repository switches to skip between its first and second appearances.
+    write_after_first_read(
+        &path,
+        &["mark", "o/r", "o/r#1", "--status", "skip", "--note", "new"],
+    );
+    let (rows, hidden) = lookup();
+    assert_eq!(hidden, 0);
+    let numbers: Vec<_> = rows.iter().map(|r| r["number"].as_u64().unwrap()).collect();
+    assert_eq!(numbers, [3, 2, 1]);
+    assert_eq!(rows[2]["mark"], Value::Null);
+    assert_eq!(rows[0]["repo_mark"]["note"], "old");
+    assert_eq!(rows[2]["repo_mark"], rows[0]["repo_mark"]);
+
+    let (rows, hidden) = lookup();
+    assert_eq!((rows.len(), hidden), (1, 2));
+    assert_eq!(rows[0]["number"], 2);
+}
+
+#[test]
 fn hide_marked_leaves_out_skip_and_nothing_else() {
     let path = db_path("hide");
     for (target, status) in [
@@ -515,6 +542,52 @@ fn a_mark_is_only_what_an_agent_said() {
 }
 
 #[test]
+fn marks_and_unmarked_share_a_snapshot_during_insertion() {
+    let path = wal_db("insert");
+    let lookup = || call(&path, &["marks", "o/r#12", "--limit", "0"]).unwrap();
+    write_after_first_read(&path, &["mark", "o/r#12", "--status", "wip"]);
+    assert_eq!(
+        lookup(),
+        json!({"marks": [], "total": 0, "unmarked": ["o/r#12"]})
+    );
+    let next = lookup();
+    assert_eq!(next["total"], 1);
+    assert_eq!(next["marks"][0]["target"], "o/r#12");
+    assert_eq!(next["unmarked"], json!([]));
+}
+
+#[test]
+fn marks_and_unmarked_share_a_snapshot_during_removal() {
+    let path = wal_db("remove");
+    call(&path, &["mark", "o/r#12", "--status", "wip"]).unwrap();
+    let lookup = || call(&path, &["marks", "o/r#12", "--limit", "0"]).unwrap();
+    let before = lookup();
+    assert_eq!(before["total"], 1);
+    assert_eq!(before["unmarked"], json!([]));
+    write_after_first_read(&path, &["unmark", "o/r#12"]);
+    assert_eq!(lookup(), before);
+    assert_eq!(
+        lookup(),
+        json!({"marks": [], "total": 0, "unmarked": ["o/r#12"]})
+    );
+}
+
+/// WAL lets the second connection commit while the first still reads.
+fn wal_db(name: &str) -> PathBuf {
+    let path = db_path(name);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    path
+}
+
+fn write_after_first_read(path: &std::path::Path, argv: &'static [&'static str]) {
+    let path = path.to_owned();
+    store::AFTER_MARK_READ.set(Some(Box::new(move || {
+        call(&path, argv).unwrap();
+    })));
+}
+
+#[test]
 fn marks_are_filtered_and_unmarked_targets_named() {
     let path = db_path("filters");
     call(
@@ -560,6 +633,84 @@ fn marks_are_filtered_and_unmarked_targets_named() {
         call(&path, &["tags"]).unwrap()["tags"],
         json!({"pr:not-accepted": 1})
     );
+}
+
+#[test]
+fn with_repo_keeps_parent_marks_separate_from_the_requested_targets() {
+    let path = db_path("repo-marks");
+    call(
+        &path,
+        &["mark", "o/a", "o/b", "--status", "skip", "--note", "no PRs"],
+    )
+    .unwrap();
+    call(
+        &path,
+        &[
+            "mark",
+            "o/a#1",
+            "o/a#2",
+            "o/c#3",
+            "--status",
+            "shortlist",
+            "--tag",
+            "ready",
+        ],
+    )
+    .unwrap();
+    let parents = call(&path, &["marks", "o/a", "o/b"]).unwrap();
+    let expected = json!({"o/a": parents["marks"][0], "o/b": parents["marks"][1], "o/c": null});
+    let targets = [
+        "marks",
+        "O/A#1",
+        "https://github.com/o/a/issues/1",
+        "o/a#2",
+        "o/b#4",
+        "o/c#3",
+        "o/d",
+        "O/B#4",
+    ];
+    for filters in [
+        &["--limit", "1"][..],
+        &["--repo", "o/a"],
+        &["--status", "shortlist"],
+        &["--tag", "ready"],
+        &["--by", "another"],
+    ] {
+        let mut args = targets.to_vec();
+        args.extend_from_slice(filters);
+        let plain = call(&path, &args).unwrap();
+        assert_eq!(plain.get("repo_marks"), None);
+        assert_eq!(plain["unmarked"], json!(["o/b#4", "o/d"]));
+        if filters[0] == "--limit" {
+            assert_eq!(plain["total"], 3);
+            assert_eq!(plain["marks"].as_array().unwrap().len(), 1);
+        }
+        args.push("--with-repo");
+        let mut out = call(&path, &args).unwrap();
+        let repo_marks = out.as_object_mut().unwrap().remove("repo_marks").unwrap();
+        assert_eq!(repo_marks, expected, "{filters:?}");
+        assert_eq!(out, plain, "{filters:?}");
+    }
+
+    // Only explicitly named issues contribute parents.
+    for args in [
+        &["marks", "--with-repo"][..],
+        &["marks", "o/a", "--with-repo"],
+    ] {
+        assert_eq!(call(&path, args).unwrap()["repo_marks"], json!({}));
+    }
+}
+
+#[test]
+fn with_repo_reads_the_parent_in_the_same_snapshot() {
+    let path = wal_db("parent-snapshot");
+    call(&path, &["mark", "o/r", "--status", "info", "--note", "old"]).unwrap();
+    let lookup = || call(&path, &["marks", "o/r#1", "--with-repo"]).unwrap();
+    write_after_first_read(&path, &["unmark", "o/r"]);
+    let out = lookup();
+    assert_eq!(out["unmarked"], json!(["o/r#1"]));
+    assert_eq!(out["repo_marks"]["o/r"]["note"], "old");
+    assert_eq!(lookup()["repo_marks"], json!({"o/r": null}));
 }
 
 #[test]
