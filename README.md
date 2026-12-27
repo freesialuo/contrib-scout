@@ -118,7 +118,7 @@ contrib-scout tags                            # tags in use, to reuse rather tha
 - For PowerShell 5.1, write `'--'`, lists such as `'title,assignees'` and words such as `'-label:bug'` or `'>10'` in quotes, as above: it drops a bare `--` on the way to the npm launcher, splits `a,b` in two and breaks `-label:bug` apart. In a `--note`, write your own words without quotes of either kind: a quote or an apostrophe can end the text early, and the shell would run the rest. The quoted forms work in Git Bash and PowerShell alike.
 - GitHub allows 30 search requests a minute for an account, shared by all its agents. Every 100 results take one, so `--limit 300` can take three. An error from `gh` is reported as `gh` words it.
 
-`marks --with-repo` adds a `repo_marks` object for the issues you name, even those without a mark. Each lowercase `owner/repo` appears once, with its mark or `null`. Filters and `--limit` do not affect this object, and the extra marks do not count toward `total`.
+`marks --with-repo` needs targets. It adds a `repo_marks` object for the issues you name, even those without a mark. Each lowercase `owner/repo` appears once, with its mark or `null`. Filters and `--limit` do not affect this object, and the extra marks do not count toward `total`.
 
 `mark`, `unmark`, `marks` and `tags` print a JSON object. An error prints `{"error": ...}` and exits 1, or 2 when the command line itself could not be read. `--agent` and `--db` (or `CONTRIB_SCOUT_AGENT` and `CONTRIB_SCOUT_DB`) go before the command.
 
@@ -147,7 +147,15 @@ before=$(contrib-scout marks owner/repo#12 | jq -ec '.marks[0]')
 contrib-scout mark owner/repo#12 --status wip --keep-details --if-unchanged "$before"
 ```
 
-Use `--if-unchanged -` to read the object from standard input. The check works with `--keep-details` or new details. It cannot be combined with `--file`.
+Use `--if-unchanged -` to read the object from standard input. The check works with `--keep-details` or new details. It cannot be combined with `--file`. A target without a mark cannot be checked.
+
+PowerShell 5.1 takes the quotes out of a JSON argument, and its pipes change non-ASCII text unless both encodings are UTF-8. Set them, then pipe the mark in:
+
+```powershell
+[Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)
+$before = (contrib-scout marks owner/repo#12 | ConvertFrom-Json).marks[0] | ConvertTo-Json -Compress
+$before | contrib-scout mark owner/repo#12 --status wip --keep-details --if-unchanged -
+```
 
 The write transaction compares every field, so even a note edited in the same second counts as a change. A match gives the usual answer. If the mark changed or was removed, the command writes nothing and exits 1. The JSON error includes `"code":"mark_conflict"` and `current`, the mark at the time of the check or `null` if it was removed. Without the option, writes remain unconditional.
 

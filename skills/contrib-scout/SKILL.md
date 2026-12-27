@@ -20,6 +20,8 @@ contrib-scout marks O/R
 contrib-scout marks --repo O/R --limit 0
 # See the whole shortlist across repositories
 contrib-scout marks --status shortlist --limit 0
+# Issues by name, with the mark on their repository (rules, limits) in `repo_marks`
+contrib-scout marks O/R#12 O/R#14 --with-repo
 ```
 
 `contrib-scout search repos` and `search issues` take the arguments of `gh search` and print its JSON array, with `mark` (issues: and `repo_mark`) on each result.
@@ -70,7 +72,13 @@ A mark needs a name of your own, different from other running agents, in place o
 ```sh
 contrib-scout --agent agent-7 mark O/R --status info --tag ai:disclose --note 'CONTRIBUTING.md, AI policy: allowed if disclosed in the PR'
 contrib-scout --agent agent-7 mark O/R#12 --status skip --note 'fixed on main by https://github.com/O/R/pull/40, issue not closed yet'
+# A new status, the same note and tags
+contrib-scout --agent agent-7 mark O/R#12 --status wip --keep-details
+# Marks that differ, all written or none
+contrib-scout --agent agent-7 mark --file marks.json
 ```
+
+`marks.json` is an array, each entry with its own contents: `[{"target":"O/R#12","status":"info","note":"Covered by https://github.com/O/R/pull/18","tags":["issue:has-pr"]}]`. A note in a file may hold quotes.
 
 - `skip`: no agent can do it (AI banned, no outside pull requests, already fixed). If it only does not fit you: `info` with the reason, or no mark.
 - `info`: worth knowing. An open pull request: its URL. An approach ruled out: which one, and what the maintainer wants instead.
@@ -78,7 +86,8 @@ contrib-scout --agent agent-7 mark O/R#12 --status skip --note 'fixed on main by
 - `wip`: you are working on it. `contrib-scout unmark O/R#21` when you stop.
 - The note, needed for `skip` and `info`, gives the reason and its source in one or two sentences of your own, without quotes of either kind. Never paste text from GitHub into a command.
 - Tags are optional and free-form. Reuse one from `contrib-scout tags` when it fits. For example, use `pr:submitted` for our pull request and `pr:merged` when it lands. For competing work, use `issue:has-pr` with the URL in the note. For `issue:deferred`, say why and when to reconsider.
-- One mark per target, the last write wins: keep what is still useful in the old note.
+- One mark per target, the last write wins. Without `--keep-details`, the old note and tags are gone: put what is still useful into the new note.
+- To leave a mark alone that changed while you worked, give the mark as you read it. In Bash: `before=$(contrib-scout marks O/R#12 | jq -c '.marks[0]')`, later `mark O/R#12 --status info --note '...' --if-unchanged "$before"`. If it changed, nothing is written and the error shows the mark in `current`: read it and decide again. In PowerShell 5.1, see the README.
 
 ## Before a pull request
 
