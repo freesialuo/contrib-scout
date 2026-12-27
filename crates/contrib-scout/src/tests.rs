@@ -636,6 +636,84 @@ fn marks_are_filtered_and_unmarked_targets_named() {
 }
 
 #[test]
+fn with_repo_keeps_parent_marks_separate_from_the_requested_targets() {
+    let path = db_path("repo-marks");
+    call(
+        &path,
+        &["mark", "o/a", "o/b", "--status", "skip", "--note", "no PRs"],
+    )
+    .unwrap();
+    call(
+        &path,
+        &[
+            "mark",
+            "o/a#1",
+            "o/a#2",
+            "o/c#3",
+            "--status",
+            "shortlist",
+            "--tag",
+            "ready",
+        ],
+    )
+    .unwrap();
+    let parents = call(&path, &["marks", "o/a", "o/b"]).unwrap();
+    let expected = json!({"o/a": parents["marks"][0], "o/b": parents["marks"][1], "o/c": null});
+    let targets = [
+        "marks",
+        "O/A#1",
+        "https://github.com/o/a/issues/1",
+        "o/a#2",
+        "o/b#4",
+        "o/c#3",
+        "o/d",
+        "O/B#4",
+    ];
+    for filters in [
+        &["--limit", "1"][..],
+        &["--repo", "o/a"],
+        &["--status", "shortlist"],
+        &["--tag", "ready"],
+        &["--by", "another"],
+    ] {
+        let mut args = targets.to_vec();
+        args.extend_from_slice(filters);
+        let plain = call(&path, &args).unwrap();
+        assert_eq!(plain.get("repo_marks"), None);
+        assert_eq!(plain["unmarked"], json!(["o/b#4", "o/d"]));
+        if filters[0] == "--limit" {
+            assert_eq!(plain["total"], 3);
+            assert_eq!(plain["marks"].as_array().unwrap().len(), 1);
+        }
+        args.push("--with-repo");
+        let mut out = call(&path, &args).unwrap();
+        let repo_marks = out.as_object_mut().unwrap().remove("repo_marks").unwrap();
+        assert_eq!(repo_marks, expected, "{filters:?}");
+        assert_eq!(out, plain, "{filters:?}");
+    }
+
+    // Only explicitly named issues contribute parents.
+    for args in [
+        &["marks", "--with-repo"][..],
+        &["marks", "o/a", "--with-repo"],
+    ] {
+        assert_eq!(call(&path, args).unwrap()["repo_marks"], json!({}));
+    }
+}
+
+#[test]
+fn with_repo_reads_the_parent_in_the_same_snapshot() {
+    let path = wal_db("parent-snapshot");
+    call(&path, &["mark", "o/r", "--status", "info", "--note", "old"]).unwrap();
+    let lookup = || call(&path, &["marks", "o/r#1", "--with-repo"]).unwrap();
+    write_after_first_read(&path, &["unmark", "o/r"]);
+    let out = lookup();
+    assert_eq!(out["unmarked"], json!(["o/r#1"]));
+    assert_eq!(out["repo_marks"]["o/r"]["note"], "old");
+    assert_eq!(lookup()["repo_marks"], json!({"o/r": null}));
+}
+
+#[test]
 fn duplicate_targets_are_processed_once() {
     let path = db_path("duplicates");
     let targets = [

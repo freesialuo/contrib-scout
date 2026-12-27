@@ -15,7 +15,7 @@ use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use model::{Repo, Status, Target};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{btree_map::Entry, BTreeMap};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
@@ -88,6 +88,10 @@ enum Command {
     Marks {
         /// Only these targets (owner/repo or owner/repo#123).
         targets: Vec<Target>,
+        /// Include `repo_marks` for explicitly named issues, keyed by owner/repo
+        /// (null if unmarked). Filters and --limit do not apply to these marks.
+        #[arg(long)]
+        with_repo: bool,
         /// Only this repository and its issues.
         #[arg(long)]
         repo: Option<Repo>,
@@ -294,6 +298,7 @@ fn run(cli: Cli) -> Result<String> {
         Command::Unmark { targets } => json!({ "removed": store.unmark(&unique(targets))? }),
         Command::Marks {
             targets,
+            with_repo,
             repo,
             by,
             status,
@@ -305,11 +310,17 @@ fn run(cli: Cli) -> Result<String> {
             let wanted: Vec<String> = targets.iter().map(Target::to_string).collect();
             let snapshot = store.read_snapshot()?;
             let marks = store.marks(repo.as_ref())?;
-            // The targets nobody marked, whatever the filters.
+            // Missing targets and parent marks depend only on the targets named.
             let mut unmarked = Vec::new();
+            let mut repo_marks = BTreeMap::new();
             for target in &targets {
                 if store.mark(target)?.is_none() {
                     unmarked.push(target.to_string());
+                }
+                if let (true, Target::Issue(repo, _)) = (with_repo, target) {
+                    if let Entry::Vacant(parent) = repo_marks.entry(repo.key()) {
+                        parent.insert(store.mark(&Target::Repo(repo.clone()))?);
+                    }
                 }
             }
             snapshot.commit()?;
@@ -328,6 +339,9 @@ fn run(cli: Cli) -> Result<String> {
             let mut out = json!({ "total": total, "marks": marks });
             if !targets.is_empty() {
                 out["unmarked"] = json!(unmarked);
+            }
+            if with_repo {
+                out["repo_marks"] = json!(repo_marks);
             }
             out
         }
