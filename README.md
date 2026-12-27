@@ -152,9 +152,15 @@ cargo deny --locked check
 node --test scripts/*.test.mjs
 ```
 
-## Upgrading from 0.6
+## Backward compatibility
 
-0.7 keeps the marks and drops everything that read GitHub for the agent. The marks made with 0.3 to 0.6 stay and are shown. The database is used as it is and not migrated, so 0.6 can still open it; its cache tables are left alone and no longer read. A database created by 0.7 holds only the marks, and 0.6 refuses it ("written by a newer contrib-scout"). Agents need the new [skill](skills/contrib-scout/SKILL.md).
+**0.7.0** is the baseline for backward compatibility of the CLI, output and data files. Compatibility with earlier versions is no longer guaranteed.
+
+The upgrade notes below describe the transition to 0.7.0.
+
+### Upgrading from 0.6
+
+0.7.0 kept the marks from 0.3 to 0.6. It used the existing database without migrating it or touching its cache tables, so 0.6 could still open it. A new database created by 0.7.0 held only the marks, and 0.6 refused it ("written by a newer contrib-scout"). Agents needed the [0.7.0 skill](https://github.com/freesialuo/contrib-scout/blob/v0.7.0/skills/contrib-scout/SKILL.md).
 
 Removed commands, and what to run instead (`O/R` is the repository, `N` the issue number):
 
@@ -185,13 +191,13 @@ Changed behavior:
 - `--agent` and `--db` go before `search`. Behind `search repos` or `search issues` everything belongs to `gh`.
 - `GH_HOST` no longer selects another server.
 
-While both versions use one database: 0.6 still treats a `wip` written by 0.7 as a claim that expires after 15 minutes.
+When both versions shared a database, 0.6 still treated a `wip` written by 0.7.0 as a claim that expired after 15 minutes.
 
-## Upgrading from 0.5 or earlier
+### Upgrading from 0.5 or earlier
 
-- A database from 0.3 to 0.5 works as described above.
+- 0.7.0 used databases from 0.3 to 0.5 as described above.
 - Since 0.5, `--note` and `--agent` must be one line without control characters, and tags are lowercased beyond ASCII (`École:x` becomes `école:x`).
-- 0.2 and older were a different tool with the same name. Their database (`contrib-scout.db`) is not read and is left untouched; if `CONTRIB_SCOUT_DB` still points at one, point it at a new file or unset it.
+- 0.2 and older were a different tool with the same name. 0.7.0 left their database (`contrib-scout.db`) untouched. If `CONTRIB_SCOUT_DB` still points at one, point it at a new file or unset it.
 
 ## License
 
