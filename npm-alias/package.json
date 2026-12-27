@@ -1,0 +1,29 @@
+{
+  "name": "contrib-scout",
+  "version": "1.0.0",
+  "description": "Short name of @freesialuo/contrib-scout",
+  "homepage": "https://github.com/freesialuo/contrib-scout#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/freesialuo/contrib-scout.git",
+    "directory": "npm-alias"
+  },
+  "bugs": {
+    "url": "https://github.com/freesialuo/contrib-scout/issues"
+  },
+  "license": "MIT OR Apache-2.0",
+  "bin": {
+    "contrib-scout": "contrib-scout.cjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "files": ["contrib-scout.cjs"],
+  "dependencies": {
+    "contrib-scout-program": "npm:@freesialuo/contrib-scout@latest"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
+}
