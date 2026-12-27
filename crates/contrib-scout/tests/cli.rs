@@ -269,3 +269,125 @@ fn processes_that_start_together_on_a_0_6_file_all_succeed() {
         .unwrap();
     });
 }
+
+/// One saved mark for a later conditional update.
+fn shortlist(name: &str, target: &str) -> (PathBuf, Value) {
+    let db = temp_dir(name).join("state.db");
+    let output = command(&db)
+        .args(["--agent", "a", "mark", target, "--status", "shortlist"])
+        .args(["--note", "check tests", "--tag", "offline"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let (code, read) = run(&db, &["marks", target]);
+    assert_eq!(code, Some(0), "{read}");
+    (db, read["marks"][0].clone())
+}
+
+#[test]
+fn if_unchanged_compares_details_even_in_the_same_second() {
+    let (db, expected) = shortlist("same-second", "o/r#1");
+    let read = || run(&db, &["marks", "o/r#1"]).1["marks"][0].clone();
+    let update = ["--agent", "b", "mark", "O/R#1", "--status", "wip"];
+
+    // Change just the note, then just the tags relative to the saved mark.
+    // Leave the timestamp untouched so the test cannot cross a second boundary.
+    let other = rusqlite::Connection::open(&db).unwrap();
+    for sql in [
+        "UPDATE marks SET note = 'new'",
+        r#"UPDATE marks SET note = 'check tests', tags = '["new"]'"#,
+    ] {
+        assert_eq!(other.execute(sql, []).unwrap(), 1);
+        let current = read();
+        assert_eq!(current["marked_at"], expected["marked_at"]);
+        let output = command(&db)
+            .args(update)
+            .args(["--if-unchanged", &expected.to_string()])
+            .output()
+            .unwrap();
+        let (code, conflict) = answer(&output);
+        assert_eq!(code, Some(1), "{conflict}");
+        assert_eq!(conflict["code"], "mark_conflict");
+        assert!(conflict["error"]
+            .as_str()
+            .unwrap()
+            .contains("--if-unchanged"));
+        assert_eq!(conflict["current"], current);
+        assert_eq!(read(), current);
+    }
+
+    // Without the check, anyone can still replace the mark.
+    let current = read();
+    let (code, out) = run(&db, &update);
+    assert_eq!(code, Some(0), "{out}");
+    assert_eq!(out["replaced"], json!([current]));
+}
+
+#[test]
+fn if_unchanged_reports_a_deleted_mark_before_checking_kept_details() {
+    let (db, expected) = shortlist("deleted", "o/r");
+    assert_eq!(run(&db, &["unmark", "o/r"]).0, Some(0));
+    let output = command(&db)
+        .args(["--agent", "b", "mark", "o/r", "--status", "info"])
+        .args(["--keep-details", "--if-unchanged", &expected.to_string()])
+        .output()
+        .unwrap();
+    let (code, conflict) = answer(&output);
+    assert_eq!(code, Some(1), "{conflict}");
+    assert_eq!(conflict["code"], "mark_conflict");
+    assert_eq!(conflict.get("current"), Some(&Value::Null));
+    assert_eq!(run(&db, &["marks", "o/r"]).1["unmarked"], json!(["o/r"]));
+}
+
+#[test]
+fn if_unchanged_allows_only_one_writer_to_replace_the_same_mark() {
+    let (db, expected) = shortlist("competing", "o/r");
+    let barrier = Barrier::new(2);
+    let write = |agent: &str| {
+        let mut cmd = command(&db);
+        cmd.args(["--agent", agent, "mark", "o/r", "--status", "wip"])
+            .args(["--if-unchanged", &expected.to_string()]);
+        barrier.wait();
+        answer(&cmd.output().unwrap())
+    };
+    let mut results = std::thread::scope(|s| {
+        let first = s.spawn(|| write("b"));
+        [write("c"), first.join().unwrap()]
+    });
+    results.sort_by_key(|(code, _)| *code);
+    let [(ok, written), (failed, conflict)] = results;
+    assert_eq!((ok, failed), (Some(0), Some(1)), "{written} {conflict}");
+    assert_eq!(written["replaced"], json!([expected]));
+    assert_eq!(written["marked"], json!(["o/r"]));
+    assert!(matches!(written["agent"].as_str(), Some("b" | "c")));
+    assert_eq!(conflict["code"], "mark_conflict");
+    assert_eq!(conflict["current"]["agent"], written["agent"]);
+    assert_eq!(
+        conflict["current"],
+        run(&db, &["marks", "o/r"]).1["marks"][0]
+    );
+}
+
+#[test]
+fn if_unchanged_can_keep_details_from_a_mark_passed_on_stdin() {
+    let (db, before) = shortlist("stdin", "o/r#1");
+    let input = db.with_file_name("before.json");
+    std::fs::write(&input, before.to_string()).unwrap();
+    let output = command(&db)
+        .args(["--agent", "b", "mark", "O/R#1", "--status", "info"])
+        .args(["--keep-details", "--if-unchanged", "-"])
+        .stdin(std::fs::File::open(input).unwrap())
+        .output()
+        .unwrap();
+    let (code, out) = answer(&output);
+    assert_eq!(code, Some(0), "{out}");
+    assert_eq!(
+        out,
+        json!({
+            "marked":["o/r#1"], "agent":"b", "status":"info", "replaced":[before]
+        })
+    );
+    let after = run(&db, &["marks", "o/r#1"]).1;
+    assert_eq!(after["marks"][0]["note"], "check tests");
+    assert_eq!(after["marks"][0]["tags"], json!(["offline"]));
+}

@@ -80,6 +80,10 @@ enum Command {
         /// Change status but keep each target's own note and tags (empty if unmarked).
         #[arg(long, conflicts_with_all = ["file", "note", "tags"])]
         keep_details: bool,
+        /// Replace one target only if its mark still matches this complete JSON
+        /// object from marks or search. Use - to read the object from stdin.
+        #[arg(long, value_name = "MARK", conflicts_with = "file")]
+        if_unchanged: Option<String>,
         /// What you found and where, in one line of your own words (required
         /// for skip and info).
         #[arg(long, default_value = "")]
@@ -216,7 +220,14 @@ fn main() -> ExitCode {
     };
     let (text, code) = match result {
         Ok(text) => (text, ExitCode::SUCCESS),
-        Err((error, code)) => (json!({ "error": format!("{error:#}") }).to_string(), code),
+        Err((error, code)) => {
+            let mut out = json!({ "error": format!("{error:#}") });
+            if let Some(conflict) = error.downcast_ref::<store::MarkConflict>() {
+                out["code"] = json!("mark_conflict");
+                out["current"] = json!(conflict.current);
+            }
+            (out.to_string(), code)
+        }
     };
     // A reader that stops early (`| head`) is not an error worth a panic.
     let mut stdout = std::io::stdout().lock();
@@ -268,6 +279,7 @@ fn run(cli: Cli) -> Result<String> {
             status,
             file,
             keep_details,
+            if_unchanged,
             note,
             tags,
         } => {
@@ -279,7 +291,7 @@ fn run(cli: Cli) -> Result<String> {
             }
             if let Some(path) = file {
                 let entries = mark::read_file(&path)?;
-                let replaced = store.set_marks(entries.iter().map(|(t, c)| (t, c)), agent)?;
+                let replaced = store.set_marks(entries.iter().map(|(t, c)| (t, c)), agent, None)?;
                 let marked: Vec<_> = entries.iter().map(|(t, _)| t.to_string()).collect();
                 json!({ "marked": marked, "agent": agent, "replaced": replaced })
             } else {
@@ -292,8 +304,15 @@ fn run(cli: Cli) -> Result<String> {
                 } else {
                     mark::Change::new(status, &note, &tags)?
                 };
+                let expected = if_unchanged
+                    .map(|input| mark::read_expected(input, &targets))
+                    .transpose()?;
                 let targets = unique(targets);
-                let replaced = store.set_marks(targets.iter().map(|t| (t, &change)), agent)?;
+                let replaced = store.set_marks(
+                    targets.iter().map(|t| (t, &change)),
+                    agent,
+                    expected.as_ref(),
+                )?;
                 let marked: Vec<String> = targets.iter().map(Target::to_string).collect();
                 let mut out = json!({
                     "marked": marked,

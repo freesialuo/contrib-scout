@@ -135,7 +135,9 @@ fn parse_number(text: &str, input: &str) -> Result<u64> {
 
 /// What an agent said about a target; the note and tags carry the precise
 /// reading. None of them stops anyone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, clap::ValueEnum)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, serde::Deserialize, clap::ValueEnum,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     /// No agent can do it, for example AI banned, no outside pull requests, or
