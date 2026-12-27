@@ -4,8 +4,8 @@
 //! Nothing here reads the structure of a document. Headings, sections and
 //! links differ in every repository; the words people write do not.
 
-use super::{moved_to, not_found};
-use crate::gh::Api;
+use super::moved_to;
+use crate::gh::{Api, GraphqlError};
 use crate::model::Repo;
 use anyhow::{bail, Context, Result};
 use regex::{Regex, RegexBuilder};
@@ -210,7 +210,7 @@ fn file(repo: &Repo, org: bool, path: &str, object: &Value, symlink: bool) -> Va
     out
 }
 
-/// One file or folder that [`read`] did not include.
+/// One file or folder that [`read_files`] did not include.
 pub fn read_path(api: &dyn Api, repo: &Repo, path: &str) -> Result<Value> {
     let (org, path) = split_shown(repo, path);
     // A file does not say that it is a symbolic link; its folder does.
@@ -231,10 +231,9 @@ fn file_names() -> Result<Vec<Regex>> {
 /// A file to read: its place in [`FILES`], in `owner/.github`, path, symbolic link.
 type Wanted = (usize, bool, String, bool);
 
-/// The contribution documents of `repo` and of `owner/.github`, whole, with
-/// what GitHub says about the repository. One request lists the directories,
-/// one reads the files.
-pub fn read(api: &dyn Api, repo: &Repo) -> Result<Value> {
+/// Top-level aliases keep listing errors separate from errors on an issue
+/// when both are requested together.
+pub(super) fn listing_fields(repo: &Repo) -> String {
     let trees: String = DIRS
         .iter()
         .map(|(alias, dir)| {
@@ -250,40 +249,61 @@ pub fn read(api: &dyn Api, repo: &Repo) -> Result<Value> {
     } else {
         format!("org: repository(owner: $owner, name: \".github\") {{ {trees} }}")
     };
+    format!(
+        "listing: repository(owner: $owner, name: $name) {{ nameWithOwner description isArchived pushedAt hasIssuesEnabled hasPullRequestsEnabled pullRequestCreationPolicy isFork parent {{ nameWithOwner }} {trees} }}
+         {org}"
+    )
+}
+
+/// Fetch the listing alone when no issue request supplied it.
+pub fn read_listing(api: &dyn Api, repo: &Repo) -> Result<Value> {
     let query = format!(
-        "query($owner: String!, $name: String!) {{
-          repository(owner: $owner, name: $name) {{ nameWithOwner description isArchived pushedAt hasIssuesEnabled hasPullRequestsEnabled pullRequestCreationPolicy isFork parent {{ nameWithOwner }} {trees} }}
-          {org}
-        }}"
+        "query($owner: String!, $name: String!) {{ {} }}",
+        listing_fields(repo)
     );
     let variables = json!({ "owner": repo.owner, "name": repo.name });
     let (data, errors) = api.graphql(&query, &variables)?;
-    not_found(&data, &errors, repo)?;
+    listing(repo, &data, &errors)
+}
+
+/// Keep just the listing, even when the response also contains an issue.
+pub(super) fn listing(repo: &Repo, data: &Value, errors: &[GraphqlError]) -> Result<Value> {
     // Only a missing `owner/.github` is expected. Any other error would turn
     // a failed read into an incomplete answer cached for everyone.
-    if let Some(error) = errors
-        .iter()
-        .find(|e| !(e.field.as_deref() == Some("org") && e.kind.as_deref() == Some("NOT_FOUND")))
-    {
+    for error in errors {
+        if error.field.as_deref() == Some("org")
+            && error.kind.as_deref() == Some("NOT_FOUND")
+            && data["org"].is_null()
+        {
+            continue;
+        }
         bail!(
             "{repo}: listing policy directories failed: {}",
             error.message
         );
     }
-    let meta = &data["repository"];
+    if data["listing"].is_null() {
+        bail!("{repo}: not found");
+    }
+    Ok(json!({ "listing": data["listing"], "org": data["org"] }))
+}
+
+/// Pick the documents from a fresh or cached listing and read them together.
+pub fn read_files(api: &dyn Api, repo: &Repo, data: &Value) -> Result<Value> {
+    let meta = &data["listing"];
     let moved = moved_to(&meta["nameWithOwner"], repo);
     // After a transfer, `org` is the old owner's: its rules do not apply.
     let same_owner = moved
         .as_deref()
         .and_then(|name| name.split('/').next())
         .is_none_or(|owner| owner.eq_ignore_ascii_case(&repo.owner));
-    let with_org = !org.is_empty() && same_owner;
+    let with_org = !repo.name.eq_ignore_ascii_case(".github") && same_owner;
 
     let names = file_names()?;
     let document = compile(OTHERS)?;
     let mut wanted: Vec<Wanted> = Vec::new();
     let mut others: Vec<String> = Vec::new();
-    for (org, source) in [(false, "repository"), (true, "org")] {
+    for (org, source) in [(false, "listing"), (true, "org")] {
         if org && !with_org {
             continue;
         }
@@ -626,7 +646,6 @@ pub fn to_text(out: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gh::GraphqlError;
     use std::cell::RefCell;
 
     #[test]
@@ -869,13 +888,13 @@ mod tests {
         fn graphql(&self, query: &str, _vars: &Value) -> Result<(Value, Vec<GraphqlError>)> {
             self.queries.borrow_mut().push(query.to_owned());
             let mut data = json!({});
-            if query.contains("nameWithOwner") {
-                for (source, org) in [("repository", false), ("org", true)] {
+            if query.contains("listing: repository") {
+                for (source, org) in [("listing", false), ("org", true)] {
                     for (alias, dir) in DIRS {
                         data[source][alias] = self.tree(org, dir);
                     }
                 }
-                data["repository"]["nameWithOwner"] = json!(self.name.unwrap_or("o/r"));
+                data["listing"]["nameWithOwner"] = json!(self.name.unwrap_or("o/r"));
                 return Ok((data, Vec::new()));
             }
             let each =
@@ -902,9 +921,46 @@ mod tests {
         "O/r".parse().unwrap()
     }
 
+    fn read(api: &dyn Api, repo: &Repo) -> Result<Value> {
+        let listing = read_listing(api, repo)?;
+        read_files(api, repo, &listing)
+    }
+
     fn paths(out: &Value) -> Vec<&str> {
         let files = out["files"].as_array().unwrap();
         files.iter().map(|f| f["path"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn a_listing_excludes_issue_data_and_only_tolerates_a_missing_org() {
+        let mut data = json!({
+            "repository": {"issueOrPullRequest": {"number": 1}},
+            "listing": {"nameWithOwner": "o/r"},
+            "org": null,
+        });
+        let errors = [GraphqlError {
+            field: Some("org".into()),
+            kind: Some("NOT_FOUND".into()),
+            message: "not found".into(),
+        }];
+        let saved = listing(&repo(), &data, &errors).unwrap();
+        assert_eq!(saved, json!({"listing": data["listing"], "org": null}));
+        // A NOT_FOUND below an existing org repository is a partial answer.
+        data["org"] = json!({"root": null});
+        assert!(listing(&repo(), &data, &errors).is_err());
+        data["listing"] = Value::Null;
+        assert!(listing(&repo(), &data, &[]).is_err());
+    }
+
+    #[test]
+    fn the_owners_dot_github_is_only_listed_once() {
+        let repo = "o/.github".parse().unwrap();
+        let mut api = Fake::new(&[(true, "CONTRIBUTING.md")]);
+        api.name = Some("o/.github");
+        let out = read(&api, &repo).unwrap();
+        assert!(!api.queries.borrow()[0].contains("org: repository"));
+        assert!(paths(&out).is_empty());
+        assert!(!out["searched"].as_str().unwrap().contains("; o/.github:"));
     }
 
     #[test]

@@ -172,6 +172,24 @@ impl Store {
         valid: impl Fn(&Value) -> bool,
         fetch: impl FnOnce() -> Result<Value>,
     ) -> Result<Fetched> {
+        self.fetch_with_meta(key, ttl, refresh, valid, || {
+            Ok(Fetched {
+                value: fetch()?,
+                fetched_at: from_millis(Utc::now().timestamp_millis()),
+                cached: false,
+            })
+        })
+    }
+
+    /// A result built from an earlier read expires with that read.
+    pub fn fetch_with_meta(
+        &self,
+        key: &str,
+        ttl: Duration,
+        refresh: bool,
+        valid: impl Fn(&Value) -> bool,
+        fetch: impl FnOnce() -> Result<Fetched>,
+    ) -> Result<Fetched> {
         let started = Utc::now().timestamp_millis();
         let ttl = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
         // With `refresh`, only a value stored after this call began will do.
@@ -201,41 +219,43 @@ impl Store {
         if let Some(fetched) = cached()? {
             return Ok(fetched);
         }
-        let value = fetch()?;
-        let now = Utc::now().timestamp_millis();
-        if valid(&value) {
-            let tx = self.conn.unchecked_transaction()?;
-            tx.execute(
-                "INSERT INTO cache (key, value, fetched_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, fetched_at = excluded.fetched_at",
-                params![key, serde_json::to_string(&value)?, now],
-            )?;
-            // Initialize on a cache write, so opening an existing database for reading
-            // never needs a schema migration or a writer lock.
-            tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS cache_maintenance (
-                    id INTEGER PRIMARY KEY CHECK(id = 1), pruned_at INTEGER NOT NULL
-                )",
-            )?;
-            let due = tx.execute(
-                "INSERT INTO cache_maintenance (id, pruned_at) VALUES (1, ?1)
-                 ON CONFLICT(id) DO UPDATE SET pruned_at = excluded.pruned_at
-                 WHERE pruned_at <= ?2",
-                params![now, now - DAY_MS],
-            )?;
-            if due == 1 {
-                tx.execute(
-                    "DELETE FROM cache WHERE fetched_at < ?1",
-                    [now - CACHE_RETENTION_MS],
-                )?;
-            }
-            tx.commit()?;
+        let fetched = fetch()?;
+        if valid(&fetched.value) {
+            self.put(key, &fetched.value, fetched.fetched_at)?;
         }
-        Ok(Fetched {
-            value,
-            fetched_at: from_millis(now),
-            cached: false,
-        })
+        Ok(fetched)
+    }
+
+    /// Also used for data that arrived with a request for a different key.
+    pub fn put(&self, key: &str, value: &Value, at: DateTime<Utc>) -> Result<()> {
+        let now = Utc::now().timestamp_millis();
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO cache (key, value, fetched_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, fetched_at = excluded.fetched_at",
+            params![key, serde_json::to_string(value)?, at.timestamp_millis()],
+        )?;
+        // Initialize on a cache write, so opening an existing database for reading
+        // never needs a schema migration or a writer lock.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS cache_maintenance (
+                id INTEGER PRIMARY KEY CHECK(id = 1), pruned_at INTEGER NOT NULL
+            )",
+        )?;
+        let due = tx.execute(
+            "INSERT INTO cache_maintenance (id, pruned_at) VALUES (1, ?1)
+             ON CONFLICT(id) DO UPDATE SET pruned_at = excluded.pruned_at
+             WHERE pruned_at <= ?2",
+            params![now, now - DAY_MS],
+        )?;
+        if due == 1 {
+            tx.execute(
+                "DELETE FROM cache WHERE fetched_at < ?1",
+                [now - CACHE_RETENTION_MS],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// An exclusive lock on `key`, held until the returned file is dropped.

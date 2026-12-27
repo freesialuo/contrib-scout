@@ -632,11 +632,25 @@ impl App<'_> {
             .iter()
             .map(|path| policy::clean_path(repo, path))
             .collect::<Result<Vec<_>>>()?;
-        let fetched = self.store.fetch(
+        let fetched = self.store.fetch_with_meta(
             &format!("policy:{}:v3", repo.key()),
             POLICY_TTL,
             self.refresh,
-            || policy::read(self.api, repo),
+            |_| true,
+            || {
+                let listing = self.store.fetch(
+                    &format!("policy-listing:{repo}"),
+                    POLICY_TTL,
+                    self.refresh,
+                    || policy::read_listing(self.api, repo),
+                )?;
+                let files = policy::read_files(self.api, repo, &listing.value)?;
+                Ok(store::Fetched {
+                    cached: listing.cached && files["files"].as_array().is_some_and(Vec::is_empty),
+                    fetched_at: listing.fetched_at,
+                    value: files,
+                })
+            },
         )?;
         let known = fetched.value["files"].as_array();
         let known = known.map(Vec::as_slice).unwrap_or_default();
@@ -722,12 +736,21 @@ impl App<'_> {
         })
     }
 
+    fn cache_listing(&self, repo: &Repo, listing: Value) {
+        if let Err(error) = self
+            .store
+            .put(&format!("policy-listing:{repo}"), &listing, Utc::now())
+        {
+            eprintln!("contrib-scout: could not cache the policy listing for {repo}: {error}");
+        }
+    }
+
     fn issues(self, repo: &Repo, limit: usize) -> Result<Value> {
         let fetched = self.store.fetch(
             &format!("issues:{}", repo.key()),
             ISSUES_TTL,
             self.refresh,
-            || github::list_issues(self.api, repo),
+            || github::list_issues(self.api, repo, |v| self.cache_listing(repo, v)),
         )?;
         let marks: BTreeMap<u64, Mark> = self
             .store
@@ -815,7 +838,7 @@ impl App<'_> {
                         .iter()
                         .all(|field| issue[*field].is_array())
             },
-            || github::issue(self.api, repo, *number),
+            || github::issue(self.api, repo, *number, |v| self.cache_listing(repo, v)),
         )?;
         self.add_history(&mut fetched.value);
         let mark = self.store.mark(target)?;
