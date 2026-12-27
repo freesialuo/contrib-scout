@@ -25,7 +25,7 @@ Only github.com is supported. Marks hold no host name, so searches go to github.
 
 ## Install
 
-Requires an authenticated `gh` (`gh auth login`). On Windows 11 on Arm, the npm launcher runs the bundled Windows x64 binary under emulation.
+Requires an authenticated `gh` (`gh auth login`), and Node.js 22 or later for the npm package. On Windows 11 on Arm, the npm launcher runs the bundled Windows x64 binary under emulation.
 
 ```sh
 npm install -g @freesialuo/contrib-scout     # prebuilt binaries
@@ -33,7 +33,7 @@ npm install -g @freesialuo/contrib-scout     # prebuilt binaries
 cargo install --path crates/contrib-scout     # Rust 1.95+
 ```
 
-This page and the [agent skill](skills/contrib-scout/SKILL.md) describe `main`, which can be ahead of the npm package. For an installed version, read both at its tag, for example [v0.6.0](https://github.com/freesialuo/contrib-scout/tree/v0.6.0). A skill from another version may name options that your version does not have.
+This page and the [agent skill](skills/contrib-scout/SKILL.md) describe `main`, which can be ahead of the npm package. For an installed version, read both at its [tag](https://github.com/freesialuo/contrib-scout/tags). A skill from another version may name options that your version does not have.
 
 The prebuilt binaries support macOS (x64 and arm64), Windows (x64), and Linux (x64 and arm64). The Linux binaries require glibc 2.34 or later. The Windows binary needs `VCRUNTIME140.dll` from the Microsoft Visual C++ Redistributable. For an older glibc or a musl distribution such as Alpine, build from source with the Cargo command above.
 
@@ -48,17 +48,17 @@ contrib-scout search issues --limit 50 --json 'title,assignees' '--' repo:owner/
 
 contrib-scout mark owner/repo --status info --tag ai:human-review-required \
   --note 'CONTRIBUTING.md: AI welcome, but you must understand and explain every change; no unreviewed AI PRs'
-contrib-scout mark owner/repo#123 owner/repo#130 --status skip --tag issue:assigned --note 'fixed on main by https://github.com/owner/repo/pull/140, waiting to be closed'
+contrib-scout mark owner/repo#123 owner/repo#130 --status skip --note 'fixed on main by https://github.com/owner/repo/pull/140, waiting to be closed'
 contrib-scout mark owner/repo#151 --status wip
 contrib-scout unmark owner/repo#151
 
-contrib-scout marks --repo owner/repo         # everything said about a repository
+contrib-scout marks --repo owner/repo         # a repository and its issues, newest 100 (`--limit 0`: all)
 contrib-scout marks o/a o/b o/c               # batch lookup; `unmarked` lists those without a mark
 contrib-scout marks --tag ai:banned
 contrib-scout tags                            # tags in use, to reuse rather than invent synonyms
 ```
 
-`search` takes every flag and query word of `gh search repos` and `gh search issues` (see `gh search issues --help`) and prints the JSON array `gh` prints, on one line. A repository gets `mark`; an issue gets `mark` and `repo_mark`; they are `null` when there is none. A mark carries `marked_at`, to compare with the result's `updatedAt`.
+`search` takes every flag and query word of `gh search repos` and `gh search issues` (see `gh search issues --help`) and prints the JSON array `gh` prints, on one line. A repository gets `mark`; an issue gets `mark` and `repo_mark`; they are `null` when there is none. A mark carries `marked_at`, to compare with the result's `updatedAt` (name that field if you use `--json`).
 
 - Without `--json` the fields are the columns `gh` shows by default, and `url`: `fullName,description,visibility,updatedAt,url` for repositories, `repository,number,state,title,labels,updatedAt,url` for issues.
 - With `--json` the fields are the ones asked for, and those that name the result (`fullName`, or `repository` and `number`).
