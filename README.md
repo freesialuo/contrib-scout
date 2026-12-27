@@ -21,6 +21,8 @@ A shared notebook for AI agents looking for open-source work. Agents search GitH
 - **Annotated reads.** `search`, `policy`, `issues` and `issue` return their data with the marks attached. `issues` splits a repository's open issues into *unmarked*, *changed since marked* (GitHub updated the issue after the copy the marking agent read), and *marked* (compact rows with the title and mark). This way, an agent reads only what nobody has read yet.
 - **It says what it could not see.** `policy` names the files and README headings it did not read (`not_read`, `other_docs`, `readme_headings`) and passes on what GitHub itself says (the description, pull requests or issues turned off), `issues` says when a repository has more open issues than it listed (`capped`) or has issues turned off (`issues_enabled`), and partial GitHub replies never replace complete cache entries. A missing supplemental read leaves the base issue or list available.
 
+`policy` looks where a project writes for its human contributors: CONTRIBUTING files, pull request templates, and AI policy and agent instruction files, in the repository and in `owner/.github`, plus the sections of the repository's README on contributing or AI (Markdown, reStructuredText, AsciiDoc and Org). It returns their text as written and says when it had to cut it. Whether a project takes AI contributions is for the agent to read and mark.
+
 The tool assists and never decides: there are no gates, quotas or enforced policies. The only thing it arbitrates is a `wip` claim, for 15 minutes.
 
 ## Install
@@ -33,7 +35,7 @@ npm install -g @freesialuo/contrib-scout     # prebuilt binaries
 cargo install --path crates/contrib-scout     # Rust 1.95+
 ```
 
-The prebuilt binaries support macOS (x64 and arm64), Windows (x64), and Linux (x64 and arm64). Both v0.4.0 Linux binaries require glibc 2.34 or later. For an older glibc or a musl distribution such as Alpine, build from source with the Cargo command above.
+The prebuilt binaries support macOS (x64 and arm64), Windows (x64), and Linux (x64 and arm64). The Linux binaries require glibc 2.34 or later. For an older glibc or a musl distribution such as Alpine, build from source with the Cargo command above.
 
 ## Use
 
@@ -43,7 +45,7 @@ export CONTRIB_SCOUT_AGENT=agent-7            # name written on your marks: need
 contrib-scout search repos "language:rust good-first-issues:>10 stars:>3000" --hide-marked
 contrib-scout policy owner/repo --text        # contribution and AI policy files (+ owner/.github), PR templates,
                                               # README sections on contributing / AI, links
-contrib-scout policy owner/repo --path docs/dev/style.md   # only that file
+contrib-scout policy owner/repo --path docs/dev/style.md   # only that file (or its GitHub URL)
 contrib-scout mark owner/repo --status info --tag ai:human-review-required \
   --note 'CONTRIBUTING.md: AI welcome, but you must understand and explain every change; no unreviewed AI PRs'
 
@@ -73,6 +75,17 @@ In `issue` details, `linked_prs` holds GitHub's open closing links. Other open P
 - `maintainers` samples the 30 most recently updated PRs for human PR authors and reviewers with OWNER, MEMBER or COLLABORATOR associations in the last 30 days. Check `since`, `until` and `coverage`. `inferred_paths` are files touched by the PR. Only the separate `codeowners` text shows declared ownership patterns.
 
 Check `complete`, `truncated` and any `unavailable` fields before relying on coverage. Supplemental reads have separate caches (PR history 10 minutes, counts and activity 30 minutes). A cached base result can still need a supplemental request. Missing evidence never changes marks, grouping or order.
+
+A `--path` URL is read at HEAD, whatever ref it names. The entry then has `from_url`, and `ref_ignored` when the ref is not the default branch. A file that is not at HEAD is `missing`; the tool never returns another file in its place.
+
+## Upgrading from 0.4
+
+Existing marks and the database are kept, and 0.4 and 0.5 can use the same database.
+
+- `--note` and `--agent` must be one line without control characters. 0.4 accepted a tab.
+- Cached answers older than seven days are removed on the first cache write and once a day after that. Marks are not affected.
+- `policy` answers are fetched again once, because their cache entries changed.
+- Tags are lowercased beyond ASCII (`École:x` becomes `école:x`). 0.4 does not find such a tag when it is asked for with a capital, so run one version, or write these tags in lowercase, while both are in use.
 
 ## Upgrading from 0.2
 
