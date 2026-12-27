@@ -1,0 +1,39 @@
+name: Bug report
+description: Something contrib-scout does wrong
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: English or Chinese. Issues are public, so remove private repository names and tokens from the command and the output.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: What `contrib-scout --version` prints
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System and shell
+      placeholder: Windows 11, PowerShell 5.1
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: What it printed
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
