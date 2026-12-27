@@ -21,9 +21,24 @@ If the repository variable `NPM_TRUSTED_PUBLISHING_ENABLED` is not `true`, the r
 
 ## Cutting a release
 
-1. Set `[workspace.package].version` in `Cargo.toml` and `"version"` in `npm/package.json` to the same SemVer string. Refresh `Cargo.lock` (`cargo check --workspace`), run the [development checks](../README.md#development), and run `node scripts/npm-release.mjs validate vX.Y.Z`.
-2. Create a signed commit and a matching signed tag, then push both: `git tag -s vX.Y.Z -m "vX.Y.Z"` and `git push origin main vX.Y.Z`. The tagged commit must be on `main` (pushing both in one command satisfies this); otherwise the run fails at **version**.
+`main` accepts changes only through pull requests, so the release commit is merged first and tagged afterwards.
+
+1. On a branch, set `[workspace.package].version` in `Cargo.toml` and `"version"` in `npm/package.json` to the same SemVer string. Refresh `Cargo.lock` (`cargo check --workspace`), run the [development checks](../README.md#development), and run `node scripts/npm-release.mjs validate vX.Y.Z`. Open a pull request and merge it once CI passes.
+2. Tag the merged commit on `main` and push only the tag:
+
+   ```sh
+   git switch main
+   git pull --ff-only
+   git tag -s vX.Y.Z -m "vX.Y.Z"
+   git push origin vX.Y.Z
+   ```
+
+   A tag on a commit that is not on `main` fails at **version**.
 3. Approve the `npm` deployment when the run asks for it.
+
+If the run fails before **draft**, neither GitHub nor npm has a release yet. Re-run the failed jobs if the cause was temporary. Otherwise merge a fix and release the next patch version, or delete the tag and create it again on the fixed commit.
+
+Only commits on `main` can be released, so releasing a fix for an older minor version is not supported yet ([#94](https://github.com/freesialuo/contrib-scout/issues/94)).
 
 ## Repository and npm setup
 

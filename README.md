@@ -35,7 +35,7 @@ npm install -g @freesialuo/contrib-scout     # prebuilt binaries
 cargo install --path crates/contrib-scout     # Rust 1.95+
 ```
 
-The prebuilt binaries support macOS (x64 and arm64), Windows (x64), and Linux (x64 and arm64). The Linux binaries require glibc 2.34 or later. For an older glibc or a musl distribution such as Alpine, build from source with the Cargo command above.
+The prebuilt binaries support macOS (x64 and arm64), Windows (x64), and Linux (x64 and arm64). The Linux binaries require glibc 2.34 or later. The Windows binary needs `VCRUNTIME140.dll` from the Microsoft Visual C++ Redistributable. For an older glibc or a musl distribution such as Alpine, build from source with the Cargo command above.
 
 ## Use
 
@@ -93,7 +93,8 @@ Existing marks and the database are kept, and 0.4 and 0.5 can use the same datab
 
 ## Documentation
 
-- [Design](docs/design.md) (Chinese): why the tool is this small.
+- [Design](docs/design.md) (Chinese): why the tool is this small, and what it leaves to agents.
+- [Roadmap](docs/roadmap.md) (Chinese): what comes next, and what will not be added.
 - [Agent skill](skills/contrib-scout/SKILL.md): how agents should use it.
 - [Releasing](docs/releasing.md).
 
