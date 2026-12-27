@@ -54,7 +54,7 @@ With npm (a prebuilt binary):
 npm install -g @freesialuo/contrib-scout
 ```
 
-With Cargo (Rust 1.95 or later; builds `main`):
+With Cargo (Rust 1.95 or later and a C compiler, for SQLite; builds `main`):
 
 ```sh
 cargo install --locked --git https://github.com/freesialuo/contrib-scout contrib-scout
@@ -112,7 +112,7 @@ contrib-scout tags                            # tags in use, to reuse rather tha
 - `--jq` and `--template` run inside `gh`, before the marks are added: to filter on marks, pipe the output instead. With them the output must still be a list of results, or the command fails.
 - `--web` is an error: contrib-scout cannot open a browser, `gh search ... --web` can.
 - Query qualifiers are separate words, as for `gh`: `"repo:o/r is:open"` in one pair of quotes fails. Put negative words after `--`.
-- For PowerShell 5.1, write `'--'`, lists such as `'title,assignees'` and words such as `'-label:bug'` or `'>10'` in quotes, as above: it drops a bare `--` on the way to the npm launcher, splits `a,b` in two and breaks `-label:bug` apart. Inside a quoted `--note`, use no double quotes. The quoted forms work in Git Bash and PowerShell alike.
+- For PowerShell 5.1, write `'--'`, lists such as `'title,assignees'` and words such as `'-label:bug'` or `'>10'` in quotes, as above: it drops a bare `--` on the way to the npm launcher, splits `a,b` in two and breaks `-label:bug` apart. In a `--note`, write your own words without quotes of either kind: a quote or an apostrophe can end the text early, and the shell would run the rest. The quoted forms work in Git Bash and PowerShell alike.
 - GitHub allows 30 search requests a minute for an account, shared by all its agents. Every 100 results take one, so `--limit 300` can take three. An error from `gh` is reported as `gh` words it.
 
 `mark`, `unmark`, `marks` and `tags` print a JSON object. An error prints `{"error": ...}` and exits 1, or 2 when the command line itself could not be read. `--agent` and `--db` (or `CONTRIB_SCOUT_AGENT` and `CONTRIB_SCOUT_DB`) go before the command.
