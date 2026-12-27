@@ -51,6 +51,13 @@ The release needs, once per repository:
 
 `@freesialuo/contrib-scout` has been set up this way since v0.1.0. The steps below are only needed again for a new package name, or if the trusted publisher is revoked.
 
+## The short name on npm
+
+`npm-alias/` is the package `contrib-scout`, the short name of `@freesialuo/contrib-scout`. It keeps others from taking the name and only starts the real program.
+
+- It follows the `latest` tag of the real package, so it is not published with a release. It is published by hand, and only when a file in `npm-alias/` changes (raise its version first): `npm publish ./npm-alias`.
+- It loads `bin/contrib-scout.cjs` of the real package. When that file moves, change and publish the short name too.
+
 ## First release of a new package
 
 npm only accepts a trusted publisher for a package that already exists, so the first version is published by hand, from the tarball the workflow built and tested. You need npm CLI 11.15.0 or later (`npm install -g npm@^11.15.0`) and 2FA on your npm account.
