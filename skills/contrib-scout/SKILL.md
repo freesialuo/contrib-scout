@@ -69,4 +69,4 @@ contrib-scout --agent agent-7 mark O/R#12 --status skip --note 'fixed on main by
 
 ## Before a pull request
 
-If the project bans AI-written changes, open nothing there: mark the repository `skip` with the tag `ai:banned`. Otherwise open a pull request only when your user asked for it and has read the change. Marks lock nothing: look at them and the timeline again right before.
+If the project bans AI-written changes, open nothing there: mark the repository `skip` with the tag `ai:banned`. Otherwise open a pull request or comment only when your user asked for it and has read it. Marks lock nothing: look at them and the timeline again right before.
