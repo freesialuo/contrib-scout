@@ -12,7 +12,6 @@ description = "Mark board shared by agents scouting open-source contributions: g
 
 [dependencies]
 anyhow.workspace = true
-chrono.workspace = true
 clap.workspace = true
 directories.workspace = true
 rusqlite.workspace = true

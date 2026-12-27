@@ -14,12 +14,8 @@ pub fn run(program: &OsStr, args: &[String]) -> Result<Vec<u8>> {
         .args(args)
         // Marks hold no host: every search goes to github.com.
         .env("GH_HOST", "github.com")
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .env("NO_COLOR", "1")
+        // Its output is read from a pipe, so it is plain unless forced.
         .env_remove("CLICOLOR_FORCE")
-        .env("CLICOLOR", "0")
-        .env("GH_PAGER", "cat")
         .env_remove("GH_FORCE_TTY")
         .stdin(Stdio::null())
         .output()

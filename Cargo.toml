@@ -11,7 +11,6 @@ repository = "https://github.com/freesialuo/contrib-scout"
 
 [workspace.dependencies]
 anyhow = "1"
-chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 directories = "6"
 rusqlite = { version = "0.44", features = ["bundled"] }

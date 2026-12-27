@@ -16,13 +16,7 @@ targets = [
 version = 2
 # Vulnerabilities are always errors. An ignore needs the advisory ID, a reason, and evidence that
 # no fixed version exists and the affected code path is not reachable from this tool.
-ignore = [
-    # chrono is unmaintained (all versions; no fixed release exists). This is not a vulnerability
-    # advisory; the workspace uses chrono only for UTC timestamps, durations, and their serde
-    # encoding (no time-zone database). Remove this entry once the workspace migrates to `jiff`
-    # or `time`; cargo-deny warns when an ignore no longer matches anything.
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained with no fixed version; UTC-only use; migrate to jiff or time" },
-]
+ignore = []
 # Unmaintained advisories are errors for crates the workspace depends on directly (we can replace
 # those), and ignored for transitive crates, which only their direct dependent can drop.
 unmaintained = "workspace"

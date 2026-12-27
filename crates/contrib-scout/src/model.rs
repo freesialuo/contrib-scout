@@ -7,7 +7,7 @@ use serde::Serialize;
 use std::fmt;
 use std::str::FromStr;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Repo {
     pub owner: String,
     pub name: String,
@@ -91,7 +91,7 @@ impl FromStr for Repo {
 }
 
 /// What a mark is attached to.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
     Repo(Repo),
     Issue(Repo, u64),
@@ -141,7 +141,6 @@ pub enum Status {
     /// Nobody can do it, for example no outside pull requests, or already fixed.
     Skip,
     /// Looks worth doing.
-    #[value(alias = "good")]
     Shortlist,
     /// Something worth knowing.
     Info,
@@ -165,7 +164,7 @@ impl FromStr for Status {
     fn from_str(input: &str) -> Result<Self> {
         match input {
             "skip" => Ok(Self::Skip),
-            "shortlist" | "good" => Ok(Self::Shortlist),
+            "shortlist" => Ok(Self::Shortlist),
             "info" => Ok(Self::Info),
             "wip" => Ok(Self::Wip),
             other => bail!("unknown status {other:?} (expected skip, shortlist, info or wip)"),
@@ -226,7 +225,6 @@ mod tests {
 
     #[test]
     fn statuses_and_tags() {
-        assert_eq!("good".parse::<Status>().unwrap(), Status::Shortlist);
         assert_eq!(normalize_tag(" AI:Banned ").unwrap(), "ai:banned");
         assert_eq!(normalize_tag("ÉCOLE:x").unwrap(), "école:x");
         assert_eq!(normalize_tag(&"é".repeat(48)).unwrap(), "é".repeat(48));

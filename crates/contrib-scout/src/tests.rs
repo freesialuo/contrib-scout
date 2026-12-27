@@ -114,8 +114,8 @@ fn gh_gets_the_agents_arguments_and_the_fields_that_name_a_result() {
     );
     // Flags gh may gain, or that it will refuse, are its own business.
     assert_eq!(
-        sent(&["cs", "search", "issues", "--web", "--new-flag=1", "-L", "3"])[4..],
-        ["--web", "--new-flag=1", "-L", "3"]
+        sent(&["cs", "search", "issues", "--new-flag=1", "-L", "3"])[4..],
+        ["--new-flag=1", "-L", "3"]
     );
 }
 
@@ -213,29 +213,10 @@ fn the_agents_double_dash_reaches_gh() {
         sent(&["cs", "search", "--agent", "a", "issues", "--", "-label:bug"]),
         ["search", "issues", "--json", fields, "--", "-label:bug"]
     );
-    // Behind it everything is a query word, ours and gh's flags included.
+    // Behind it everything is a query word, gh's flags included.
     assert_eq!(
-        sent(&[
-            "cs",
-            "search",
-            "issues",
-            "--",
-            "--hide-marked",
-            "--json",
-            "--help",
-            "--"
-        ]),
-        [
-            "search",
-            "issues",
-            "--json",
-            fields,
-            "--",
-            "--hide-marked",
-            "--json",
-            "--help",
-            "--"
-        ]
+        sent(&["cs", "search", "issues", "--", "--json", "--help", "--"]),
+        ["search", "issues", "--json", fields, "--", "--json", "--help", "--"]
     );
 }
 
@@ -359,7 +340,6 @@ fn hide_marked_leaves_out_skip_and_nothing_else() {
     assert_eq!(numbers(&[]), (vec![1, 2, 3, 4, 5, 9], 0));
     // A skipped issue, and every issue of a skipped repository.
     assert_eq!(numbers(&["--hide-marked"]), (vec![2, 3, 4, 5], 2));
-    assert_eq!(numbers(&["--", "--hide-marked"]).1, 0, "a query word");
 
     let printed = br#"[{"fullName":"x/y"},{"fullName":"o/r"}]"#;
     let hide = ["q".to_owned(), "--hide-marked".to_owned()];
@@ -405,6 +385,22 @@ fn output_that_is_not_a_list_of_results_is_an_error() {
             .to_vec()))
         .is_ok());
     }
+    // What cannot work is refused with what to do instead, and not sent.
+    for (args, hint) in [
+        (
+            &["q", "--", "--hide-marked"][..],
+            "--hide-marked goes before `--`",
+        ),
+        (&["q", "--web"], "gh search repos ... --web"),
+        (&["-w", "q"], "gh search repos ... --web"),
+    ] {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let error = search(&store, Kind::Repos, &args, |_| panic!("sent")).unwrap_err();
+        assert!(error.to_string().contains(hint), "{error}");
+    }
+    // Behind `--`, `--web` is a word like any other.
+    let args = ["--".to_owned(), "--web".to_owned()];
+    assert!(search(&store, Kind::Repos, &args, |_| Ok(b"[]".to_vec())).is_ok());
     // A search for nothing is refused as gh refuses it, and not sent.
     for args in [&[][..], &["--hide-marked".to_owned()]] {
         let error = search(&store, Kind::Repos, args, |_| panic!("sent")).unwrap_err();
@@ -461,6 +457,13 @@ fn marking_needs_an_agent_name() {
     ];
     let out: Value = serde_json::from_str(&run(parse(&argv).unwrap()).unwrap()).unwrap();
     assert_eq!(out["agent"], "a");
+}
+
+#[test]
+fn the_default_database_is_state_db() {
+    let path = default_db().unwrap();
+    assert_eq!(path.file_name().unwrap(), "state.db");
+    assert!(path.to_str().unwrap().contains("contrib-scout"), "{path:?}");
 }
 
 #[test]

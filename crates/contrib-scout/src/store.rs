@@ -7,7 +7,6 @@
 
 use crate::model::{Repo, Status, Target};
 use anyhow::{bail, Context, Result};
-use chrono::{DateTime, TimeZone, Utc};
 use rusqlite::{params, Connection, TransactionBehavior};
 use serde::Serialize;
 use std::path::Path;
@@ -36,6 +35,9 @@ CREATE TABLE IF NOT EXISTS marks (
 
 const COLUMNS: &str = "repo, number, status, note, tags, agent, marked_at";
 
+/// The same columns as they are read: the time as `2026-01-02T03:04:05Z`.
+const READ: &str = "repo, number, status, note, tags, agent, strftime('%Y-%m-%dT%H:%M:%SZ', marked_at, 'unixepoch')";
+
 pub struct Store {
     conn: Connection,
 }
@@ -47,7 +49,8 @@ pub struct Mark {
     pub note: String,
     pub tags: Vec<String>,
     pub agent: String,
-    pub marked_at: DateTime<Utc>,
+    /// UTC, as `2026-01-02T03:04:05Z`.
+    pub marked_at: String,
 }
 
 impl Store {
@@ -104,13 +107,14 @@ impl Store {
         tags: &[String],
         agent: &str,
     ) -> Result<Vec<Mark>> {
-        let now = Utc::now().timestamp();
         let tags = serde_json::to_string(tags)?;
         // The write lock is taken first, so a busy file is waited for
         // instead of failing halfway.
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Read once: every target of one write gets the same time.
+        let now: i64 = tx.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
         let mut replaced = Vec::new();
         for target in targets {
             replaced.extend(mark_in(&tx, target)?);
@@ -158,13 +162,13 @@ impl Store {
             Some(repo) => query_marks(
                 &self.conn,
                 &format!(
-                    "SELECT {COLUMNS} FROM marks WHERE repo = ?1 ORDER BY marked_at DESC, number"
+                    "SELECT {READ} FROM marks WHERE repo = ?1 ORDER BY marked_at DESC, number"
                 ),
                 params![repo.key()],
             ),
             None => query_marks(
                 &self.conn,
-                &format!("SELECT {COLUMNS} FROM marks ORDER BY marked_at DESC, repo, number"),
+                &format!("SELECT {READ} FROM marks ORDER BY marked_at DESC, repo, number"),
                 params![],
             ),
         }
@@ -175,7 +179,7 @@ fn mark_in(conn: &Connection, target: &Target) -> Result<Option<Mark>> {
     let (repo, number) = columns(target);
     Ok(query_marks(
         conn,
-        &format!("SELECT {COLUMNS} FROM marks WHERE repo = ?1 AND number = ?2"),
+        &format!("SELECT {READ} FROM marks WHERE repo = ?1 AND number = ?2"),
         params![repo, number],
     )?
     .pop())
@@ -191,12 +195,12 @@ fn query_marks(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Res
             row.get(3)?,
             row.get::<_, String>(4)?,
             row.get(5)?,
-            row.get::<_, i64>(6)?,
+            row.get::<_, String>(6)?,
         ))
     })?;
     let mut marks = Vec::new();
     for row in rows {
-        let (repo, number, status, note, tags, agent, at) = row?;
+        let (repo, number, status, note, tags, agent, marked_at) = row?;
         marks.push(Mark {
             target: if number == 0 {
                 repo
@@ -205,9 +209,9 @@ fn query_marks(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Res
             },
             status: status.parse()?,
             note,
-            tags: stored_tags(&tags),
+            tags: serde_json::from_str(&tags).unwrap_or_default(),
             agent,
-            marked_at: Utc.timestamp_opt(at, 0).single().unwrap_or_default(),
+            marked_at,
         });
     }
     Ok(marks)
@@ -218,20 +222,6 @@ fn columns(target: &Target) -> (String, i64) {
         Target::Repo(repo) => (repo.key(), 0),
         Target::Issue(repo, number) => (repo.key(), i64::try_from(*number).unwrap_or(i64::MAX)),
     }
-}
-
-/// Tags as they are written now. Marks written before tags were lowercased
-/// by Unicode rules kept capitals outside ASCII (`École:x`); read them the
-/// way a filter or a new mark spells them, so they are still found.
-fn stored_tags(json: &str) -> Vec<String> {
-    let mut tags: Vec<String> = Vec::new();
-    for tag in serde_json::from_str::<Vec<String>>(json).unwrap_or_default() {
-        let tag = tag.to_lowercase();
-        if !tags.contains(&tag) {
-            tags.push(tag);
-        }
-    }
-    tags
 }
 
 #[cfg(test)]
@@ -342,8 +332,8 @@ mod tests {
         assert!(Store::open(&path).is_ok());
     }
 
-    /// A file as 0.3 to 0.6 leave it, or their layout before `seen_at`.
-    fn older_file(name: &str, seen_at: bool) -> PathBuf {
+    /// A file as 0.3 to 0.6 leave it.
+    fn older_file(name: &str) -> PathBuf {
         let path = temp_path(name);
         let conn = Connection::open(&path).unwrap();
         conn.pragma_update(None, "journal_mode", "WAL").unwrap();
@@ -351,64 +341,105 @@ mod tests {
             "CREATE TABLE cache (key TEXT PRIMARY KEY, value TEXT NOT NULL, fetched_at INTEGER NOT NULL);
              CREATE TABLE marks (repo TEXT NOT NULL, number INTEGER NOT NULL, status TEXT NOT NULL,
                note TEXT NOT NULL, tags TEXT NOT NULL DEFAULT '[]', agent TEXT NOT NULL,
-               marked_at INTEGER NOT NULL, PRIMARY KEY (repo, number));
+               marked_at INTEGER NOT NULL, seen_at INTEGER, PRIMARY KEY (repo, number));
              INSERT INTO cache VALUES ('issue:o/r#4', '{}', 5);
-             INSERT INTO marks VALUES ('o/r', 4, 'skip', 'kept', '[\"École:x\"]', 'a', 1000);
-             INSERT INTO marks VALUES ('o/r', 0, 'info', 'rules', '[]', 'a', 1000);",
+             INSERT INTO marks VALUES ('o/r', 4, 'skip', 'kept', '[\"ai:x\"]', 'a', 1767323045, 900);
+             INSERT INTO marks VALUES ('o/r', 0, 'info', 'rules', '[]', 'a', 1000, 900);
+             PRAGMA user_version = 10;",
         )
         .unwrap();
-        if seen_at {
-            conn.execute_batch(
-                "ALTER TABLE marks ADD COLUMN seen_at INTEGER;
-                 UPDATE marks SET seen_at = 900;
-                 PRAGMA user_version = 10;",
-            )
-            .unwrap();
-        } else {
-            conn.execute_batch("PRAGMA user_version = 1;").unwrap();
-        }
         path
     }
 
     #[test]
     fn an_older_file_is_used_as_it_is() {
-        for (name, seen_at, version) in [("v06", true, 10), ("before-seen-at", false, 1)] {
-            let path = older_file(name, seen_at);
-            let mut store = Store::open(&path).unwrap();
-            let issue: Target = "o/r#4".parse().unwrap();
-            let mark = store.mark(&issue).unwrap().unwrap();
-            assert_eq!((mark.note.as_str(), mark.agent.as_str()), ("kept", "a"));
-            assert_eq!(mark.tags, ["école:x"], "read as tags are written now");
-            assert_eq!(store.marks(None).unwrap().len(), 2);
-            let replaced = store
-                .set_marks(std::slice::from_ref(&issue), Status::Wip, "", &[], "b")
-                .unwrap();
-            assert_eq!(replaced, [mark]);
-            store.unmark(&["o/r".parse().unwrap()]).unwrap();
-            // Nothing but the marks changed.
-            assert_eq!(user_version(&store.conn), version);
-            assert_eq!(tables(&store.conn), ["cache", "marks"]);
-            let cached: i64 = store
-                .conn
-                .query_row("SELECT COUNT(*) FROM cache", [], |row| row.get(0))
-                .unwrap();
-            assert_eq!(cached, 1);
-            let mode: String = store
-                .conn
-                .pragma_query_value(None, "journal_mode", |row| row.get(0))
-                .unwrap();
-            assert_eq!(mode, "wal", "the file keeps its mode");
-            if seen_at {
-                // 0.6 dates a mark by `seen_at`: the new mark has none.
-                let seen: Option<i64> = store
-                    .conn
-                    .query_row("SELECT seen_at FROM marks WHERE number = 4", [], |row| {
-                        row.get(0)
-                    })
-                    .unwrap();
-                assert_eq!(seen, None);
-            }
-        }
+        let path = older_file("v06");
+        let mut store = Store::open(&path).unwrap();
+        let issue: Target = "o/r#4".parse().unwrap();
+        let mark = store.mark(&issue).unwrap().unwrap();
+        assert_eq!((mark.note.as_str(), mark.agent.as_str()), ("kept", "a"));
+        assert_eq!(mark.tags, ["ai:x"]);
+        // The time it was given, to the second.
+        assert_eq!(mark.marked_at, "2026-01-02T03:04:05Z");
+        assert_eq!(store.marks(None).unwrap().len(), 2);
+        let replaced = store
+            .set_marks(std::slice::from_ref(&issue), Status::Wip, "", &[], "b")
+            .unwrap();
+        assert_eq!(replaced, [mark]);
+        store.unmark(&["o/r".parse().unwrap()]).unwrap();
+        // Nothing but the marks changed.
+        assert_eq!(user_version(&store.conn), 10);
+        assert_eq!(tables(&store.conn), ["cache", "marks"]);
+        let cached: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM cache", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(cached, 1);
+        let mode: String = store
+            .conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal", "the file keeps its mode");
+        // 0.6 dates a mark by `seen_at`: the new mark has none.
+        let seen: Option<i64> = store
+            .conn
+            .query_row("SELECT seen_at FROM marks WHERE number = 4", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(seen, None);
+    }
+
+    #[test]
+    fn a_mark_is_dated_now_in_seconds() {
+        let mut store = temp_store("now");
+        let targets: Vec<Target> = ["a/b", "a/b#7"]
+            .iter()
+            .map(|t| t.parse().unwrap())
+            .collect();
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        store
+            .set_marks(&targets, Status::Wip, "", &[], "x")
+            .unwrap();
+        let mut statement = store.conn.prepare("SELECT marked_at FROM marks").unwrap();
+        let written: Vec<i64> = statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(written.len(), 2);
+        assert_eq!(written[0], written[1], "one write, one time");
+        assert!((before..=before + 5).contains(&written[0]), "{written:?}");
+        // And read back as that second.
+        let read: i64 = store
+            .conn
+            .query_row(
+                "SELECT unixepoch(?1)",
+                [store.mark(&targets[0]).unwrap().unwrap().marked_at],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(read, written[0]);
+    }
+
+    #[test]
+    fn opening_a_new_file_waits_for_whoever_is_creating_it() {
+        let path = temp_path("create-wait");
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let opened = std::thread::spawn(move || {
+            let store = Store::open(&path).map(|store| tables(&store.conn));
+            let _ = send.send(());
+            store.map_err(|error| error.to_string())
+        });
+        // It neither fails nor goes ahead while the file is being written.
+        assert!(receive.recv_timeout(Duration::from_millis(500)).is_err());
+        other.execute_batch("COMMIT").unwrap();
+        assert_eq!(opened.join().unwrap().unwrap(), ["marks"]);
     }
 
     #[test]

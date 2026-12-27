@@ -51,6 +51,9 @@ enum Command {
     /// --hide-marked is the one flag `gh` does not have: it leaves out the
     /// results whose mark, or whose repository's mark, is `skip`, and says on
     /// stderr how many. --agent and --db go before `search`.
+    ///
+    /// --jq and --template run inside `gh`, before the marks are added: to
+    /// filter on marks, pipe the output of this command instead.
     #[command(
         override_usage = "contrib-scout search <repos|issues> [--hide-marked] [FLAGS AND WORDS OF gh search]"
     )]
@@ -363,6 +366,17 @@ fn search(
     gh: impl FnOnce(&[String]) -> Result<Vec<u8>>,
 ) -> Result<(Vec<Value>, usize)> {
     let flags = flags(args);
+    let words = &args[flags.len()..];
+    // What cannot work says what to do instead, before gh is asked.
+    if flags.iter().any(|arg| arg == "--web" || arg == "-w") {
+        bail!(
+            "contrib-scout cannot open a browser: run `gh search {} ... --web` instead",
+            kind.as_str()
+        );
+    }
+    if words.iter().any(|arg| arg == "--hide-marked") {
+        bail!("--hide-marked goes before `--`: behind it, gh would search for it as a word");
+    }
     let hide = flags.iter().any(|arg| arg == "--hide-marked");
     let fields = if flags
         .iter()
@@ -376,7 +390,7 @@ fn search(
         .map(String::from)
         .to_vec();
     sent.extend(flags.iter().filter(|arg| *arg != "--hide-marked").cloned());
-    sent.extend_from_slice(&args[flags.len()..]);
+    sent.extend_from_slice(words);
     if sent.len() == 4 {
         // gh refuses a search for nothing, but would take our --json for a flag.
         bail!("specify search keywords or flags");

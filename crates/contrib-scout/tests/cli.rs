@@ -94,7 +94,7 @@ fn stand_in_gh(dir: &Path) -> PathBuf {
         let script = concat!(
             "@echo off\r\n",
             ">\"%~dp0args.txt\" echo %*\r\n",
-            ">\"%~dp0env.txt\" echo %GH_HOST% %CLICOLOR% %NO_COLOR% %GH_PROMPT_DISABLED% %GH_PAGER% [%CLICOLOR_FORCE%%GH_FORCE_TTY%]\r\n",
+            ">\"%~dp0env.txt\" echo %GH_HOST% [%CLICOLOR_FORCE%%GH_FORCE_TTY%]\r\n",
             "if exist \"%~dp0fail.txt\" (type \"%~dp0fail.txt\" 1>&2 & exit /b 1)\r\n",
             "type \"%~dp0out.json\"\r\n",
         );
@@ -106,7 +106,7 @@ fn stand_in_gh(dir: &Path) -> PathBuf {
             "#!/bin/sh\n",
             "dir=$(dirname \"$0\")\n",
             "printf '%s\\n' \"$*\" > \"$dir/args.txt\"\n",
-            "printf '%s\\n' \"$GH_HOST $CLICOLOR $NO_COLOR $GH_PROMPT_DISABLED $GH_PAGER [${CLICOLOR_FORCE-}${GH_FORCE_TTY-}]\" > \"$dir/env.txt\"\n",
+            "printf '%s\\n' \"$GH_HOST [${CLICOLOR_FORCE-}${GH_FORCE_TTY-}]\" > \"$dir/env.txt\"\n",
             "if [ -f \"$dir/fail.txt\" ]; then cat \"$dir/fail.txt\" >&2; exit 1; fi\n",
             "cat \"$dir/out.json\"\n",
         );
@@ -140,8 +140,6 @@ fn a_search_is_gh_search_with_the_marks_added() {
             .env("GH_HOST", "ghe.example.com")
             .env("CLICOLOR_FORCE", "1")
             .env("GH_FORCE_TTY", "1")
-            .env("CLICOLOR", "1")
-            .env("GH_PAGER", "unexpected")
             .output()
             .unwrap()
     };
@@ -176,7 +174,7 @@ fn a_search_is_gh_search_with_the_marks_added() {
         recorded(&dir, "args.txt"),
         "search issues --json repository,number --limit 5 --json title -- repo:o/r -label:bug"
     );
-    assert_eq!(recorded(&dir, "env.txt"), "github.com 0 1 1 cat []");
+    assert_eq!(recorded(&dir, "env.txt"), "github.com []");
     // The answer is what gh printed, in its order, with the marks.
     assert_eq!(results[0]["mark"], Value::Null);
     assert_eq!(results[1]["mark"]["note"], "taken");
