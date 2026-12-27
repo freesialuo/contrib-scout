@@ -1007,7 +1007,11 @@ fn with_repo_keeps_parent_marks_separate_from_the_requested_targets() {
     let out = call(&path, &["marks", "o/a", "--with-repo"]).unwrap();
     assert_eq!(out["repo_marks"], json!({}));
     // A listing names no issue: an error, not an empty answer.
-    assert!(parse(&["cs", "marks", "--status", "skip", "--with-repo"]).is_err());
+    let error = call(&path, &["marks", "--status", "skip", "--with-repo"]).unwrap_err();
+    assert!(
+        error.to_string().starts_with("--with-repo needs"),
+        "{error}"
+    );
 }
 
 #[test]

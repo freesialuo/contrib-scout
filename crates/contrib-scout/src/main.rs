@@ -104,7 +104,7 @@ enum Command {
         targets: Vec<Target>,
         /// Include `repo_marks` for explicitly named issues, keyed by owner/repo
         /// (null if unmarked). Filters and --limit do not apply to these marks.
-        #[arg(long, requires = "targets")]
+        #[arg(long)]
         with_repo: bool,
         /// Only this repository and its issues.
         #[arg(long)]
@@ -346,6 +346,9 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
             tag,
             limit,
         } => {
+            if with_repo && targets.is_empty() {
+                bail!("--with-repo needs the issues by name: contrib-scout marks owner/repo#12 --with-repo");
+            }
             let tag = tag.map(|t| model::normalize_tag(&t)).transpose()?;
             let targets = unique(targets);
             let wanted: Vec<String> = targets.iter().map(Target::to_string).collect();
