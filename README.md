@@ -54,13 +54,15 @@ With npm (a prebuilt binary):
 npm install -g @freesialuo/contrib-scout
 ```
 
+If PowerShell says that running scripts is disabled (the default of Windows), use Git Bash, or allow local scripts once with `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
+
 With Cargo (Rust 1.95 or later and a C compiler, for SQLite; builds `main`):
 
 ```sh
 cargo install --locked --git https://github.com/freesialuo/contrib-scout contrib-scout
 ```
 
-Without Node.js: download the archive for your system from the [Releases page](https://github.com/freesialuo/contrib-scout/releases), unpack it, and put the program in a folder on your `PATH`.
+Without Node.js: download the archive for your system from the [Releases page](https://github.com/freesialuo/contrib-scout/releases), unpack it, and put the program in a folder on your `PATH`. If macOS blocks it, run `xattr -d com.apple.quarantine contrib-scout` in that folder.
 
 This page and the [agent skill](skills/contrib-scout/SKILL.md) describe `main`, which can be ahead of the npm package. For an installed version, read both at its [tag](https://github.com/freesialuo/contrib-scout/tags). A skill from another version may name options that your version does not have.
 
@@ -138,12 +140,14 @@ Uninstalling the program leaves it there.
 
 Bugs, pull requests and security problems: see [CONTRIBUTING.md](CONTRIBUTING.md).
 
+Run the checks in Bash or zsh (on Windows, in Git Bash). `cargo deny` comes from `cargo install --locked cargo-deny`, and 1.95 is the oldest supported Rust.
+
 ```sh
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
-cargo +1.95 check --locked --workspace --all-targets  # rust-version in Cargo.toml
+cargo +1.95 check --locked --workspace --all-targets
 cargo deny --locked check
 node --test scripts/*.test.mjs
 ```
