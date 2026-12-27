@@ -85,6 +85,50 @@ fn a_command_line_it_cannot_read_exits_2_and_a_refused_call_exits_1() {
     assert!(answer["error"].as_str().unwrap().contains("gh not found"));
 }
 
+const LAST_ISSUE: &str = "o/r#9223372036854775807";
+
+fn mark_repo_and_last_issue(db: &Path) {
+    let (code, _) = run(
+        db,
+        &[
+            "--agent",
+            "a",
+            "mark",
+            "o/r",
+            LAST_ISSUE,
+            "--status",
+            "shortlist",
+        ],
+    );
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn invalid_issue_numbers_leave_the_board_unchanged() {
+    let db = temp_dir("range").join("state.db");
+    mark_repo_and_last_issue(&db);
+    let before = run(&db, &["marks"]);
+    assert_eq!(before.1["total"], 2);
+    for bad in ["o/r#0", "o/r#9223372036854775808"] {
+        for args in [
+            &["--agent", "b", "mark", "o/r", bad, "--status", "wip"][..],
+            &["unmark", LAST_ISSUE, bad],
+            &["marks", bad],
+        ] {
+            let (code, answer) = run(&db, args);
+            assert_eq!(code, Some(2), "{args:?}: {answer}");
+            assert!(answer["error"].as_str().unwrap().contains(bad));
+            assert_eq!(run(&db, &["marks"]), before);
+        }
+    }
+    for target in ["o/r", LAST_ISSUE] {
+        let (code, answer) = run(&db, &["marks", target]);
+        assert_eq!(code, Some(0));
+        assert_eq!(answer["marks"][0]["target"], target);
+        assert_eq!(answer["unmarked"], json!([]));
+    }
+}
+
 /// A stand-in for `gh` in `dir`. It records its arguments on one line in
 /// `args.txt` and the environment this tool sets in `env.txt`, then prints
 /// `out.json`; or, when `fail.txt` exists, prints that to stderr and fails.
@@ -125,6 +169,34 @@ fn stand_in_gh(dir: &Path) -> PathBuf {
 fn recorded(dir: &Path, file: &str) -> String {
     let text = std::fs::read_to_string(dir.join(file)).unwrap();
     text.trim().replace('"', "")
+}
+
+#[test]
+fn search_checks_issue_numbers_before_looking_up_marks() {
+    let dir = temp_dir("search-range");
+    let db = dir.join("state.db");
+    let gh = stand_in_gh(&dir);
+    mark_repo_and_last_issue(&db);
+    let search = |number: Value| {
+        let printed = json!([{"repository": {"nameWithOwner": "o/r"}, "number": number}]);
+        std::fs::write(dir.join("out.json"), printed.to_string()).unwrap();
+        answer(
+            &command(&db)
+                .env("CONTRIB_SCOUT_GH", &gh)
+                .args(["search", "issues", "q"])
+                .output()
+                .unwrap(),
+        )
+    };
+    let (code, results) = search(json!(i64::MAX));
+    assert_eq!(code, Some(0));
+    assert_eq!(results[0]["mark"]["target"], LAST_ISSUE);
+    assert_eq!(results[0]["repo_mark"]["target"], "o/r");
+    for number in [json!(-1), json!(0), json!(i64::MAX as u64 + 1)] {
+        let (code, answer) = search(number);
+        assert_eq!(code, Some(1), "{answer}");
+        assert!(answer["error"].is_string());
+    }
 }
 
 #[test]
