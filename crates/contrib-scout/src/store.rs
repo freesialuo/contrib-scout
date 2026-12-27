@@ -92,6 +92,25 @@ fn database_error(path: &Path, operation: &str, error: rusqlite::Error) -> anyho
     anyhow!("{operation} {path}: SQLite error {number}: {detail}{hint}")
 }
 
+/// Names the file in a SQLite failure that came after `open`, as `open` does.
+pub fn explain(path: &Path, error: anyhow::Error) -> anyhow::Error {
+    // What was added in front of it, such as the entry of a file, stays.
+    let context: Vec<String> = error
+        .chain()
+        .take_while(|cause| !cause.is::<rusqlite::Error>())
+        .map(ToString::to_string)
+        .collect();
+    match error.downcast::<rusqlite::Error>() {
+        Ok(error) => context
+            .into_iter()
+            .rev()
+            .fold(database_error(path, "using", error), |error, context| {
+                error.context(context)
+            }),
+        Err(error) => error,
+    }
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {

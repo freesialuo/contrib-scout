@@ -1004,12 +1004,10 @@ fn with_repo_keeps_parent_marks_separate_from_the_requested_targets() {
     }
 
     // Only explicitly named issues contribute parents.
-    for args in [
-        &["marks", "--with-repo"][..],
-        &["marks", "o/a", "--with-repo"],
-    ] {
-        assert_eq!(call(&path, args).unwrap()["repo_marks"], json!({}));
-    }
+    let out = call(&path, &["marks", "o/a", "--with-repo"]).unwrap();
+    assert_eq!(out["repo_marks"], json!({}));
+    // A listing names no issue: an error, not an empty answer.
+    assert!(parse(&["cs", "marks", "--status", "skip", "--with-repo"]).is_err());
 }
 
 #[test]

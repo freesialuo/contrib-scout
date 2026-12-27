@@ -104,7 +104,7 @@ enum Command {
         targets: Vec<Target>,
         /// Include `repo_marks` for explicitly named issues, keyed by owner/repo
         /// (null if unmarked). Filters and --limit do not apply to these marks.
-        #[arg(long)]
+        #[arg(long, requires = "targets")]
         with_repo: bool,
         /// Only this repository and its issues.
         #[arg(long)]
@@ -264,8 +264,12 @@ fn run(cli: Cli) -> Result<String> {
         Some(path) => path,
         None => default_db()?,
     };
-    let mut store = Store::open(&path)?;
-    let out = match cli.command {
+    let store = Store::open(&path)?;
+    execute(store, cli.command, cli.agent.as_deref()).map_err(|error| store::explain(&path, error))
+}
+
+fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<String> {
+    let out = match command {
         Command::Search { kind, args } => {
             let program = std::env::var_os("CONTRIB_SCOUT_GH").unwrap_or_else(|| "gh".into());
             let (results, hidden) = search(&store, kind, &args, |args| gh::run(&program, args))?;
@@ -287,7 +291,7 @@ fn run(cli: Cli) -> Result<String> {
             note,
             tags,
         } => {
-            let agent = one_line("--agent", cli.agent.as_deref().unwrap_or_default())?;
+            let agent = one_line("--agent", agent.unwrap_or_default())?;
             if agent.is_empty() {
                 bail!(
                     "set CONTRIB_SCOUT_AGENT (or --agent) before marking: a mark says who wrote it"

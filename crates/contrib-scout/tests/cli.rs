@@ -98,6 +98,26 @@ fn database_open_failure_reports_the_flag_path_once_without_falling_back() {
     assert!(!other.exists());
 }
 
+#[test]
+fn database_failure_after_opening_names_the_path_once() {
+    let db = temp_dir("write").join("state.db");
+    let mark = ["--agent", "a", "mark", "o/r", "--status", "wip"];
+    assert_eq!(run(&db, &mark).0, Some(0));
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER closed BEFORE INSERT ON marks BEGIN SELECT RAISE(ABORT, 'board closed'); END",
+        )
+        .unwrap();
+    let (code, answer) = run(&db, &mark);
+    assert_eq!(code, Some(1), "{answer}");
+    let message = answer["error"].as_str().unwrap();
+    assert!(message.starts_with("entry 1 (o/r): using "), "{message}");
+    for once in [db.display().to_string(), "board closed".to_owned()] {
+        assert_eq!(message.matches(&once).count(), 1, "{message}");
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn database_path_with_an_unpaired_surrogate_is_reported_once() {
