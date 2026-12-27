@@ -1556,8 +1556,9 @@ fn policy_searches_and_shows_cached_files_without_a_request() {
     assert_eq!(api.calls.get(), 2, "no request");
 
     // Another file is read once, then cached.
-    for _ in 0..2 {
+    for cached in [false, true] {
         let out = policy(&["docs/style.md"], &[], false).unwrap();
+        assert_eq!(out["meta"]["cached"], cached);
         assert_eq!(out["files"][0]["text"], "the style");
         assert!(out["files"][0]["fetched_at"].is_string());
     }

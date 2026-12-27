@@ -643,6 +643,7 @@ impl App<'_> {
         // A file asked for without a pattern is returned whole.
         let whole = !paths.is_empty() && grep.is_empty();
         let mut files: Vec<Value> = Vec::new();
+        let mut meta = meta(&fetched);
         for path in &paths {
             if let Some(file) = known.iter().find(|file| file["path"] == path.as_str()) {
                 files.push(file.clone());
@@ -656,6 +657,9 @@ impl App<'_> {
             )?;
             let mut file = read.value;
             file["fetched_at"] = json!(read.fetched_at);
+            if !read.cached {
+                meta["cached"] = json!(false);
+            }
             files.push(file);
         }
         if paths.is_empty() {
@@ -670,7 +674,7 @@ impl App<'_> {
         } else if whole {
             "Mark the repository when you know enough.".to_owned()
         } else {
-            "Files with `excerpts` show only lines that match `patterns`. Search the files with --grep, read one whole with --path, or use gh for anything else; then mark the repository.".to_owned()
+            "Files with `excerpts` show only the lines around matches of `patterns`. Search the files with --grep, read one whole with --path, or use gh for anything else; then mark the repository.".to_owned()
         };
         if let Some(moved) = fetched.value["moved_to"].as_str() {
             next += &format!(" The repository moved to {moved}: read and mark it under that name.");
@@ -709,7 +713,7 @@ impl App<'_> {
         }
         out.insert("files".into(), json!(files));
         out.insert("next".into(), json!(next));
-        out.insert("meta".into(), meta(&fetched));
+        out.insert("meta".into(), meta);
         let out = Value::Object(out);
         Ok(if text {
             Value::String(policy::to_text(&out))

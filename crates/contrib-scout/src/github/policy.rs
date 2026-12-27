@@ -12,79 +12,30 @@ use regex::{Regex, RegexBuilder};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 
-/// Directories listed, in the repository and in the owner's `.github`
-/// repository (whose files apply to every repository of the owner).
+/// Where GitHub and contributors look, in the repository and in the owner's
+/// `.github` repository (whose files apply to every repository of the owner).
 const DIRS: &[(&str, &str)] = &[
     ("root", ""),
     ("github", ".github"),
+    ("templates", ".github/PULL_REQUEST_TEMPLATE"),
     ("docs", "docs"),
-    ("doc", "doc"),
-    ("documentation", "Documentation"),
 ];
 
-/// Name words (see [`words`]) of files and folders about AI and agents.
-const AI_WORDS: &[&str] = &[
-    "ai",
-    "genai",
-    "agent",
-    "agents",
-    "claude",
-    "gemini",
-    "copilot",
-    "cursorrules",
+/// Paths of the files read, the most important first: how to contribute,
+/// what AI agents are told, the README. [`EXTENSION`] follows each.
+const FILES: &[&str] = &[
+    r"(contribut(e|ing|ion|or[-_]guid)|pull[-_]request[-_]template/?)[^/.]*",
+    r"((^|[/_-])(ai|genai|llms?|agents?)[-_](policy|policies|guidelines?|usage|disclosure)|^(\.github/)?(agents|claude|gemini|copilot-instructions))[^/.]*",
+    r"^(\.github/|docs/)?readme",
 ];
+const README: usize = 2;
+const EXTENSION: &str = r"(\.(md|markdown|mdx|rst|txt|adoc|asciidoc|org))?$";
 
-/// Name words that make an AI word, or `llm`, a policy: `AI_POLICY`, `llm-usage`.
-const POLICY_WORDS: &[&str] = &["policy", "policies", "guidelines", "usage", "disclosure"];
+/// Other documents, named under `not_read` when they are not in `docs/`.
+const OTHERS: &str = r"\.(md|markdown|mdx|rst|adoc|asciidoc|org)$";
 
-/// Stems, as written, of agent instructions: the only AI names enough on
-/// their own in `docs/`, `doc/` and `Documentation/`, whose product
-/// documentation (`docs/agent.md`, `docs/agents.md`) is full of AI words.
-const AGENT_FILES: &[&str] = &["AGENTS", "CLAUDE", "GEMINI", "copilot-instructions"];
-
-/// Whole stems (lowercase, `-` read as `_`) of policy files whose words say
-/// nothing on their own.
-const POLICY_STEMS: &[&str] = &["pull_request_template", "submittingpatches"];
-
-/// Folders looked into one level deep besides policy-like ones.
-const POLICY_FOLDERS: &[&str] = &["devel", "development", "process"];
-
-/// Starts of the names (lowercase, separators removed) of general documents
-/// that may carry rules.
-const RULE_DOCS: &[&str] = &[
-    "codeofconduct",
-    "security",
-    "governance",
-    "hacking",
-    "development",
-    "maintainers",
-    "support",
-];
-
-/// Extensions of files read as text. A policy-like name with any other
-/// extension (`agent.go`, `agents-of-change.png`) is not a policy file.
-const TEXT_EXTENSIONS: &[&str] = &[
-    "md",
-    "markdown",
-    "mdx",
-    "mdc",
-    "rst",
-    "txt",
-    "adoc",
-    "asciidoc",
-    "org",
-    "textile",
-    "rdoc",
-    "pod",
-    "mediawiki",
-    "creole",
-];
-
-/// Files read per answer, files read from one folder below [`DIRS`], and
-/// folders looked into. The rest are named under `not_read`.
-const MAX_FILES: usize = 20;
-const MAX_FOLDER_FILES: usize = 3;
-const MAX_FOLDERS: usize = 12;
+/// Files read per answer. The rest are named under `not_read`.
+const MAX_FILES: usize = 12;
 
 /// Unread files and folders named per answer.
 const MAX_NOT_READ: usize = 40;
@@ -110,130 +61,6 @@ const SUMMARY_PATTERNS: &[&str] = &[
 
 /// Git's file mode of a symbolic link (`120000` in octal).
 const SYMLINK_MODE: u64 = 0o120_000;
-
-// --- file names
-
-/// Lowercase name without a leading dot or its last extension, and that
-/// extension.
-fn split_name(name: &str) -> (String, Option<String>) {
-    let name = name.trim_start_matches('.').to_lowercase();
-    match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => (stem.to_owned(), Some(ext.to_owned())),
-        _ => (name, None),
-    }
-}
-
-/// Lowercase words, split on every character that is not a letter or digit.
-fn words(text: &str) -> Vec<String> {
-    text.to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
-/// Lowercase letters and digits only: `Pull-Request_Template` -> `pullrequesttemplate`.
-fn squash(text: &str) -> String {
-    text.chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect::<String>()
-        .to_lowercase()
-}
-
-/// Whether a file or folder name reads like a contribution / AI policy (in
-/// a plain docs directory, `in_docs`, an AI word needs a policy word or must
-/// be an agent instructions file). A list of people (`CONTRIBUTORS`) does not.
-fn policy_name(name: &str, in_docs: bool) -> bool {
-    let (stem, _) = split_name(name);
-    let words = words(&stem);
-    let any = |set: &[&str]| words.iter().any(|w| set.contains(&w.as_str()));
-    POLICY_STEMS.contains(&stem.replace('-', "_").as_str())
-        || (words.iter().any(|w| w.starts_with("contribut"))
-            && !matches!(squash(&stem).as_str(), "contributor" | "contributors"))
-        || (any(POLICY_WORDS) && (any(AI_WORDS) || any(&["llm", "llms"])))
-        || if in_docs {
-            AGENT_FILES.contains(&name.split('.').next().unwrap_or_default())
-        } else {
-            any(AI_WORDS)
-        }
-}
-
-fn is_text_file(name: &str) -> bool {
-    split_name(name)
-        .1
-        .is_none_or(|ext| TEXT_EXTENSIONS.contains(&ext.as_str()))
-}
-
-/// What is read inside a folder looked into, in the order folders are chosen.
-#[derive(Clone, Copy, PartialEq, PartialOrd, Eq, Ord)]
-enum Folder {
-    /// `PULL_REQUEST_TEMPLATE/`: every template.
-    Templates,
-    /// `contributing/`: policy files and the folder's README / index.
-    Contributing,
-    /// Policy files only.
-    Other,
-}
-
-fn policy_folder(name: &str, in_docs: bool) -> Option<Folder> {
-    let lower = name.to_lowercase();
-    if name.starts_with('.') {
-        None
-    } else if lower.replace('-', "_") == "pull_request_template" {
-        Some(Folder::Templates)
-    } else if words(&lower).iter().any(|w| w.starts_with("contribut")) && policy_name(name, false) {
-        Some(Folder::Contributing)
-    } else if policy_name(name, in_docs) || POLICY_FOLDERS.contains(&lower.as_str()) {
-        Some(Folder::Other)
-    } else {
-        None
-    }
-}
-
-/// How early a file is read, by its name: contributing guides and PR
-/// templates (0), AI and agent files (1), other policies (2), the README
-/// (3), general documents that may carry rules (4). `None`: not read.
-fn rank(name: &str, dir: &str, folder: Option<Folder>) -> Option<u8> {
-    if !is_text_file(name) {
-        return None;
-    }
-    let (stem, _) = split_name(name);
-    let squashed = squash(&stem);
-    // `docs/agents/*.md` are product pages; `.github/agents/` and a root
-    // `agent_docs/` hold instructions.
-    let in_docs = match folder {
-        None => !matches!(dir, "" | ".github"),
-        Some(Folder::Other) => dir.split_once('/').is_some_and(|(top, _)| top != ".github"),
-        Some(_) => false,
-    };
-    match folder {
-        Some(Folder::Templates) => Some(0),
-        Some(Folder::Contributing) if matches!(stem.as_str(), "readme" | "index") => Some(0),
-        _ if policy_name(name, in_docs) => Some(
-            if stem.starts_with("contribut") || squashed.contains("pullrequesttemplate") {
-                0
-            } else if words(&stem).iter().any(|w| AI_WORDS.contains(&w.as_str())) {
-                1
-            } else {
-                2
-            },
-        ),
-        Some(_) => None,
-        None if stem == "readme" => Some(3),
-        None => RULE_DOCS
-            .iter()
-            .any(|d| squashed.starts_with(d))
-            .then_some(4),
-    }
-}
-
-/// Whether an unread file is worth naming: a document in the root or `.github/`.
-fn is_document(name: &str, dir: &str) -> bool {
-    matches!(dir, "" | ".github")
-        && split_name(name)
-            .1
-            .is_some_and(|ext| ext != "txt" && TEXT_EXTENSIONS.contains(&ext.as_str()))
-}
 
 // --- paths
 
@@ -369,7 +196,10 @@ fn file(repo: &Repo, org: bool, path: &str, object: &Value, symlink: bool) -> Va
             }
             Some(full) => {
                 // Nothing is added at the cut: a search must not find it.
-                let cut = full.char_indices().nth(TEXT_CHARS).map(|(at, _)| at);
+                let cut = full.char_indices().nth(TEXT_CHARS).map(|(at, _)| {
+                    // After a whole line, so that no line looks shorter than it is.
+                    full[..at].rfind('\n').map_or(at, |end| end + 1)
+                });
                 out["text"] = json!(&full[..cut.unwrap_or(full.len())]);
                 if cut.is_some() || object["isTruncated"] == json!(true) {
                     out["truncated"] = json!(true);
@@ -391,12 +221,19 @@ pub fn read_path(api: &dyn Api, repo: &Repo, path: &str) -> Result<Value> {
     Ok(file(repo, org, &path, &objects[0], symlink))
 }
 
-/// A file to read: how early, in `owner/.github`, path, symbolic link.
-type Wanted = (u8, bool, String, bool);
+fn file_names() -> Result<Vec<Regex>> {
+    let names = FILES.iter();
+    names
+        .map(|name| compile(&format!("{name}{EXTENSION}")))
+        .collect()
+}
+
+/// A file to read: its place in [`FILES`], in `owner/.github`, path, symbolic link.
+type Wanted = (usize, bool, String, bool);
 
 /// The contribution documents of `repo` and of `owner/.github`, whole, with
 /// what GitHub says about the repository. One request lists the directories,
-/// one more the policy folders (when there are any), one reads the files.
+/// one reads the files.
 pub fn read(api: &dyn Api, repo: &Repo) -> Result<Value> {
     let trees: String = DIRS
         .iter()
@@ -442,71 +279,37 @@ pub fn read(api: &dyn Api, repo: &Repo) -> Result<Value> {
         .is_none_or(|owner| owner.eq_ignore_ascii_case(&repo.owner));
     let with_org = !org.is_empty() && same_owner;
 
+    let names = file_names()?;
+    let document = compile(OTHERS)?;
     let mut wanted: Vec<Wanted> = Vec::new();
-    let mut folders: Vec<(Folder, bool, String)> = Vec::new();
-    let mut documents: Vec<String> = Vec::new();
+    let mut others: Vec<String> = Vec::new();
     for (org, source) in [(false, "repository"), (true, "org")] {
         if org && !with_org {
             continue;
         }
         for (alias, dir) in DIRS {
             for entry in entries(&data[source][alias]) {
-                let name = entry["name"].as_str().unwrap_or_default();
-                let path = join(dir, name);
-                if entry["type"] == "tree" {
-                    let in_docs = !matches!(*dir, "" | ".github");
-                    folders.extend(policy_folder(name, in_docs).map(|kind| (kind, org, path)));
-                } else if entry["type"] == "blob" {
-                    match rank(name, dir, None) {
-                        Some(rank) => wanted.push((rank, org, path, is_symlink(entry))),
-                        None if is_document(name, dir) => documents.push(shown(repo, org, &path)),
-                        None => {}
+                let path = join(dir, entry["name"].as_str().unwrap_or_default());
+                let folder = entry["type"] == "tree";
+                match names.iter().position(|name| name.is_match(&path)) {
+                    // It describes `owner/.github`, not this repository.
+                    Some(README) if org => {}
+                    Some(rank) if !folder => wanted.push((rank, org, path, is_symlink(entry))),
+                    Some(_) if !DIRS.iter().any(|(_, listed)| *listed == path) => {
+                        others.push(shown(repo, org, &path) + "/");
                     }
+                    None if !folder && *dir != "docs" && document.is_match(&path) => {
+                        others.push(shown(repo, org, &path));
+                    }
+                    _ => {}
                 }
             }
         }
     }
-    folders.sort_by_key(|(kind, ..)| *kind);
-    let skipped = folders.split_off(MAX_FOLDERS.min(folders.len()));
-    let paths: Vec<(bool, String)> = folders
-        .iter()
-        .map(|(_, org, path)| (*org, path.clone()))
-        .collect();
-    let trees = read_objects(api, repo, &paths, "listing policy folders")?;
-    for ((kind, org, dir), tree) in folders.iter().zip(&trees) {
-        for entry in entries(tree).filter(|e| e["type"] == "blob") {
-            let name = entry["name"].as_str().unwrap_or_default();
-            if let Some(rank) = rank(name, dir, Some(*kind)) {
-                wanted.push((rank, *org, join(dir, name), is_symlink(entry)));
-            }
-        }
-    }
-
-    wanted.sort_by_key(|(rank, org, path, _)| (*rank, path.matches('/').count(), *org));
-    let mut not_read: Vec<String> = Vec::new();
-    let mut per_folder: HashMap<(bool, String), usize> = HashMap::new();
-    let mut kept = 0;
-    wanted.retain(|(_, org, path, _)| {
-        let dir = parent(path);
-        let folder_full = !DIRS.iter().any(|(_, listed)| *listed == dir) && {
-            let count = per_folder.entry((*org, dir.to_owned())).or_default();
-            *count += 1;
-            *count > MAX_FOLDER_FILES
-        };
-        let keep = !folder_full && kept < MAX_FILES;
-        if keep {
-            kept += 1;
-        } else {
-            not_read.push(shown(repo, *org, path));
-        }
-        keep
-    });
-    not_read.extend(
-        skipped
-            .iter()
-            .map(|(_, org, path)| shown(repo, *org, path) + "/"),
-    );
-    not_read.extend(documents);
+    wanted.sort_unstable();
+    let rest = wanted.split_off(MAX_FILES.min(wanted.len()));
+    let rest = rest.iter().map(|(_, org, path, _)| shown(repo, *org, path));
+    let mut not_read: Vec<String> = rest.chain(others).collect();
     let not_read_truncated = not_read.len() > MAX_NOT_READ;
     not_read.truncate(MAX_NOT_READ);
 
@@ -521,10 +324,7 @@ pub fn read(api: &dyn Api, repo: &Repo) -> Result<Value> {
         .map(|((_, org, path, symlink), object)| file(repo, *org, path, object, *symlink))
         .collect();
 
-    let mut searched = format!(
-        "file names in {}: /, .github/, docs/, doc/, Documentation/ (and one level into PR-template, contributing, AI and process folders)",
-        repo.key()
-    );
+    let mut searched = format!("file names in {}: /, .github/, docs/", repo.key());
     if with_org {
         searched += &format!("; {}/.github: the same", repo.owner);
     }
@@ -827,78 +627,53 @@ mod tests {
     use std::cell::RefCell;
 
     #[test]
-    fn ranks_files_by_name() {
-        for name in [
+    fn reads_what_a_contributor_would_open() {
+        let names = file_names().unwrap();
+        let place = |path: &str| names.iter().position(|name| name.is_match(path));
+        for path in [
             "CONTRIBUTING.md",
-            "contributing.rst",
-            "CONTRIBUTING",
+            "contributing",
+            ".github/CONTRIBUTING.rst",
+            "docs/HOW_TO_CONTRIBUTE.md",
             "CONTRIBUTOR_GUIDE.md",
-            "PULL_REQUEST_TEMPLATE.md",
+            ".github/PULL_REQUEST_TEMPLATE.md",
+            ".github/pull-request-template.md",
+            ".github/PULL_REQUEST_TEMPLATE/bug_fix.md",
         ] {
-            assert_eq!(rank(name, "", None), Some(0), "{name}");
+            assert_eq!(place(path), Some(0), "{path}");
         }
-        for name in [
-            "AI-POLICY.md",
+        for path in [
+            "AI_POLICY.md",
+            "docs/ai-usage-policy.md",
+            "LLM_POLICY.md",
             "GENAI_GUIDELINES.md",
             "AGENTS.md",
-            "CLAUDE.local.md",
-            ".cursorrules",
-            "copilot-instructions.md",
+            "CLAUDE.md",
+            ".github/copilot-instructions.md",
         ] {
-            assert_eq!(rank(name, "", None), Some(1), "{name}");
+            assert_eq!(place(path), Some(1), "{path}");
         }
-        for name in ["LLM_POLICY.md", "llm-usage.rst", "SubmittingPatches"] {
-            assert_eq!(rank(name, "docs", None), Some(2), "{name}");
-        }
-        for (name, expected) in [
-            ("README.md", Some(3)),
-            ("README", Some(3)),
-            ("README.rdoc", Some(3)),
-            ("CODE_OF_CONDUCT.md", Some(4)),
-            ("SECURITY.md", Some(4)),
-            // Named under `not_read`, or nowhere: not about contributing.
-            ("README-de.md", None),
-            ("LICENSE", None),
-            ("CONTRIBUTORS.md", None),
-            ("Cargo.toml", None),
-            ("agent.go", None),
-            ("agents-of-change.png", None),
-            ("llms.txt", None),
+        for path in [
+            "README.md",
+            "README",
+            ".github/README.adoc",
+            "docs/readme.rst",
         ] {
-            assert_eq!(rank(name, "", None), expected, "{name}");
+            assert_eq!(place(path), Some(README), "{path}");
         }
-        // In docs/ an AI word alone is product documentation.
-        assert_eq!(rank("AGENTS.md", "docs", None), Some(1));
-        assert_eq!(rank("AI_POLICY.md", "docs", None), Some(1));
-        for name in ["agent.md", "agents.md", "multi_agent.md"] {
-            assert_eq!(rank(name, "docs", None), None, "{name}");
-        }
-        assert_eq!(
-            rank("review.md", ".github/agents", Some(Folder::Other)),
-            None
-        );
-        assert_eq!(
-            rank("index.md", "docs/contributing", Some(Folder::Contributing)),
-            Some(0)
-        );
-        assert_eq!(
-            rank("bug.md", ".github/x", Some(Folder::Templates)),
-            Some(0)
-        );
-    }
-
-    #[test]
-    fn picks_folders_to_look_into() {
-        for (name, in_docs, expected) in [
-            ("PULL_REQUEST_TEMPLATE", false, Some(Folder::Templates)),
-            ("contributing", true, Some(Folder::Contributing)),
-            ("agents", false, Some(Folder::Other)),
-            ("agents", true, None),
-            ("process", true, Some(Folder::Other)),
-            (".claude", false, None),
-            ("src", false, None),
+        for path in [
+            "CONTRIBUTORS.md",
+            "contributing.png",
+            "README.fr.md",
+            "README-de.adoc",
+            "docs/agents.md",
+            "docs/agents/README.md",
+            "agent.go",
+            "llms.txt",
+            "LICENSE",
+            "EMAIL_POLICY.md",
         ] {
-            assert!(policy_folder(name, in_docs) == expected, "{name}");
+            assert_eq!(place(path), None, "{path}");
         }
     }
 
@@ -1130,63 +905,49 @@ mod tests {
     }
 
     #[test]
-    fn reads_documents_wherever_people_put_them() {
+    fn reads_the_files_in_two_requests_and_names_other_documents() {
         let api = Fake::new(&[
             (false, "README.md"),
             (false, "src/main.rs"),
-            (false, "SECURITY.md"),
-            (false, "STYLE.md"),
+            (false, "SECURITY.adoc"),
             (false, "requirements.txt"),
             (false, "AGENTS.md"),
-            (false, ".github/README.md"),
-            (false, "docs/agents.md"),
+            (false, ".github/PULL_REQUEST_TEMPLATE/fix.md"),
+            (false, "docs/usage.md"),
             (false, "docs/contributing/README.md"),
             (true, "CONTRIBUTING.md"),
+            (true, "README.md"),
             (true, "RULES.md"),
         ]);
         let out = read(&api, &repo()).unwrap();
         assert_eq!(
             paths(&out),
             [
+                ".github/PULL_REQUEST_TEMPLATE/fix.md",
                 "o/.github:CONTRIBUTING.md",
-                "docs/contributing/README.md",
                 "AGENTS.md",
                 "README.md",
-                ".github/README.md",
-                "SECURITY.md",
             ]
         );
         assert_eq!(out["files"][2]["text"], "text of AGENTS.md");
-        // Documents that were seen and not read are named.
-        assert_eq!(out["not_read"], json!(["STYLE.md", "o/.github:RULES.md"]));
+        assert_eq!(
+            out["not_read"],
+            json!(["SECURITY.adoc", "docs/contributing/", "o/.github:RULES.md"])
+        );
         assert_eq!(out["not_read_truncated"], false);
-        assert_eq!(api.queries.borrow().len(), 3);
-        // Without a policy folder, one request less.
-        let api = Fake::new(&[(false, "README.md")]);
-        read(&api, &repo()).unwrap();
         assert_eq!(api.queries.borrow().len(), 2);
     }
 
     #[test]
     fn names_what_is_over_the_limits() {
-        let mut names: Vec<String> = (0..25).map(|i| format!("AGENTS.{i:02}.md")).collect();
-        names.extend((0..5).map(|i| format!("contributing/contributing-{i}.md")));
+        let mut names: Vec<String> = (10..30).map(|i| format!("contributing-{i}.md")).collect();
         names.extend((0..40).map(|i| format!("NOTE{i}.md")));
         let files: Vec<(bool, &str)> = names.iter().map(|n| (false, n.as_str())).collect();
         let out = read(&Fake::new(&files), &repo()).unwrap();
         assert_eq!(paths(&out).len(), MAX_FILES);
-        assert_eq!(
-            paths(&out)[..4],
-            [
-                "contributing/contributing-0.md",
-                "contributing/contributing-1.md",
-                "contributing/contributing-2.md",
-                "AGENTS.00.md",
-            ]
-        );
         let not_read = out["not_read"].as_array().unwrap();
         assert_eq!(not_read.len(), MAX_NOT_READ);
-        assert_eq!(not_read[0], "contributing/contributing-3.md");
+        assert_eq!(not_read[0], "contributing-22.md");
         assert_eq!(out["not_read_truncated"], true);
     }
 
@@ -1209,7 +970,12 @@ mod tests {
         let mut cut = text("No AI");
         cut["isTruncated"] = json!(true);
         api.add(false, "AI_POLICY.md", cut, false);
-        api.add(false, "README.md", text(&"é".repeat(TEXT_CHARS + 1)), false);
+        api.add(
+            false,
+            "README.md",
+            text(&("é\n".repeat(TEXT_CHARS / 2 - 1) + "No AI, except in tests")),
+            false,
+        );
         let out = read(&api, &repo()).unwrap();
         let file = |path: &str| {
             let mut files = out["files"].as_array().unwrap().iter();
@@ -1224,7 +990,7 @@ mod tests {
         assert_eq!(file("AI_POLICY.md")["truncated"], true);
         assert_eq!(file("README.md")["truncated"], true);
         let readme = out["files"].as_array().unwrap().last().unwrap();
-        assert_eq!(readme["text"], "é".repeat(TEXT_CHARS));
+        assert_eq!(readme["text"], "é\n".repeat(TEXT_CHARS / 2 - 1));
     }
 
     #[test]
