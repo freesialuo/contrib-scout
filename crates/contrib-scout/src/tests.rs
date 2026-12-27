@@ -306,6 +306,33 @@ fn results_keep_gh_order_and_fields_and_get_their_marks() {
 }
 
 #[test]
+fn search_uses_one_snapshot_for_repeated_repositories() {
+    let path = wal_db("search-snapshot");
+    call(&path, &["mark", "o/r", "--status", "info", "--note", "old"]).unwrap();
+    let store = Store::open(&path).unwrap();
+    let printed = issues(&[("O/R", 3), ("x/y", 2), ("o/r", 1)]);
+    let hide = ["q".to_owned(), "--hide-marked".to_owned()];
+    let lookup = || search(&store, Kind::Issues, &hide, |_| Ok(printed.clone())).unwrap();
+
+    // The repository switches to skip between its first and second appearances.
+    write_after_first_read(
+        &path,
+        &["mark", "o/r", "o/r#1", "--status", "skip", "--note", "new"],
+    );
+    let (rows, hidden) = lookup();
+    assert_eq!(hidden, 0);
+    let numbers: Vec<_> = rows.iter().map(|r| r["number"].as_u64().unwrap()).collect();
+    assert_eq!(numbers, [3, 2, 1]);
+    assert_eq!(rows[2]["mark"], Value::Null);
+    assert_eq!(rows[0]["repo_mark"]["note"], "old");
+    assert_eq!(rows[2]["repo_mark"], rows[0]["repo_mark"]);
+
+    let (rows, hidden) = lookup();
+    assert_eq!((rows.len(), hidden), (1, 2));
+    assert_eq!(rows[0]["number"], 2);
+}
+
+#[test]
 fn hide_marked_leaves_out_skip_and_nothing_else() {
     let path = db_path("hide");
     for (target, status) in [
@@ -512,6 +539,52 @@ fn a_mark_is_only_what_an_agent_said() {
     assert!(removed.iter().all(|mark| mark["agent"] == "b"));
     assert_eq!(removed[0].get("expired"), None);
     assert_eq!(as_agent("c", &["marks"])["total"], 0);
+}
+
+#[test]
+fn marks_and_unmarked_share_a_snapshot_during_insertion() {
+    let path = wal_db("insert");
+    let lookup = || call(&path, &["marks", "o/r#12", "--limit", "0"]).unwrap();
+    write_after_first_read(&path, &["mark", "o/r#12", "--status", "wip"]);
+    assert_eq!(
+        lookup(),
+        json!({"marks": [], "total": 0, "unmarked": ["o/r#12"]})
+    );
+    let next = lookup();
+    assert_eq!(next["total"], 1);
+    assert_eq!(next["marks"][0]["target"], "o/r#12");
+    assert_eq!(next["unmarked"], json!([]));
+}
+
+#[test]
+fn marks_and_unmarked_share_a_snapshot_during_removal() {
+    let path = wal_db("remove");
+    call(&path, &["mark", "o/r#12", "--status", "wip"]).unwrap();
+    let lookup = || call(&path, &["marks", "o/r#12", "--limit", "0"]).unwrap();
+    let before = lookup();
+    assert_eq!(before["total"], 1);
+    assert_eq!(before["unmarked"], json!([]));
+    write_after_first_read(&path, &["unmark", "o/r#12"]);
+    assert_eq!(lookup(), before);
+    assert_eq!(
+        lookup(),
+        json!({"marks": [], "total": 0, "unmarked": ["o/r#12"]})
+    );
+}
+
+/// WAL lets the second connection commit while the first still reads.
+fn wal_db(name: &str) -> PathBuf {
+    let path = db_path(name);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    path
+}
+
+fn write_after_first_read(path: &std::path::Path, argv: &'static [&'static str]) {
+    let path = path.to_owned();
+    store::AFTER_MARK_READ.set(Some(Box::new(move || {
+        call(&path, argv).unwrap();
+    })));
 }
 
 #[test]

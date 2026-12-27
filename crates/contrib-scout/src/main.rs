@@ -303,8 +303,18 @@ fn run(cli: Cli) -> Result<String> {
             let tag = tag.map(|t| model::normalize_tag(&t)).transpose()?;
             let targets = unique(targets);
             let wanted: Vec<String> = targets.iter().map(Target::to_string).collect();
-            let mut marks: Vec<Mark> = store
-                .marks(repo.as_ref())?
+            let snapshot = store.read_snapshot()?;
+            let marks = store.marks(repo.as_ref())?;
+            // The targets nobody marked, whatever the filters.
+            let mut unmarked = Vec::new();
+            for target in &targets {
+                if store.mark(target)?.is_none() {
+                    unmarked.push(target.to_string());
+                }
+            }
+            snapshot.commit()?;
+
+            let mut marks: Vec<Mark> = marks
                 .into_iter()
                 .filter(|m| wanted.is_empty() || wanted.contains(&m.target))
                 .filter(|m| by.as_ref().is_none_or(|b| &m.agent == b))
@@ -317,13 +327,6 @@ fn run(cli: Cli) -> Result<String> {
             }
             let mut out = json!({ "total": total, "marks": marks });
             if !targets.is_empty() {
-                // The targets nobody marked, whatever the filters.
-                let mut unmarked = Vec::new();
-                for target in &targets {
-                    if store.mark(target)?.is_none() {
-                        unmarked.push(target.to_string());
-                    }
-                }
                 out["unmarked"] = json!(unmarked);
             }
             out
@@ -406,6 +409,8 @@ fn search(
     let skipped = |mark: &Option<Mark>| mark.as_ref().is_some_and(|m| m.status == Status::Skip);
     let mut shown = Vec::new();
     let mut hidden = 0;
+    // Only hold the snapshot while annotating the results, never while waiting for gh.
+    let snapshot = store.read_snapshot()?;
     for mut result in results {
         let (repo, number) = match kind {
             Kind::Repos => (&result["fullName"], None),
@@ -435,6 +440,7 @@ fn search(
         }
         shown.push(result);
     }
+    snapshot.commit()?;
     Ok((shown, hidden))
 }
 
