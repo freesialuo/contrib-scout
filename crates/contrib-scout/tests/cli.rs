@@ -41,6 +41,139 @@ fn run(db: &Path, args: &[&str]) -> (Option<i32>, Value) {
     answer(&command(db).args(args).output().unwrap())
 }
 
+fn lookup_error(command: &mut Command, db: &Path, operation: &str) -> String {
+    let output = command.args(["marks", "o/r", "o/r#12"]).output().unwrap();
+    let (code, answer) = answer(&output);
+    assert_eq!(code, Some(1), "{answer}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let message = answer["error"].as_str().unwrap();
+    assert_eq!(answer, json!({ "error": message }));
+    assert!(message.contains(operation), "{message}");
+    assert_eq!(
+        message.matches(&db.display().to_string()).count(),
+        1,
+        "{message}"
+    );
+    message.to_owned()
+}
+
+#[test]
+fn database_directory_failure_names_the_whole_path() {
+    let file = temp_dir("parent").join("file");
+    std::fs::write(&file, "keep").unwrap();
+    let db = file.join("state.db");
+    lookup_error(&mut command(&db), &db, "creating the parent directory");
+    assert_eq!(std::fs::read(file).unwrap(), b"keep");
+}
+
+#[test]
+fn database_open_failure_reports_the_flag_path_once_without_falling_back() {
+    let dir = temp_dir("open");
+    let db = dir.join("board with spaces.db");
+    std::fs::create_dir(&db).unwrap();
+    // SQLite can return an extended CANTOPEN code for a directory.
+    let code = rusqlite::Connection::open(&db)
+        .err()
+        .unwrap()
+        .sqlite_extended_error_code()
+        .unwrap();
+    let other = dir.join("unused.db");
+    let message = lookup_error(command(&other).arg("--db").arg(&db), &db, "opening");
+    assert!(
+        message.contains(&format!("SQLite error {code}:")),
+        "{message}"
+    );
+    assert_eq!(
+        message.matches("unable to open database file").count(),
+        1,
+        "{message}"
+    );
+    for hint in [
+        "Check access to the file and its parent directory",
+        "--db",
+        "CONTRIB_SCOUT_DB",
+    ] {
+        assert!(message.contains(hint), "{message}");
+    }
+    assert!(!other.exists());
+}
+
+#[test]
+fn database_failure_after_opening_names_the_path_once() {
+    let db = temp_dir("write").join("state.db");
+    let mark = ["--agent", "a", "mark", "o/r", "--status", "wip"];
+    assert_eq!(run(&db, &mark).0, Some(0));
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER closed BEFORE INSERT ON marks BEGIN SELECT RAISE(ABORT, 'board closed'); END",
+        )
+        .unwrap();
+    let (code, answer) = run(&db, &mark);
+    assert_eq!(code, Some(1), "{answer}");
+    let message = answer["error"].as_str().unwrap();
+    assert!(message.starts_with("entry 1 (o/r): using "), "{message}");
+    for once in [db.display().to_string(), "board closed".to_owned()] {
+        assert_eq!(message.matches(&once).count(), 1, "{message}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn database_path_with_an_unpaired_surrogate_is_reported_once() {
+    use std::os::windows::ffi::OsStringExt;
+    let db = temp_dir("invalid").join(std::ffi::OsString::from_wide(&[0xd800]));
+    lookup_error(&mut command(&db), &db, "opening");
+}
+
+#[test]
+fn database_inspection_failure_names_the_environment_path() {
+    let db = temp_dir("inspect").join("board.db");
+    let contents = b"this is not a SQLite database";
+    std::fs::write(&db, contents).unwrap();
+    let message = lookup_error(&mut command(&db), &db, "checking");
+    assert!(message.contains("SQLite error 26:"), "{message}");
+    assert_eq!(
+        message.matches("file is not a database").count(),
+        1,
+        "{message}"
+    );
+    assert!(!message.contains("Check access"), "{message}");
+    assert_eq!(std::fs::read(db).unwrap(), contents);
+}
+
+#[test]
+fn database_initialization_failure_keeps_the_specific_sqlite_message() {
+    let db = temp_dir("initialize").join("board.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("CREATE TABLE t(x); CREATE INDEX marks ON t(x);")
+        .unwrap();
+    let message = lookup_error(&mut command(&db), &db, "creating the marks table");
+    assert!(
+        message.contains("SQLite error 1: there is already an index named marks"),
+        "{message}"
+    );
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 0);
+}
+
+// Windows resolves the roaming data directory through the OS, even with APPDATA set.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn database_failure_names_the_default_path() {
+    let home = temp_dir("default").canonicalize().unwrap();
+    let data = home.join("Library/Application Support");
+    let db = data.join("contrib-scout/state.db");
+    std::fs::create_dir_all(&db).unwrap();
+    let mut cmd = command(&db);
+    cmd.env_remove("CONTRIB_SCOUT_DB")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &data);
+    lookup_error(&mut cmd, &db, "opening");
+}
+
 #[test]
 fn a_command_line_it_cannot_read_exits_2_and_a_refused_call_exits_1() {
     let db = temp_dir("exit").join("state.db");
@@ -340,4 +473,126 @@ fn processes_that_start_together_on_a_0_6_file_all_succeed() {
         )
         .unwrap();
     });
+}
+
+/// One saved mark for a later conditional update.
+fn shortlist(name: &str, target: &str) -> (PathBuf, Value) {
+    let db = temp_dir(name).join("state.db");
+    let output = command(&db)
+        .args(["--agent", "a", "mark", target, "--status", "shortlist"])
+        .args(["--note", "check tests", "--tag", "offline"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let (code, read) = run(&db, &["marks", target]);
+    assert_eq!(code, Some(0), "{read}");
+    (db, read["marks"][0].clone())
+}
+
+#[test]
+fn if_unchanged_compares_details_even_in_the_same_second() {
+    let (db, expected) = shortlist("same-second", "o/r#1");
+    let read = || run(&db, &["marks", "o/r#1"]).1["marks"][0].clone();
+    let update = ["--agent", "b", "mark", "O/R#1", "--status", "wip"];
+
+    // Change just the note, then just the tags relative to the saved mark.
+    // Leave the timestamp untouched so the test cannot cross a second boundary.
+    let other = rusqlite::Connection::open(&db).unwrap();
+    for sql in [
+        "UPDATE marks SET note = 'new'",
+        r#"UPDATE marks SET note = 'check tests', tags = '["new"]'"#,
+    ] {
+        assert_eq!(other.execute(sql, []).unwrap(), 1);
+        let current = read();
+        assert_eq!(current["marked_at"], expected["marked_at"]);
+        let output = command(&db)
+            .args(update)
+            .args(["--if-unchanged", &expected.to_string()])
+            .output()
+            .unwrap();
+        let (code, conflict) = answer(&output);
+        assert_eq!(code, Some(1), "{conflict}");
+        assert_eq!(conflict["code"], "mark_conflict");
+        assert!(conflict["error"]
+            .as_str()
+            .unwrap()
+            .contains("--if-unchanged"));
+        assert_eq!(conflict["current"], current);
+        assert_eq!(read(), current);
+    }
+
+    // Without the check, anyone can still replace the mark.
+    let current = read();
+    let (code, out) = run(&db, &update);
+    assert_eq!(code, Some(0), "{out}");
+    assert_eq!(out["replaced"], json!([current]));
+}
+
+#[test]
+fn if_unchanged_reports_a_deleted_mark_before_checking_kept_details() {
+    let (db, expected) = shortlist("deleted", "o/r");
+    assert_eq!(run(&db, &["unmark", "o/r"]).0, Some(0));
+    let output = command(&db)
+        .args(["--agent", "b", "mark", "o/r", "--status", "info"])
+        .args(["--keep-details", "--if-unchanged", &expected.to_string()])
+        .output()
+        .unwrap();
+    let (code, conflict) = answer(&output);
+    assert_eq!(code, Some(1), "{conflict}");
+    assert_eq!(conflict["code"], "mark_conflict");
+    assert_eq!(conflict.get("current"), Some(&Value::Null));
+    assert_eq!(run(&db, &["marks", "o/r"]).1["unmarked"], json!(["o/r"]));
+}
+
+#[test]
+fn if_unchanged_allows_only_one_writer_to_replace_the_same_mark() {
+    let (db, expected) = shortlist("competing", "o/r");
+    let barrier = Barrier::new(2);
+    let write = |agent: &str| {
+        let mut cmd = command(&db);
+        cmd.args(["--agent", agent, "mark", "o/r", "--status", "wip"])
+            .args(["--if-unchanged", &expected.to_string()]);
+        barrier.wait();
+        answer(&cmd.output().unwrap())
+    };
+    let mut results = std::thread::scope(|s| {
+        let first = s.spawn(|| write("b"));
+        [write("c"), first.join().unwrap()]
+    });
+    results.sort_by_key(|(code, _)| *code);
+    let [(ok, written), (failed, conflict)] = results;
+    assert_eq!((ok, failed), (Some(0), Some(1)), "{written} {conflict}");
+    assert_eq!(written["replaced"], json!([expected]));
+    assert_eq!(written["marked"], json!(["o/r"]));
+    assert!(matches!(written["agent"].as_str(), Some("b" | "c")));
+    assert_eq!(conflict["code"], "mark_conflict");
+    assert_eq!(conflict["current"]["agent"], written["agent"]);
+    assert_eq!(
+        conflict["current"],
+        run(&db, &["marks", "o/r"]).1["marks"][0]
+    );
+}
+
+#[test]
+fn if_unchanged_can_keep_details_from_a_mark_passed_on_stdin() {
+    let (db, before) = shortlist("stdin", "o/r#1");
+    let input = db.with_file_name("before.json");
+    std::fs::write(&input, before.to_string()).unwrap();
+    let output = command(&db)
+        .args(["--agent", "b", "mark", "O/R#1", "--status", "info"])
+        .args(["--keep-details", "--if-unchanged", "-"])
+        .stdin(std::fs::File::open(input).unwrap())
+        .output()
+        .unwrap();
+    let (code, out) = answer(&output);
+    assert_eq!(code, Some(0), "{out}");
+    assert_eq!(
+        out,
+        json!({
+            "marked":["o/r#1"], "agent":"b", "status":"info", "replaced":[before]
+        })
+    );
+    let after = run(&db, &["marks", "o/r#1"]).1;
+    assert_eq!(after["marks"][0]["note"], "check tests");
+    assert_eq!(after["marks"][0]["tags"], json!(["offline"]));
 }

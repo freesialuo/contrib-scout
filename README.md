@@ -102,6 +102,7 @@ contrib-scout unmark owner/repo#151
 
 contrib-scout marks --repo owner/repo         # a repository and its issues, newest 100 (`--limit 0`: all)
 contrib-scout marks o/a o/b o/c               # batch lookup; `unmarked` lists those without a mark
+contrib-scout marks o/a#12 o/a#14 --with-repo # include the mark on o/a once
 contrib-scout marks --tag ai:banned
 contrib-scout tags                            # tags in use, to reuse rather than invent synonyms
 ```
@@ -117,7 +118,46 @@ contrib-scout tags                            # tags in use, to reuse rather tha
 - For PowerShell 5.1, write `'--'`, lists such as `'title,assignees'` and words such as `'-label:bug'` or `'>10'` in quotes, as above: it drops a bare `--` on the way to the npm launcher, splits `a,b` in two and breaks `-label:bug` apart. In a `--note`, write your own words without quotes of either kind: a quote or an apostrophe can end the text early, and the shell would run the rest. The quoted forms work in Git Bash and PowerShell alike.
 - GitHub allows 30 search requests a minute for an account, shared by all its agents. Every 100 results take one, so `--limit 300` can take three. An error from `gh` is reported as `gh` words it.
 
+`marks --with-repo` needs issues named on the command line. It adds a `repo_marks` object for the issues you name, even those without a mark. Each lowercase `owner/repo` appears once, with its mark or `null`. Filters and `--limit` do not affect this object, and the extra marks do not count toward `total`.
+
 `mark`, `unmark`, `marks` and `tags` print a JSON object. An error prints `{"error": ...}` and exits 1, or 2 when the command line itself could not be read. `--agent` and `--db` (or `CONTRIB_SCOUT_AGENT` and `CONTRIB_SCOUT_DB`) go before the command.
+
+### Different marks in one command
+
+`contrib-scout mark owner/repo#12 owner/repo#14 --status wip --keep-details` changes the status, writer and time while keeping each target's own note and tags. An unmarked target starts with empty details. If any target lacks a usable note for `info` or `skip`, nothing is written. Use `--keep-details` without `--note`, `--tag` or `--file`. Without it, omitted details are cleared as usual.
+
+`contrib-scout mark --file marks.json` reads a nonempty UTF-8 JSON array. Give each target its own status, note and tags in the file. The whole batch has one writer (`--agent` or `CONTRIB_SCOUT_AGENT`) and one timestamp.
+
+```json
+[
+  {"target":"owner/repo#12","status":"info","note":"Covered by https://github.com/owner/repo/pull/18","tags":["issue:has-pr"]},
+  {"target":"owner/repo#14","status":"shortlist","note":"Test the empty list."}
+]
+```
+
+Each entry needs `target` and `status`. A one-line `note` is required for `info` and `skip`. Omitted notes and tags default to `""` and `[]`. Use `--file` on its own after `mark`. An invalid entry or a repeated target (even under a different spelling) fails the whole batch. Entries are numbered from 1. The answer lists the targets in `marked`, the writer in `agent` and the previous marks in `replaced`, in input order.
+
+### Check a mark before replacing it
+
+For one target, pass the complete JSON mark you read from `marks` or `search` to `mark --if-unchanged`. For example, in Bash with `jq`, save the mark before you start reviewing the issue.
+
+```sh
+before=$(contrib-scout marks owner/repo#12 | jq -ec '.marks[0]')
+# After reviewing the issue
+contrib-scout mark owner/repo#12 --status wip --keep-details --if-unchanged "$before"
+```
+
+Use `--if-unchanged -` to read the object from standard input. The check works with `--keep-details` or new details. It cannot be combined with `--file`. A target without a mark cannot be checked.
+
+PowerShell 5.1 takes the quotes out of a JSON argument, and its pipes change non-ASCII text unless both encodings are UTF-8. Set them, then pipe the mark in:
+
+```powershell
+[Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)
+$before = (contrib-scout marks owner/repo#12 | ConvertFrom-Json).marks[0] | ConvertTo-Json -Compress
+$before | contrib-scout mark owner/repo#12 --status wip --keep-details --if-unchanged -
+```
+
+The write transaction compares every field, so even a note edited in the same second counts as a change. A match gives the usual answer. If the mark changed or was removed, the command writes nothing and exits 1. The JSON error includes `"code":"mark_conflict"` and `current`, the mark at the time of the check or `null` if it was removed. Without the option, writes remain unconditional.
 
 ### Where the marks are
 
@@ -152,9 +192,15 @@ cargo deny --locked check
 node --test scripts/*.test.mjs
 ```
 
-## Upgrading from 0.6
+## Backward compatibility
 
-0.7 keeps the marks and drops everything that read GitHub for the agent. The marks made with 0.3 to 0.6 stay and are shown. The database is used as it is and not migrated, so 0.6 can still open it; its cache tables are left alone and no longer read. A database created by 0.7 holds only the marks, and 0.6 refuses it ("written by a newer contrib-scout"). Agents need the new [skill](skills/contrib-scout/SKILL.md).
+**0.7.0** is the baseline for backward compatibility of the CLI, output and data files. Compatibility with earlier versions is no longer guaranteed.
+
+The upgrade notes below describe the transition to 0.7.0.
+
+### Upgrading from 0.6
+
+0.7.0 kept the marks from 0.3 to 0.6. It used the existing database without migrating it or touching its cache tables, so 0.6 could still open it. A new database created by 0.7.0 held only the marks, and 0.6 refused it ("written by a newer contrib-scout"). Agents needed the [0.7.0 skill](https://github.com/freesialuo/contrib-scout/blob/v0.7.0/skills/contrib-scout/SKILL.md).
 
 Removed commands, and what to run instead (`O/R` is the repository, `N` the issue number):
 
@@ -185,13 +231,13 @@ Changed behavior:
 - `--agent` and `--db` go before `search`. Behind `search repos` or `search issues` everything belongs to `gh`.
 - `GH_HOST` no longer selects another server.
 
-While both versions use one database: 0.6 still treats a `wip` written by 0.7 as a claim that expires after 15 minutes.
+When both versions shared a database, 0.6 still treated a `wip` written by 0.7.0 as a claim that expired after 15 minutes.
 
-## Upgrading from 0.5 or earlier
+### Upgrading from 0.5 or earlier
 
-- A database from 0.3 to 0.5 works as described above.
+- 0.7.0 used databases from 0.3 to 0.5 as described above.
 - Since 0.5, `--note` and `--agent` must be one line without control characters, and tags are lowercased beyond ASCII (`École:x` becomes `école:x`).
-- 0.2 and older were a different tool with the same name. Their database (`contrib-scout.db`) is not read and is left untouched; if `CONTRIB_SCOUT_DB` still points at one, point it at a new file or unset it.
+- 0.2 and older were a different tool with the same name. 0.7.0 left their database (`contrib-scout.db`) untouched. If `CONTRIB_SCOUT_DB` still points at one, point it at a new file or unset it.
 
 ## License
 

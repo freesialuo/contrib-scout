@@ -5,9 +5,10 @@
 //! written by column name, its cache tables and its `user_version` are left
 //! alone, so those versions can go on using it.
 
+use crate::mark::Change;
 use crate::model::{Repo, Status, Target};
-use anyhow::{bail, Context, Result};
-use rusqlite::{params, Connection, TransactionBehavior};
+use anyhow::{anyhow, bail, Context, Result};
+use rusqlite::{params, Connection, ErrorCode, TransactionBehavior};
 use serde::Serialize;
 use std::path::Path;
 use std::time::Duration;
@@ -42,7 +43,21 @@ pub struct Store {
     conn: Connection,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug)]
+pub struct MarkConflict {
+    pub current: Option<Mark>,
+}
+
+impl std::fmt::Display for MarkConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("--if-unchanged: the mark changed or was removed")
+    }
+}
+
+impl std::error::Error for MarkConflict {}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Mark {
     pub target: String,
     pub status: Status,
@@ -53,21 +68,66 @@ pub struct Mark {
     pub marked_at: String,
 }
 
+// The CLI prints the whole error chain. rusqlite's source repeats the SQLite
+// message, and a failed connection can already include the path.
+fn database_error(path: &Path, operation: &str, error: rusqlite::Error) -> anyhow::Error {
+    let path = path.to_string_lossy();
+    let (code, message) = match error {
+        rusqlite::Error::SqliteFailure(code, message) => (code, message),
+        rusqlite::Error::SqlInputError { error, msg, .. } => (error, Some(msg)),
+        rusqlite::Error::InvalidPath(_) => return anyhow!("{operation} {path}: invalid path"),
+        other => return anyhow!("{operation} {path}: {other}"),
+    };
+    let number = code.extended_code.get();
+    let mut detail = message
+        .as_deref()
+        .filter(|text| !text.is_empty() && *text != path)
+        .unwrap_or_else(|| rusqlite::ffi::code_to_str(number));
+    let hint = if code.code == ErrorCode::CannotOpen {
+        detail = detail.strip_suffix(&format!(": {path}")).unwrap_or(detail);
+        ". Check access to the file and its parent directory. If the path is unexpected, check --db or CONTRIB_SCOUT_DB."
+    } else {
+        ""
+    };
+    anyhow!("{operation} {path}: SQLite error {number}: {detail}{hint}")
+}
+
+/// Names the file in a SQLite failure that came after `open`, as `open` does.
+pub fn explain(path: &Path, error: anyhow::Error) -> anyhow::Error {
+    // What was added in front of it, such as the entry of a file, stays.
+    let context: Vec<String> = error
+        .chain()
+        .take_while(|cause| !cause.is::<rusqlite::Error>())
+        .map(ToString::to_string)
+        .collect();
+    match error.downcast::<rusqlite::Error>() {
+        Ok(error) => context
+            .into_iter()
+            .rev()
+            .fold(database_error(path, "using", error), |error, context| {
+                error.context(context)
+            }),
+        Err(error) => error,
+    }
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
+                .with_context(|| format!("creating the parent directory for {}", path.display()))?;
         }
-        let mut conn =
-            Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-        conn.busy_timeout(Duration::from_secs(30))?;
-        let has_table = |conn: &Connection, name: &str| -> rusqlite::Result<bool> {
+        let failed = |operation: &'static str| move |error| database_error(path, operation, error);
+        let mut conn = Connection::open(path).map_err(failed("opening"))?;
+        conn.busy_timeout(Duration::from_secs(30))
+            .map_err(failed("setting the busy timeout for"))?;
+        let has_table = |conn: &Connection, name: &str| {
             conn.query_row(
                 "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
                 [name],
                 |row| row.get(0),
             )
+            .map_err(|error| database_error(path, &format!("checking for table {name} in"), error))
         };
         // Checked before anything is written, so an old file stays as it was.
         if has_table(&conn, OLD_LAYOUT_TABLE)? {
@@ -76,7 +136,9 @@ impl Store {
                 path.display()
             );
         }
-        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(failed("reading the schema version of"))?;
         if version > SCHEMA_VERSION {
             bail!(
                 "{} was written by a newer contrib-scout (schema {version}); upgrade this binary",
@@ -87,27 +149,29 @@ impl Store {
             // A new file. Processes that start together all come here: the
             // write lock lets one create the table, the others find it, and
             // leave the version alone in case that one was an older version.
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(failed("starting initialization of"))?;
             if !has_table(&tx, "marks")? {
-                tx.execute_batch(SCHEMA)?;
-                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                tx.execute_batch(SCHEMA)
+                    .map_err(failed("creating the marks table in"))?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+                    .map_err(failed("writing the schema version to"))?;
             }
-            tx.commit()?;
+            tx.commit()
+                .map_err(failed("committing initialization of"))?;
         }
         Ok(Self { conn })
     }
 
-    /// Writes the mark on every target in one transaction, over whatever
-    /// mark is there, and returns the marks it replaced.
-    pub fn set_marks(
+    /// Writes all the marks in one transaction and returns the marks they replaced.
+    /// For a single target, `expected` can require the mark the caller read.
+    pub fn set_marks<'a>(
         &mut self,
-        targets: &[Target],
-        status: Status,
-        note: &str,
-        tags: &[String],
+        entries: impl IntoIterator<Item = (&'a Target, &'a Change)>,
         agent: &str,
+        expected: Option<&Mark>,
     ) -> Result<Vec<Mark>> {
-        let tags = serde_json::to_string(tags)?;
         // The write lock is taken first, so a busy file is waited for
         // instead of failing halfway.
         let tx = self
@@ -116,8 +180,26 @@ impl Store {
         // Read once: every target of one write gets the same time.
         let now: i64 = tx.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
         let mut replaced = Vec::new();
-        for target in targets {
-            replaced.extend(mark_in(&tx, target)?);
+        for (i, (target, change)) in entries.into_iter().enumerate() {
+            let context = || format!("entry {} ({target})", i + 1);
+            let strict_tags = change.details.is_none() || expected.is_some();
+            let previous = read_target(&tx, target, strict_tags).with_context(context)?;
+            // Two changes can have the same writer, status and second.
+            if expected.is_some() && previous.as_ref() != expected {
+                bail!(MarkConflict { current: previous });
+            }
+            let (note, tags) = match &change.details {
+                Some(details) => (details.note.as_str(), details.tags.as_slice()),
+                None => {
+                    let (note, tags) = match &previous {
+                        Some(old) => (old.note.as_str(), old.tags.as_slice()),
+                        None => ("", &[][..]),
+                    };
+                    change.check_kept(note, tags).with_context(context)?;
+                    (note, tags)
+                }
+            };
+            let tags = serde_json::to_string(tags)?;
             let (repo, number) = columns(target);
             // REPLACE writes a new row. In a file 0.6 also uses, that clears
             // its `seen_at` column: 0.6 would date this mark by the copy the
@@ -126,8 +208,10 @@ impl Store {
                 &format!(
                     "INSERT OR REPLACE INTO marks ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
                 ),
-                params![repo, number, status.as_str(), note, tags, agent, now],
-            )?;
+                params![repo, number, change.status.as_str(), note, tags, agent, now],
+            )
+            .with_context(context)?;
+            replaced.extend(previous);
         }
         tx.commit()?;
         Ok(replaced)
@@ -149,6 +233,12 @@ impl Store {
         }
         tx.commit()?;
         Ok(removed)
+    }
+
+    /// The first read fixes the snapshot for all subsequent reads on this
+    /// store until the transaction ends. Deferred, so it takes no write lock.
+    pub fn read_snapshot(&self) -> Result<rusqlite::Transaction<'_>> {
+        Ok(self.conn.unchecked_transaction()?)
     }
 
     pub fn mark(&self, target: &Target) -> Result<Option<Mark>> {
@@ -176,16 +266,37 @@ impl Store {
 }
 
 fn mark_in(conn: &Connection, target: &Target) -> Result<Option<Mark>> {
+    read_target(conn, target, false)
+}
+
+fn read_target(conn: &Connection, target: &Target, strict_tags: bool) -> Result<Option<Mark>> {
     let (repo, number) = columns(target);
-    Ok(query_marks(
+    Ok(read_marks(
         conn,
         &format!("SELECT {READ} FROM marks WHERE repo = ?1 AND number = ?2"),
         params![repo, number],
+        strict_tags,
     )?
     .pop())
 }
 
+#[cfg(test)]
+thread_local! {
+    // Run a second connection's write between two reads, even if the first found no rows.
+    pub static AFTER_MARK_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 fn query_marks(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Vec<Mark>> {
+    read_marks(conn, sql, args, false)
+}
+
+fn read_marks(
+    conn: &Connection,
+    sql: &str,
+    args: impl rusqlite::Params,
+    strict_tags: bool,
+) -> Result<Vec<Mark>> {
     let mut statement = conn.prepare(sql)?;
     let rows = statement.query_map(args, |row| {
         Ok((
@@ -209,10 +320,19 @@ fn query_marks(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Res
             },
             status: status.parse()?,
             note,
-            tags: serde_json::from_str(&tags).unwrap_or_default(),
+            // A read can show [] for bad JSON. Never preserve or compare that fallback.
+            tags: match serde_json::from_str(&tags) {
+                Ok(tags) => tags,
+                Err(error) if strict_tags => bail!("invalid tags: {error}"),
+                Err(_) => Vec::new(),
+            },
             agent,
             marked_at,
         });
+    }
+    #[cfg(test)]
+    if let Some(write) = AFTER_MARK_READ.take() {
+        write();
     }
     Ok(marks)
 }
@@ -256,13 +376,34 @@ mod tests {
     }
 
     #[test]
+    fn cannot_open_after_connecting_keeps_the_operation_and_hint() {
+        let code = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN);
+        for detail in [None, Some("unable to open database file".to_owned())] {
+            let error = rusqlite::Error::SqliteFailure(code, detail);
+            let error = database_error(Path::new("state.db"), "checking", error);
+            let message = format!("{error:#}");
+            assert!(
+                message.starts_with("checking state.db: SQLite error 14:"),
+                "{message}"
+            );
+            assert_eq!(
+                message.matches("unable to open database file").count(),
+                1,
+                "{message}"
+            );
+            assert!(message.contains("Check access"), "{message}");
+        }
+    }
+
+    #[test]
     fn the_last_mark_wins_and_says_what_it_replaced() {
         let mut store = temp_store("marks");
         let repo: Target = "A/B".parse().unwrap();
         let issue: Target = "a/b#7".parse().unwrap();
         let both = [repo.clone(), issue.clone()];
+        let wip = Change::new(Status::Wip, "", &["ai:banned".into()]).unwrap();
         let first = store
-            .set_marks(&both, Status::Wip, "", &["ai:banned".into()], "x")
+            .set_marks(both.iter().map(|t| (t, &wip)), "x", None)
             .unwrap();
         assert!(first.is_empty());
         let mark = store.mark(&repo).unwrap().unwrap();
@@ -274,9 +415,8 @@ mod tests {
         // Anyone writes over any mark, a `wip` and their own included.
         for (agent, status) in [("y", Status::Skip), ("y", Status::Wip), ("z", Status::Info)] {
             let before = store.mark(&issue).unwrap().unwrap();
-            let replaced = store
-                .set_marks(std::slice::from_ref(&issue), status, "note", &[], agent)
-                .unwrap();
+            let change = Change::new(status, "note", &[]).unwrap();
+            let replaced = store.set_marks([(&issue, &change)], agent, None).unwrap();
             assert_eq!(replaced, [before]);
             let now = store.mark(&issue).unwrap().unwrap();
             assert_eq!((now.status, now.agent.as_str()), (status, agent));
@@ -300,8 +440,9 @@ mod tests {
             .iter()
             .map(|t| t.parse().unwrap())
             .collect();
+        let change = Change::new(Status::Shortlist, "", &[]).unwrap();
         store
-            .set_marks(&targets, Status::Shortlist, "", &[], "x")
+            .set_marks(targets.iter().map(|t| (t, &change)), "x", None)
             .unwrap();
         store
             .conn
@@ -314,6 +455,17 @@ mod tests {
         assert_eq!(names(store.marks(None).unwrap()), ["a/b#7", "c/d#1", "a/b"]);
         let repo = "A/B".parse().unwrap();
         assert_eq!(names(store.marks(Some(&repo)).unwrap()), ["a/b#7", "a/b"]);
+    }
+
+    #[test]
+    fn search_starts_its_snapshot_after_gh_returns() {
+        let store = temp_store("search-transaction");
+        crate::search(&store, crate::Kind::Repos, &["q".into()], |_| {
+            assert!(store.conn.is_autocommit());
+            Ok(br#"[{"fullName":"o/r"}]"#.to_vec())
+        })
+        .unwrap();
+        assert!(store.conn.is_autocommit());
     }
 
     #[test]
@@ -362,9 +514,8 @@ mod tests {
         // The time it was given, to the second.
         assert_eq!(mark.marked_at, "2026-01-02T03:04:05Z");
         assert_eq!(store.marks(None).unwrap().len(), 2);
-        let replaced = store
-            .set_marks(std::slice::from_ref(&issue), Status::Wip, "", &[], "b")
-            .unwrap();
+        let change = Change::new(Status::Wip, "", &[]).unwrap();
+        let replaced = store.set_marks([(&issue, &change)], "b", None).unwrap();
         assert_eq!(replaced, [mark]);
         store.unmark(&["o/r".parse().unwrap()]).unwrap();
         // Nothing but the marks changed.
@@ -391,6 +542,71 @@ mod tests {
     }
 
     #[test]
+    fn keeping_details_preserves_distinct_tags_from_older_files() {
+        let mut store = Store::open(&older_file("keep-old")).unwrap();
+        let issue: Target = "o/r#4".parse().unwrap();
+        // 0.4 lowercased ASCII only. Both tags could occur on the same mark.
+        store
+            .conn
+            .execute(
+                "UPDATE marks SET tags = ?1 WHERE number = 4",
+                [r#"["École:x","école:x"]"#],
+            )
+            .unwrap();
+        let before = store.mark(&issue).unwrap().unwrap();
+        let keep = Change {
+            status: Status::Info,
+            details: None,
+        };
+        let replaced = store.set_marks([(&issue, &keep)], "worker", None).unwrap();
+        assert_eq!(replaced, std::slice::from_ref(&before));
+        let after = store.mark(&issue).unwrap().unwrap();
+        assert_eq!(after.tags, ["École:x", "école:x"]);
+        assert_eq!(after.note, before.note);
+        assert_eq!(after.status, Status::Info);
+        assert_eq!(user_version(&store.conn), 10);
+    }
+
+    #[test]
+    fn keeping_details_never_replaces_unreadable_tags_with_an_empty_list() {
+        let mut store = Store::open(&older_file("invalid-tags")).unwrap();
+        let issue: Target = "o/r#4".parse().unwrap();
+        let keep = Change {
+            status: Status::Wip,
+            details: None,
+        };
+        for tags in [r#"["bad tag"]"#, "broken JSON"] {
+            store
+                .conn
+                .execute("UPDATE marks SET tags = ?1 WHERE number = 4", [tags])
+                .unwrap();
+            let error = store
+                .set_marks([(&issue, &keep)], "worker", None)
+                .unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("o/r#4") && message.contains("tag"),
+                "{message}"
+            );
+            let row: (String, String) = store
+                .conn
+                .query_row(
+                    "SELECT status, tags FROM marks WHERE number = 4",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(row, ("skip".into(), tags.into()));
+        }
+        // Ordinary reads and replacements still tolerate the malformed tag list.
+        assert!(store.mark(&issue).unwrap().unwrap().tags.is_empty());
+        let replace = Change::new(Status::Wip, "", &[]).unwrap();
+        assert!(store
+            .set_marks([(&issue, &replace)], "worker", None)
+            .is_ok());
+    }
+
+    #[test]
     fn a_mark_is_dated_now_in_seconds() {
         let mut store = temp_store("now");
         let targets: Vec<Target> = ["a/b", "a/b#7"]
@@ -401,8 +617,9 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64;
+        let change = Change::new(Status::Wip, "", &[]).unwrap();
         store
-            .set_marks(&targets, Status::Wip, "", &[], "x")
+            .set_marks(targets.iter().map(|t| (t, &change)), "x", None)
             .unwrap();
         let mut statement = store.conn.prepare("SELECT marked_at FROM marks").unwrap();
         let written: Vec<i64> = statement
