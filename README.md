@@ -66,7 +66,7 @@ Without Node.js: download the archive for your system from the [Releases page](h
 
 This page and the [agent skill](skills/contrib-scout/SKILL.md) describe `main`, which can be ahead of the npm package. For an installed version, read both at its [tag](https://github.com/freesialuo/contrib-scout/tags). A skill from another version may name options that your version does not have.
 
-The prebuilt binaries support macOS (x64 and arm64), Windows (x64), and Linux (x64 and arm64). The Linux binaries require glibc 2.34 or later. The Windows binary needs `VCRUNTIME140.dll`. If the program does not start, install the [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist), which contains it. For an older glibc or a musl distribution such as Alpine, build from source with the Cargo command above.
+The prebuilt binaries support macOS (x64 and arm64), Windows (x64), and Linux (x64 and arm64). The Linux binaries require glibc 2.34 or later. For an older glibc or a musl distribution such as Alpine, build from source with the Cargo command above.
 
 ### Give your agent the skill
 

@@ -1,0 +1,4 @@
+# A fresh Windows does not have VCRUNTIME140.dll, so link the C runtime into the program.
+# native-build.yml checks the result. RUSTFLAGS in the environment replaces this setting.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
