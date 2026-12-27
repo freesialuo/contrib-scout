@@ -32,7 +32,7 @@ const README: usize = 2;
 const EXTENSION: &str = r"(\.(md|markdown|mdx|rst|txt|adoc|asciidoc|org))?$";
 
 /// Other documents, named under `not_read` when they are not in `docs/`.
-const OTHERS: &str = r"\.(md|markdown|mdx|rst|adoc|asciidoc|org)$";
+const OTHERS: &str = r"\.(md|markdown|mdx|rst|txt|adoc|asciidoc|org)$";
 
 /// Files read per answer. The rest are named under `not_read`.
 const MAX_FILES: usize = 12;
@@ -95,7 +95,7 @@ fn normalize(path: &str) -> String {
 /// What the paths of files in `owner/.github` start with in every answer,
 /// and in a `--path` that names one.
 fn org_prefix(repo: &Repo) -> String {
-    format!("{}/.github:", repo.owner.to_ascii_lowercase())
+    format!("{}/.github:", repo.owner)
 }
 
 /// A file's path as printed: `--path` takes it back unchanged.
@@ -324,7 +324,10 @@ pub fn read(api: &dyn Api, repo: &Repo) -> Result<Value> {
         .map(|((_, org, path, symlink), object)| file(repo, *org, path, object, *symlink))
         .collect();
 
-    let mut searched = format!("file names in {}: /, .github/, docs/", repo.key());
+    let mut searched = format!(
+        "file names in {}: /, .github/, .github/PULL_REQUEST_TEMPLATE/, docs/",
+        repo.key()
+    );
     if with_org {
         searched += &format!("; {}/.github: the same", repo.owner);
     }
@@ -932,7 +935,12 @@ mod tests {
         assert_eq!(out["files"][2]["text"], "text of AGENTS.md");
         assert_eq!(
             out["not_read"],
-            json!(["SECURITY.adoc", "docs/contributing/", "o/.github:RULES.md"])
+            json!([
+                "SECURITY.adoc",
+                "requirements.txt",
+                "docs/contributing/",
+                "o/.github:RULES.md"
+            ])
         );
         assert_eq!(out["not_read_truncated"], false);
         assert_eq!(api.queries.borrow().len(), 2);

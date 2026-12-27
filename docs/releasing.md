@@ -38,7 +38,7 @@ If the repository variable `NPM_TRUSTED_PUBLISHING_ENABLED` is not `true`, the r
 
 If the run fails before **draft**, neither GitHub nor npm has a release yet. Re-run the failed jobs if the cause was temporary. Otherwise merge a fix and release the next patch version, or delete the tag and create it again on the fixed commit.
 
-Only commits on `main` can be released, so releasing a fix for an older minor version is not supported yet ([#94](https://github.com/freesialuo/contrib-scout/issues/94)).
+Only commits on `main` can be released, so releasing a fix for an older minor version is not supported ([#94](https://github.com/freesialuo/contrib-scout/issues/94) describes what it would take).
 
 ## Repository and npm setup
 
