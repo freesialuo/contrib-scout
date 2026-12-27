@@ -60,7 +60,7 @@ test('reports the glibc requirement on musl Linux', t => {
   `);
   const result = spawnSync(process.execPath, ['--require', preload, launcher], { encoding: 'utf8' });
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /does not support musl libc/);
+  assert.match(result.stderr, /does not run on musl systems .* Build it from source/);
 });
 
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {

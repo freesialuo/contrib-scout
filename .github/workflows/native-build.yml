@@ -73,6 +73,18 @@ jobs:
       - name: Build optimized binary
         if: ${{ inputs.release }}
         run: cargo "+$env:RUST_TOOLCHAIN" build --locked --release -p contrib-scout --bin contrib-scout
+      # The runner has these DLLs and a fresh Windows does not, so running the program proves nothing.
+      - name: Check that Windows needs no Visual C++ Redistributable
+        if: ${{ matrix.target == 'win32-x64' }}
+        env:
+          PROFILE: ${{ inputs.release && 'release' || 'debug' }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -Last 1
+          $imports = & $dumpbin /nologo /dependents "target/$env:PROFILE/contrib-scout.exe"
+          $imports
+          if ($imports -match '^\s*(VCRUNTIME|MSVCP).*\.dll') { throw 'The C runtime is not linked statically, see .cargo/config.toml' }
       # The packers copy and hash the binaries. One host build can exercise every archive layout.
       - name: Verify all-target release packaging offline
         if: ${{ !inputs.release && matrix.target == 'linux-x64' }}
