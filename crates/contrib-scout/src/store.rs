@@ -114,8 +114,20 @@ impl Store {
         let mut replaced = Vec::new();
         for (i, (target, change)) in entries.into_iter().enumerate() {
             let context = || format!("entry {} ({target})", i + 1);
-            let previous = mark_in(&tx, target).with_context(context)?;
-            let tags = serde_json::to_string(&change.tags)?;
+            let previous =
+                read_target(&tx, target, change.details.is_none()).with_context(context)?;
+            let (note, tags) = match &change.details {
+                Some(details) => (details.note.as_str(), details.tags.as_slice()),
+                None => {
+                    let (note, tags) = match &previous {
+                        Some(old) => (old.note.as_str(), old.tags.as_slice()),
+                        None => ("", &[][..]),
+                    };
+                    change.check_kept(note, tags).with_context(context)?;
+                    (note, tags)
+                }
+            };
+            let tags = serde_json::to_string(tags)?;
             let (repo, number) = columns(target);
             // REPLACE writes a new row. In a file 0.6 also uses, that clears
             // its `seen_at` column: 0.6 would date this mark by the copy the
@@ -124,15 +136,7 @@ impl Store {
                 &format!(
                     "INSERT OR REPLACE INTO marks ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
                 ),
-                params![
-                    repo,
-                    number,
-                    change.status.as_str(),
-                    change.note,
-                    tags,
-                    agent,
-                    now
-                ],
+                params![repo, number, change.status.as_str(), note, tags, agent, now],
             )
             .with_context(context)?;
             replaced.extend(previous);
@@ -184,16 +188,30 @@ impl Store {
 }
 
 fn mark_in(conn: &Connection, target: &Target) -> Result<Option<Mark>> {
+    read_target(conn, target, false)
+}
+
+fn read_target(conn: &Connection, target: &Target, keep_details: bool) -> Result<Option<Mark>> {
     let (repo, number) = columns(target);
-    Ok(query_marks(
+    Ok(read_marks(
         conn,
         &format!("SELECT {READ} FROM marks WHERE repo = ?1 AND number = ?2"),
         params![repo, number],
+        keep_details,
     )?
     .pop())
 }
 
 fn query_marks(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Vec<Mark>> {
+    read_marks(conn, sql, args, false)
+}
+
+fn read_marks(
+    conn: &Connection,
+    sql: &str,
+    args: impl rusqlite::Params,
+    keep_details: bool,
+) -> Result<Vec<Mark>> {
     let mut statement = conn.prepare(sql)?;
     let rows = statement.query_map(args, |row| {
         Ok((
@@ -217,7 +235,12 @@ fn query_marks(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Res
             },
             status: status.parse()?,
             note,
-            tags: serde_json::from_str(&tags).unwrap_or_default(),
+            // A read can show [] for bad JSON. Saving that fallback would lose the original.
+            tags: match serde_json::from_str(&tags) {
+                Ok(tags) => tags,
+                Err(error) if keep_details => bail!("cannot keep invalid tags: {error}"),
+                Err(_) => Vec::new(),
+            },
             agent,
             marked_at,
         });
@@ -396,6 +419,67 @@ mod tests {
             })
             .unwrap();
         assert_eq!(seen, None);
+    }
+
+    #[test]
+    fn keeping_details_preserves_distinct_tags_from_older_files() {
+        let mut store = Store::open(&older_file("keep-old")).unwrap();
+        let issue: Target = "o/r#4".parse().unwrap();
+        // 0.4 lowercased ASCII only. Both tags could occur on the same mark.
+        store
+            .conn
+            .execute(
+                "UPDATE marks SET tags = ?1 WHERE number = 4",
+                [r#"["École:x","école:x"]"#],
+            )
+            .unwrap();
+        let before = store.mark(&issue).unwrap().unwrap();
+        let keep = Change {
+            status: Status::Info,
+            details: None,
+        };
+        let replaced = store.set_marks([(&issue, &keep)], "worker").unwrap();
+        assert_eq!(replaced, std::slice::from_ref(&before));
+        let after = store.mark(&issue).unwrap().unwrap();
+        assert_eq!(after.tags, ["École:x", "école:x"]);
+        assert_eq!(after.note, before.note);
+        assert_eq!(after.status, Status::Info);
+        assert_eq!(user_version(&store.conn), 10);
+    }
+
+    #[test]
+    fn keeping_details_never_replaces_unreadable_tags_with_an_empty_list() {
+        let mut store = Store::open(&older_file("invalid-tags")).unwrap();
+        let issue: Target = "o/r#4".parse().unwrap();
+        let keep = Change {
+            status: Status::Wip,
+            details: None,
+        };
+        for tags in [r#"["bad tag"]"#, "broken JSON"] {
+            store
+                .conn
+                .execute("UPDATE marks SET tags = ?1 WHERE number = 4", [tags])
+                .unwrap();
+            let error = store.set_marks([(&issue, &keep)], "worker").unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("o/r#4") && message.contains("tag"),
+                "{message}"
+            );
+            let row: (String, String) = store
+                .conn
+                .query_row(
+                    "SELECT status, tags FROM marks WHERE number = 4",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(row, ("skip".into(), tags.into()));
+        }
+        // Ordinary reads and replacements still tolerate the malformed tag list.
+        assert!(store.mark(&issue).unwrap().unwrap().tags.is_empty());
+        let replace = Change::new(Status::Wip, "", &[]).unwrap();
+        assert!(store.set_marks([(&issue, &replace)], "worker").is_ok());
     }
 
     #[test]

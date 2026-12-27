@@ -9,19 +9,13 @@ use std::path::Path;
 
 pub struct Change {
     pub status: Status,
-    pub note: String,
-    pub tags: Vec<String>,
+    /// None keeps this target's details from the row read under the write lock.
+    pub details: Option<Details>,
 }
 
 impl Change {
     pub fn new(status: Status, note: &str, tags: &[String]) -> Result<Self> {
-        let note = crate::one_line("--note", note)?;
-        if matches!(status, Status::Skip | Status::Info) && note.is_empty() {
-            bail!(
-                "--note is required for {}: say what you found and where, in your own words",
-                status.as_str()
-            );
-        }
+        let note = checked_note(status, note)?.to_owned();
         let mut tags = tags
             .iter()
             .map(|t| normalize_tag(t))
@@ -30,10 +24,34 @@ impl Change {
         tags.dedup();
         Ok(Self {
             status,
-            note: note.to_owned(),
-            tags,
+            details: Some(Details { note, tags }),
         })
     }
+
+    /// Check the resulting mark without rewriting details from an older version.
+    pub fn check_kept(&self, note: &str, tags: &[String]) -> Result<()> {
+        checked_note(self.status, note)?;
+        for tag in tags {
+            normalize_tag(tag)?;
+        }
+        Ok(())
+    }
+}
+
+pub struct Details {
+    pub note: String,
+    pub tags: Vec<String>,
+}
+
+fn checked_note(status: Status, note: &str) -> Result<&str> {
+    let note = crate::one_line("--note", note)?;
+    if matches!(status, Status::Skip | Status::Info) && note.is_empty() {
+        bail!(
+            "--note is required for {}: say what you found and where, in your own words",
+            status.as_str()
+        );
+    }
+    Ok(note)
 }
 
 #[derive(Deserialize)]

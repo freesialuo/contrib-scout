@@ -77,6 +77,9 @@ enum Command {
         /// Instead, read a UTF-8 JSON array of marks (target, status, optional note and tags).
         #[arg(long, conflicts_with_all = ["targets", "status", "note", "tags"])]
         file: Option<PathBuf>,
+        /// Change status but keep each target's own note and tags (empty if unmarked).
+        #[arg(long, conflicts_with_all = ["file", "note", "tags"])]
+        keep_details: bool,
         /// What you found and where, in one line of your own words (required
         /// for skip and info).
         #[arg(long, default_value = "")]
@@ -264,6 +267,7 @@ fn run(cli: Cli) -> Result<String> {
             targets,
             status,
             file,
+            keep_details,
             note,
             tags,
         } => {
@@ -280,19 +284,29 @@ fn run(cli: Cli) -> Result<String> {
                 json!({ "marked": marked, "agent": agent, "replaced": replaced })
             } else {
                 let status = status.expect("clap requires --status without --file");
-                let change = mark::Change::new(status, &note, &tags)?;
+                let change = if keep_details {
+                    mark::Change {
+                        status,
+                        details: None,
+                    }
+                } else {
+                    mark::Change::new(status, &note, &tags)?
+                };
                 let targets = unique(targets);
                 let replaced = store.set_marks(targets.iter().map(|t| (t, &change)), agent)?;
-                // One line per field, not per target: a batch of 10 stays short.
                 let marked: Vec<String> = targets.iter().map(Target::to_string).collect();
-                json!({
+                let mut out = json!({
                     "marked": marked,
                     "status": status,
-                    "note": change.note,
-                    "tags": change.tags,
                     "agent": agent,
                     "replaced": replaced,
-                })
+                });
+                // Only the ordinary positional form has a shared note and tags.
+                if let Some(details) = change.details {
+                    out["note"] = json!(details.note);
+                    out["tags"] = json!(details.tags);
+                }
+                out
             }
         }
         Command::Unmark { targets } => json!({ "removed": store.unmark(&unique(targets))? }),

@@ -589,6 +589,124 @@ fn mark_file_is_an_alternative_to_positional_marks() {
 }
 
 #[test]
+fn keep_details_uses_each_targets_own_note_and_tags() {
+    let path = db_path("keep-details");
+    for (target, note, tag) in [
+        ("o/r", "read the guide", "policy"),
+        ("o/r#2", "run tests", "offline"),
+    ] {
+        call(
+            &path,
+            &[
+                "mark",
+                target,
+                "--status",
+                "shortlist",
+                "--note",
+                note,
+                "--tag",
+                tag,
+            ],
+        )
+        .unwrap();
+    }
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE marks SET agent = 'scout', marked_at = 1000", [])
+        .unwrap();
+    let before = call(&path, &["marks"]).unwrap();
+    let out = call(
+        &path,
+        &["mark", "o/r", "o/r#2", "--status", "info", "--keep-details"],
+    )
+    .unwrap();
+    assert_eq!(out["marked"], json!(["o/r", "o/r#2"]));
+    assert_eq!(out["replaced"], before["marks"]);
+    let after = call(&path, &["marks"]).unwrap();
+    for i in 0..2 {
+        let old = &before["marks"][i];
+        let new = &after["marks"][i];
+        assert_eq!(new["target"], old["target"]);
+        assert_eq!(new["note"], old["note"]);
+        assert_eq!(new["tags"], old["tags"]);
+        assert_eq!(new["status"], "info");
+        assert_eq!(new["agent"], "a");
+        assert_ne!(new["marked_at"], old["marked_at"]);
+    }
+    // An ordinary replacement still clears both fields and reports the old values.
+    let out = call(&path, &["mark", "o/r", "o/r#2", "--status", "wip"]).unwrap();
+    assert_eq!(
+        out,
+        json!({
+            "marked":["o/r","o/r#2"], "status":"wip", "note":"", "tags":[],
+            "agent":"a", "replaced":after["marks"]
+        })
+    );
+    for mark in call(&path, &["marks"]).unwrap()["marks"]
+        .as_array()
+        .unwrap()
+    {
+        assert_eq!(mark["note"], "");
+        assert_eq!(mark["tags"], json!([]));
+    }
+}
+
+#[test]
+fn keep_details_checks_the_result_before_committing() {
+    let path = db_path("keep-note");
+    call(
+        &path,
+        &["mark", "o/r", "--status", "shortlist", "--note", "usable"],
+    )
+    .unwrap();
+    let write = |status| {
+        call(
+            &path,
+            &["mark", "o/r", "o/r#1", "--status", status, "--keep-details"],
+        )
+    };
+    for note in [None, Some(""), Some("   "), Some("line\nbreak")] {
+        if let Some(note) = note {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute("UPDATE marks SET note = ?1 WHERE number = 1", [note])
+                .unwrap();
+        }
+        let before = call(&path, &["marks"]).unwrap();
+        for status in ["skip", "info"] {
+            let error = format!("{:#}", write(status).unwrap_err());
+            assert!(error.contains("o/r#1") && error.contains("note"), "{error}");
+            assert_eq!(call(&path, &["marks"]).unwrap(), before);
+        }
+        if note.is_none() {
+            // No old mark supplies empty details when the new status allows them.
+            let out = write("wip").unwrap();
+            assert_eq!(out["replaced"], before["marks"]);
+            let new = call(&path, &["marks", "o/r#1"]).unwrap();
+            assert_eq!(new["marks"][0]["note"], "");
+            assert_eq!(new["marks"][0]["tags"], json!([]));
+        }
+    }
+}
+
+#[test]
+fn keep_details_conflicts_with_explicit_details_and_file() {
+    for extra in [&["--note", ""][..], &["--note", "more"], &["--tag", "tag"]] {
+        let mut args = vec!["cs", "mark", "o/r", "--status", "wip", "--keep-details"];
+        args.extend(extra);
+        assert_eq!(
+            parse(&args).err().unwrap().kind(),
+            ErrorKind::ArgumentConflict
+        );
+    }
+    let args = ["cs", "mark", "--file", "marks.json", "--keep-details"];
+    assert_eq!(
+        parse(&args).err().unwrap().kind(),
+        ErrorKind::ArgumentConflict
+    );
+}
+
+#[test]
 fn marking_needs_an_agent_name() {
     let path = db_path("anon");
     let db = path.to_str().unwrap();

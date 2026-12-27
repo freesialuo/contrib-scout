@@ -121,6 +121,8 @@ contrib-scout tags                            # tags in use, to reuse rather tha
 
 ### Different marks in one command
 
+`contrib-scout mark owner/repo#12 owner/repo#14 --status wip --keep-details` changes the status, writer and time while keeping each target's own note and tags. An unmarked target starts with empty details. If any target lacks a usable note for `info` or `skip`, nothing is written. Use `--keep-details` without `--note`, `--tag` or `--file`. Without it, omitted details are cleared as usual.
+
 `contrib-scout mark --file marks.json` reads a nonempty UTF-8 JSON array. Give each target its own status, note and tags in the file. The whole batch has one writer (`--agent` or `CONTRIB_SCOUT_AGENT`) and one timestamp.
 
 ```json
