@@ -8,14 +8,12 @@ publish = false
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Shared notebook for agents scouting open-source contributions: one cache, one set of repository and issue marks"
+description = "Mark board shared by agents scouting open-source contributions: gh search with the marks other agents left on repositories and issues"
 
 [dependencies]
 anyhow.workspace = true
-chrono.workspace = true
 clap.workspace = true
 directories.workspace = true
-regex.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
