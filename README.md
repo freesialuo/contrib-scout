@@ -35,6 +35,8 @@ npm install -g @freesialuo/contrib-scout     # prebuilt binaries
 cargo install --path crates/contrib-scout     # Rust 1.95+
 ```
 
+This page and the [agent skill](skills/contrib-scout/SKILL.md) describe `main`, which can be ahead of the npm package. For an installed version, read both at its tag, for example [v0.5.0](https://github.com/freesialuo/contrib-scout/tree/v0.5.0). A skill from another version may name options that your version does not have.
+
 The prebuilt binaries support macOS (x64 and arm64), Windows (x64), and Linux (x64 and arm64). The Linux binaries require glibc 2.34 or later. The Windows binary needs `VCRUNTIME140.dll` from the Microsoft Visual C++ Redistributable. For an older glibc or a musl distribution such as Alpine, build from source with the Cargo command above.
 
 ## Use
