@@ -15,6 +15,7 @@ use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{Parser, Subcommand};
+use github::policy;
 use model::{Repo, Status, Target};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -53,17 +54,20 @@ enum Command {
         #[command(subcommand)]
         what: SearchKind,
     },
-    /// Read a repository's contribution / AI policy files (CONTRIBUTING,
-    /// AI_POLICY, AGENTS.md, PR template, ... also from OWNER/.github, and
-    /// the README's Contributing section), with the links they point to.
+    /// Quick summary of a repository's contribution documents (CONTRIBUTING,
+    /// AI policy, AGENTS.md, PR template, README, ... also from
+    /// OWNER/.github): the lines about AI and contributing, as written.
     Policy {
         repo: Repo,
-        /// Read only this repository file or folder (repeatable; a path or
-        /// its GitHub URL), e.g. a guide the policy links to:
-        /// --path docs/contributing/README.md
+        /// Return this file whole (repeatable), or list this folder. Takes a
+        /// path as printed in the summary, or any other path in the repository.
         #[arg(long = "path")]
         paths: Vec<String>,
-        /// Print the files as plain text instead of JSON.
+        /// Search the cached files, or those named with --path, for this
+        /// regular expression instead (repeatable; case is ignored).
+        #[arg(long)]
+        grep: Vec<String>,
+        /// Print plain text with line numbers instead of JSON.
         #[arg(long)]
         text: bool,
     },
@@ -429,7 +433,12 @@ impl App<'_> {
             Command::Search {
                 what: SearchKind::Issues(args),
             } => self.search(args, true),
-            Command::Policy { repo, paths, text } => self.policy(&repo, &paths, text),
+            Command::Policy {
+                repo,
+                paths,
+                grep,
+                text,
+            } => self.policy(&repo, &paths, &grep, text),
             Command::Maintainers { repo } => self.maintainers(&repo),
             Command::Issues { repo, limit } => self.issues(&repo, limit),
             Command::Issue { target } => self.issue(&target),
@@ -613,180 +622,72 @@ impl App<'_> {
         Ok(out)
     }
 
-    fn policy(self, repo: &Repo, paths: &[String], text: bool) -> Result<Value> {
-        let mut paths = paths
-            .iter()
-            .map(|path| github::PolicyPath::parse(path, repo))
-            .collect::<Result<Vec<_>>>()?;
-        paths.sort();
-        paths.dedup();
-        // A URL answer carries its original ref. Keep it distinct from a
-        // literal path and from other refs, even for the same HEAD blob.
-        let key = format!(
-            "policy:{}:v2:{}",
-            repo.key(),
-            serde_json::to_string(&paths)?
-        );
-        let fetched = self.store.fetch(&key, POLICY_TTL, self.refresh, || {
-            github::policy_files(self.api, repo, &paths)
-        })?;
-        let mark = self.repo_mark(repo)?;
-        let files = fetched.value["files"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let strings = |field: &str| -> Vec<&str> {
-            fetched.value[field]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect()
-        };
-        let (not_read, other_docs, headings, links) = (
-            strings("not_read"),
-            strings("other_docs"),
-            strings("readme_headings"),
-            strings("links"),
-        );
-        let mut next = if files.is_empty() {
-            "No policy file and no README section on contributing or AI was found in the places under `searched`. That is not proof there is no policy: check `readme_headings`, `other_docs`, `links` and the docs site, or pass --path; then mark the repository.".to_owned()
+    fn policy(self, repo: &Repo, paths: &[String], grep: &[String], text: bool) -> Result<Value> {
+        let search = if grep.is_empty() {
+            policy::Search::summary()
         } else {
-            "Read the files (and `links` they point to: --path for repository files), then mark the repository: skip (no outside PRs / AI banned / archived), info (accepted with conditions, e.g. ai:human-review-required), or shortlist.".to_owned()
+            policy::Search::grep(grep)?
         };
-        if !not_read.is_empty() {
-            next += " More matching files are listed under `not_read`: read them with --path.";
+        let paths = paths
+            .iter()
+            .map(|path| policy::clean_path(repo, path))
+            .collect::<Result<Vec<_>>>()?;
+        let fetched = self.store.fetch(
+            &format!("policy:{}:v3", repo.key()),
+            POLICY_TTL,
+            self.refresh,
+            || policy::read(self.api, repo),
+        )?;
+        let known = fetched.value["files"].as_array();
+        let known: Vec<&Value> = known.into_iter().flatten().collect();
+        // A file asked for without a pattern is returned whole.
+        let whole = !paths.is_empty() && grep.is_empty();
+        let mut files: Vec<Value> = Vec::new();
+        for path in &paths {
+            if let Some(file) = known.iter().find(|file| file["path"] == path.as_str()) {
+                files.push((*file).clone());
+                continue;
+            }
+            let read = self.store.fetch(
+                &format!("policy-file:{}:{path}", repo.key()),
+                POLICY_TTL,
+                self.refresh,
+                || policy::read_path(self.api, repo, path),
+            )?;
+            let mut file = read.value;
+            file["fetched_at"] = json!(read.fetched_at);
+            files.push(file);
         }
+        if paths.is_empty() {
+            files = known.into_iter().cloned().collect();
+        }
+        if !whole {
+            files = files.iter().map(|file| search.show(file)).collect();
+        }
+
+        let mut next = if files.is_empty() {
+            "No contribution document was found by name in the places under `searched`. That is not proof there is no policy: check `not_read`, the docs site or `gh`, then mark the repository.".to_owned()
+        } else if whole {
+            "Mark the repository when you know enough.".to_owned()
+        } else {
+            "These are the lines matching `patterns`, not whole files. Search them with --grep, read one whole with --path, or use gh for anything else; then mark the repository.".to_owned()
+        };
         if let Some(moved) = fetched.value["moved_to"].as_str() {
             next += &format!(" The repository moved to {moved}: read and mark it under that name.");
         }
         // GitHub's own switches say more than any file when they are off.
-        let pull_requests = match fetched.value["pull_requests"].as_str() {
+        if let Some(fact) = match fetched.value["pull_requests"].as_str() {
             Some("disabled") => Some("pull requests are turned off on GitHub"),
             Some("collaborators_only") => Some("only collaborators can open pull requests"),
             _ => None,
-        };
-        if let Some(fact) = pull_requests {
+        } {
             next += &format!(" Note: {fact} for this repository; the description and the files say where changes go instead.");
         }
-        if text {
-            let mut out = format!(
-                "# {repo}\narchived: {}, pushed_at: {}\n",
-                fetched.value["archived"],
-                fetched.value["pushed_at"].as_str().unwrap_or("unknown")
-            );
-            if let Some(about) = fetched.value["description"]
-                .as_str()
-                .filter(|d| !d.is_empty())
-            {
-                out += &format!("description: {about}\n");
-            }
-            if let Some(fact) = pull_requests {
-                out += &format!("{fact}\n");
-            }
-            if fetched.value["issues_enabled"] == json!(false) {
-                out += "issues are turned off on GitHub\n";
-            }
-            out += &format!(
-                "fetched: {}{}\n",
-                fetched
-                    .fetched_at
-                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                if fetched.cached {
-                    " (from the shared cache; --refresh asks GitHub again)"
-                } else {
-                    ""
-                }
-            );
-            if let Some(mark) = &mark {
-                let expired = if mark.is_live(Utc::now().timestamp()) {
-                    ""
-                } else {
-                    " (expired)"
-                };
-                out += &format!(
-                    "mark: {}{expired} by {} [{}] {}\n",
-                    mark.status.as_str(),
-                    mark.agent.replace(char::is_control, "�"),
-                    mark.tags.join(", "),
-                    mark.note.replace(char::is_control, "�")
-                );
-            }
-            out += &format!(
-                "searched: {}\n",
-                fetched.value["searched"].as_str().unwrap_or("")
-            );
-            if let Some(parent) = fetched.value["fork_of"].as_str() {
-                out += &format!("fork of: {parent}\n");
-            }
-            if let Some(moved) = fetched.value["moved_to"].as_str() {
-                out += &format!("moved to: {moved}\n");
-            }
-            for file in &files {
-                let mut notes = String::new();
-                if let Some(section) = file["section"].as_str() {
-                    notes += &format!(" (only these sections: {section})");
-                }
-                if file["truncated"] == json!(true) {
-                    notes += " (truncated)";
-                }
-                out += &format!(
-                    "\n==> {}/{} <=={notes}\n",
-                    file["source"].as_str().unwrap_or(""),
-                    file["path"].as_str().unwrap_or("")
-                );
-                if let Some(url) = file["from_url"].as_str() {
-                    out += &format!("from URL: {url}\n");
-                }
-                if let Some(note) = file["note"].as_str() {
-                    out += &format!("{note}\n");
-                }
-                if file["missing"] == json!(true) {
-                    out += "(missing)\n";
-                } else if let Some(target) = file["symlink_to"].as_str() {
-                    out += &format!("(symbolic link to {target})\n");
-                } else if let Some(earlier) = file["same_as"].as_str() {
-                    out += &format!("(same text as {earlier})\n");
-                } else if file["is_directory"] == json!(true) {
-                    let entries: Vec<&str> = file["entries"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .collect();
-                    out += &format!("(directory) {}\n", entries.join("  "));
-                } else if file["binary"] == json!(true) {
-                    out += "(binary file)\n";
-                } else {
-                    out += file["text"].as_str().unwrap_or("");
-                    out += "\n";
-                }
-            }
-            if !not_read.is_empty() {
-                out += &format!("\n==> not read (use --path) <==\n{}\n", not_read.join("\n"));
-            }
-            if !other_docs.is_empty() {
-                out += &format!("\n==> other docs <==\n{}\n", other_docs.join("\n"));
-                if fetched.value["other_docs_truncated"] == json!(true) {
-                    out += "(more docs were dropped)\n";
-                }
-            }
-            if !headings.is_empty() {
-                out += &format!("\n==> README headings <==\n{}\n", headings.join(" | "));
-            }
-            if !links.is_empty() {
-                out += &format!("\n==> links <==\n{}\n", links.join("\n"));
-                if fetched.value["links_truncated"] == json!(true) {
-                    out += "(more links were dropped)\n";
-                }
-            }
-            out += &format!("\nnext: {next}");
-            return Ok(Value::String(out));
-        }
+
         let mut out = Map::new();
         out.insert("repo".into(), json!(repo));
-        out.insert("mark".into(), json!(mark));
-        for field in [
+        out.insert("mark".into(), json!(self.repo_mark(repo)?));
+        let mut fields = vec![
             "description",
             "archived",
             "pushed_at",
@@ -794,23 +695,27 @@ impl App<'_> {
             "pull_requests",
             "fork_of",
             "moved_to",
-            "searched",
-            "files",
-            "not_read",
-            "other_docs",
-            "other_docs_truncated",
-            "readme_headings",
-            "links",
-            "links_truncated",
-        ] {
-            // Absent in an answer cached by an older build: leave it out.
+        ];
+        if paths.is_empty() {
+            fields.extend(["searched", "not_read", "not_read_truncated"]);
+        }
+        for field in fields {
             if let Some(value) = fetched.value.get(field).filter(|v| !v.is_null()) {
                 out.insert(field.into(), value.clone());
             }
         }
+        if !whole {
+            out.insert("patterns".into(), json!(search.patterns()));
+        }
+        out.insert("files".into(), json!(files));
         out.insert("next".into(), json!(next));
         out.insert("meta".into(), meta(&fetched));
-        Ok(Value::Object(out))
+        let out = Value::Object(out);
+        Ok(if text {
+            Value::String(policy::to_text(&out))
+        } else {
+            out
+        })
     }
 
     fn issues(self, repo: &Repo, limit: usize) -> Result<Value> {

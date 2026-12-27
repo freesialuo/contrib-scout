@@ -18,7 +18,7 @@ agent 本来就能用 `gh` 查到这些信息。contrib-scout 的用处是让多
 
 - **缓存是主体。** 缓存 issue、仓库信息和搜索结果。一次阅读需要的内容用 GraphQL 合并成尽量少的请求，只有搜索走 REST。
 - **标记由 agent 自己写。** 标什么、用什么标签都由 agent 决定。工具不预先给仓库下“接受 AI”或“禁止 AI”这类结论，只在已有相近标签时提示一声，方便复用和筛选。
-- **`policy` 是附带的。** 项目的规矩应该由 agent 自己去读。工具只是顺手缓存人类贡献者会看的那几类文件（CONTRIBUTING、README 的相关小节、PR 模板、AI 政策），返回原文，不解读。
+- **`policy` 是附带的。** 项目的规矩应该由 agent 自己去读。工具只按文件名找到人类贡献者会看的那几类文件，把原文缓存下来，再用关键词搜出一份快速摘要，让 agent 先有个印象。
 - **只覆盖常见情况。** 很少有项目会故意把规矩写得难找。遇到少见的写法，agent 自己多查一次就行，不为它增加代码。
 - **行为和描述一致。** 宁可报错，也不给看似正确的错误答案。没读的文件、被截断的列表、只拿到一部分的结果，都要说出来。agent 看到错误会重试或直接用 `gh`，看到错误的答案却很难发现。
 
@@ -28,7 +28,7 @@ agent 本来就能用 `gh` 查到这些信息。contrib-scout 的用处是让多
 
 一个 SQLite 文件（默认是用户数据目录下的 `state.db`：macOS 为 `~/Library/Application Support/contrib-scout/state.db`，Linux 为 `~/.local/share/contrib-scout/state.db`，Windows 在 `contrib-scout\data\` 下），两张数据表：
 
-- `cache(key, value, fetched_at)`：规范化后的 JSON 结果。key 形如 `issues:owner/repo`、`policy:owner/repo:<--path 列表>`、`issue:owner/repo#12`、`search:repos:30::<query>`。只有完整的结果才写入：GraphQL 在数据旁边返回 `errors`、搜索结果形状不对，都算失败，不缓存。
+- `cache(key, value, fetched_at)`：规范化后的 JSON 结果。key 形如 `issues:owner/repo`、`policy:owner/repo:v3`、`policy-file:owner/repo:<路径>`、`issue:owner/repo#12`、`search:repos:30::<query>`。只有完整的结果才写入：GraphQL 在数据旁边返回 `errors`、搜索结果形状不对，都算失败，不缓存。
 - `marks(repo, number, status, note, tags, agent, marked_at, seen_at)`：`number = 0` 表示仓库本身。每个目标一行。`seen_at` 是打标记时 agent 所依据的那份缓存数据的获取时间。
 
 0.2 及更早版本的数据库（默认文件名 `contrib-scout.db`）布局不同，不读取也不迁移；把 `--db` 指向这样的文件会得到明确的报错。库的 `user_version` 为 10；版本一致时打开数据库不执行任何写语句，读命令因此不会排在写命令后面。
@@ -80,15 +80,24 @@ issue 列表里的 `last_human_comment` / `maintainer_replied` 忽略 bot 评论
 | 命令 | 请求 |
 |---|---|
 | `search repos|issues <query>` | 1 次 REST 搜索，最多 100 条（缓存 6h）；GitHub 只返回部分结果时带 `incomplete` |
-| `policy owner/repo [--path f] [--text]` | 2 次 GraphQL（仓库里有要看的子目录时 3 次）：平铺列出根目录、`.github/`、`docs/`、`doc/`、`Documentation/`（含 `owner/.github`），只对 PR 模板、contributing、AI、process 这类子目录再列一层（把所有子目录一次展开会在大仓库上撞到 GitHub 的超时），再读文件名像贡献或 AI 政策的文件（按文件名分词匹配，最多 12 个；`docs/` 这类目录里 AI 字样要和 policy / guidelines / usage 之类的词一起出现才算，否则 AI 项目的产品文档会挤掉真正的贡献文件）、PR 模板目录、README 里所有标题与贡献或 AI 规则有关的小节（文档标题和一级标题里的 AI 字样不算，否则 AI 项目的整篇 README 都会被当成规则）和 `--path` 指定的文件；输出文件里的链接（仓库内的解析成可直接传给 `--path` 的路径）。`--path` 只返回所要的文件（否则每次都重复整份 policy）。GitHub 自己的事实也带上：仓库描述、`pull_requests`（`disabled` / `collaborators_only` / `enabled`）、`issues_enabled`（镜像仓库的决定性信息往往只在这里）。没读的也列出来：`not_read`（匹配但超出数量的文件，以及有内容却识别不出标题的 README，可用 `--path` 读取全文）、`other_docs`（行为准则、安全、治理等文档）、`readme_headings`（README 的标题，支持 Markdown、reStructuredText、AsciiDoc 和 Org）；符号链接标 `symlink_to`，内容相同的副本标 `same_as`，fork 和改名标 `fork_of` / `moved_to`（缓存 24h） |
+| `policy owner/repo [--grep 正则] [--path f] [--text]` | 2 次 GraphQL（有要看的子目录时 3 次）；之后的 `--grep` 和已缓存文件的 `--path` 为 0 次，其他 `--path` 每个 1 次（缓存 24h）。做法见下文 |
 | `maintainers owner/repo` | 1 次 GraphQL，近期 PR、审查和 CODEOWNERS（缓存 30min） |
 | `issues owner/repo [--limit n]` | 计数额外 0–4 次 GraphQL。基础列表每 100 个开放 issue 1 次 GraphQL，最多 1000 个（缓存 30min）；带关联 PR、指派人、标签、正文摘要、作者身份；默认完整输出 20 个未标记的。超过 1000 个时 `capped: true`，保留最近更新的；`issues_enabled: false` 表示仓库关闭了 issue |
 | `issue owner/repo#n` | 历史证据额外 0–5 次 GraphQL。基础详情 1 次 GraphQL，正文、最近 100 条评论、关联 PR、开放提及、历史 PR 和弱交叉引用（缓存 10min） |
 | `mark` / `unmark` / `marks` / `tags` | 0 |
 
-`policy` 把超过 12 个目录上限的路径列在 `not_read`，目录名以 `/` 结尾。`other_docs` 先列本仓库的文档，再列 `owner/.github` 的文档链接；超过 30 个时，`other_docs_truncated` 为真。
+### `policy`：搜索，不解析
 
-`--path` 也接受本仓库文件的 GitHub URL，去掉查询参数和锚点后作为缓存键，一律按 HEAD 读取；URL 里的 ref 不是默认分支时标 `ref_ignored`。ref 可能含斜杠，单看 URL 分不清 ref 和路径，所以除默认分支外都把第一段当作 ref。读不到就标 `missing`，另一种读法对应的已列出文件只写进 `note`，不代为改读。
+早先的版本会解析 Markdown、reStructuredText、AsciiDoc、Org 和 HTML，从中找小节、标题和链接。仓库的写法无法穷举，每修好一种格式就又冒出几种，所以改成和格式无关的做法：
+
+1. **按文件名找文件。** 平铺列出根目录、`.github/`、`docs/`、`doc/`、`Documentation/`（含 `owner/.github`），只对 PR 模板、contributing、AI、process 这类子目录再列一层（一次展开所有子目录会在大仓库上超时）。依次读取贡献指南和 PR 模板、AI 与 agent 文件、其他政策、README、行为准则一类的文档，最多 20 个，每个子目录最多 3 个。`docs/` 里只有 AI 字样的文件名不算，那多半是产品文档。没读的列在 `not_read`，目录以 `/` 结尾。
+2. **缓存原文。** 一个仓库的文件存成一行，每个文件最多 100,000 字符。摘要在回答时才生成，所以换关键词不用重新请求。
+3. **返回命中的原文。** 每个文件的预算是 3,000 字符：装得下就给全文，装不下就给命中的行和前后各两行，带行号。先放和 AI 有关的行，再放和贡献有关的行。过长的行只截取命中处附近，用 `…` 标出。
+4. **说明没给什么。** 每个文件都有总行数、命中行数和已显示的命中行数，没有命中也照样列出。用到的关键词在 `patterns` 里。GitHub 没有返回文本的文件标 `unreadable`，内容不全的标 `truncated`。
+
+看完摘要，agent 用 `--grep` 在同一批文件里搜自己的词（每个文件 10,000 字符），或用 `--path` 取一个文件的全文。输出里的路径都能原样传回 `--path`，`owner/.github` 里的文件写作 `owner/.github:文件`。`--path` 不接受 URL，直接报错。再往外的内容，agent 用 `gh` 查。
+
+仓库转移到别的 owner 之后，旧 owner 的 `.github` 不再适用，因此不读。`--text` 给文件的每一行加上行号并替换控制字符，文件内容因此冒充不了工具自己的输出。
 
 ## 刻意不做的
 
