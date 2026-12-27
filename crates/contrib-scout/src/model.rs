@@ -3,12 +3,11 @@
 //! case-insensitive and two agents must land on the same row.
 
 use anyhow::{bail, Result};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::fmt;
 use std::str::FromStr;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(into = "String", try_from = "String")]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Repo {
     pub owner: String,
     pub name: String,
@@ -24,19 +23,6 @@ impl Repo {
 impl fmt::Display for Repo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}/{}", self.owner, self.name)
-    }
-}
-
-impl From<Repo> for String {
-    fn from(repo: Repo) -> Self {
-        repo.key()
-    }
-}
-
-impl TryFrom<String> for Repo {
-    type Error = anyhow::Error;
-    fn try_from(value: String) -> Result<Self> {
-        value.parse()
     }
 }
 
@@ -147,20 +133,21 @@ fn parse_number(text: &str, input: &str) -> Result<u64> {
     }
 }
 
-/// The coarse verdict; the note and tags carry the precise reading.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
+/// What an agent said about a target; the note and tags carry the precise
+/// reading. None of them stops anyone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     /// Not worth anyone's time (no PRs accepted, AI PRs banned, issue taken,
-    /// rejected, too large, ...). Hidden from later lists unless it changed.
+    /// rejected, too large, ...). `search --hide-marked` leaves it out.
     Skip,
     /// Worth working on: a recommended repository or a shortlisted issue.
     #[value(alias = "good")]
     Shortlist,
     /// Information only, no verdict (e.g. "AI PRs allowed, a human must
-    /// review and own them"). Never hides anything.
+    /// review and own them").
     Info,
-    /// An agent is reading it right now; others should pick something else.
+    /// "I am working on this."
     Wip,
 }
 
@@ -172,11 +159,6 @@ impl Status {
             Self::Info => "info",
             Self::Wip => "wip",
         }
-    }
-
-    /// Whether others should leave the item out of what they read next.
-    pub fn hides(self) -> bool {
-        matches!(self, Self::Skip | Self::Wip)
     }
 }
 
@@ -247,8 +229,6 @@ mod tests {
     #[test]
     fn statuses_and_tags() {
         assert_eq!("good".parse::<Status>().unwrap(), Status::Shortlist);
-        assert!(Status::Skip.hides() && Status::Wip.hides());
-        assert!(!Status::Info.hides() && !Status::Shortlist.hides());
         assert_eq!(normalize_tag(" AI:Banned ").unwrap(), "ai:banned");
         assert_eq!(normalize_tag("ÉCOLE:x").unwrap(), "école:x");
         assert_eq!(normalize_tag(&"é".repeat(48)).unwrap(), "é".repeat(48));

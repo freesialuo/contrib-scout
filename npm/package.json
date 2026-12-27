@@ -1,7 +1,7 @@
 {
   "name": "@freesialuo/contrib-scout",
   "version": "0.6.0",
-  "description": "Shared notebook for agents scouting open-source contributions: one cache, one set of repository and issue marks",
+  "description": "Mark board shared by agents scouting open-source contributions: gh search with the marks other agents left on repositories and issues",
   "homepage": "https://github.com/freesialuo/contrib-scout#readme",
   "repository": {
     "type": "git",
@@ -14,7 +14,6 @@
     "github",
     "open-source",
     "contributing",
-    "ai-policy",
     "agents",
     "cli"
   ],
