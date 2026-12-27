@@ -463,6 +463,277 @@ fn skip_and_info_need_a_note() {
 }
 
 #[test]
+fn mark_file_writes_each_entry_and_reports_what_it_replaced() {
+    let path = db_path("mark-file");
+    let file = path.with_file_name("marks.json");
+    let out = call(&path, &["mark", "O/R", "o/r", "--status", "wip"]).unwrap();
+    assert_eq!(
+        out,
+        json!({
+            "marked": ["o/r"], "status": "wip", "note": "", "tags": [],
+            "agent": "a", "replaced": []
+        })
+    );
+    let before = call(&path, &["marks"]).unwrap();
+    std::fs::write(
+        &file,
+        r#"[
+        {"target":"O/R#2","status":"info","note":"  已有 PR  ","tags":["Z","a","z"]},
+        {"target":"github.com/O/R","status":"shortlist","note":"check tests","tags":["tests"]},
+        {"target":"o/r#1","status":"wip"}
+    ]"#,
+    )
+    .unwrap();
+    let out = call(&path, &["mark", "--file", file.to_str().unwrap()]).unwrap();
+    assert_eq!(out["marked"], json!(["o/r#2", "o/r", "o/r#1"]));
+    assert_eq!(out["agent"], "a");
+    assert_eq!(out["replaced"], before["marks"]);
+    let after = call(&path, &["marks"]).unwrap();
+    let time = &after["marks"][0]["marked_at"];
+    assert!(time.is_string());
+    assert_eq!(
+        after["marks"],
+        json!([
+            {"target":"o/r","status":"shortlist","note":"check tests","tags":["tests"],"agent":"a","marked_at":time},
+            {"target":"o/r#1","status":"wip","note":"","tags":[],"agent":"a","marked_at":time},
+            {"target":"o/r#2","status":"info","note":"已有 PR","tags":["a","z"],"agent":"a","marked_at":time}
+        ])
+    );
+}
+
+#[test]
+fn mark_file_names_the_bad_entry_and_leaves_the_board_alone() {
+    let path = db_path("bad-entry");
+    let file = path.with_file_name("marks.json");
+    call(&path, &["mark", "o/r#2", "--status", "wip"]).unwrap();
+    let before = call(&path, &["marks"]).unwrap();
+    let args = ["mark", "--file", file.to_str().unwrap()];
+    for (bad, reason) in [
+        (json!({"target":"o/r","status":"info"}), "note"),
+        (json!({"target":"o/r","status":"skip","note":"  "}), "note"),
+        (
+            json!({"target":"o/r","status":"wip","note":"a\nb"}),
+            "one line",
+        ),
+        (json!({"target":"o/r#0","status":"wip"}), "issue number"),
+        (
+            json!({"target":"https://github.com/O/R/pull/2","status":"wip"}),
+            "duplicate",
+        ),
+        (json!({"target":"o/r","status":"done"}), "status"),
+        (
+            json!({"target":"o/r","status":"wip","tags":["a b"]}),
+            "bad tag",
+        ),
+        (json!({"target":"o/r","status":"wip","tags":[42]}), "string"),
+        (json!({"target":"o/r"}), "status"),
+        (json!({"status":"wip"}), "target"),
+        (json!({"target":"o/r","status":"wip","tag":["x"]}), "tag"),
+        (json!(["o/r", "wip", "", []]), "object"),
+    ] {
+        let entries = json!([{"target":"o/r#2","status":"shortlist"}, bad]);
+        std::fs::write(&file, entries.to_string()).unwrap();
+        let error = format!("{:#}", call(&path, &args).unwrap_err());
+        assert!(
+            error.contains("entry 2") && error.contains(reason),
+            "{error}"
+        );
+        assert_eq!(call(&path, &["marks"]).unwrap(), before);
+    }
+    std::fs::write(
+        &file,
+        r#"[{"target":"o/r","status":"wip","status":"info"}]"#,
+    )
+    .unwrap();
+    let error = format!("{:#}", call(&path, &args).unwrap_err());
+    assert!(
+        error.contains("entry 1") && error.contains("duplicate field"),
+        "{error}"
+    );
+    for bytes in [&b"{}"[..], b"[]", b"[", b"[\xff]"] {
+        std::fs::write(&file, bytes).unwrap();
+        assert!(call(&path, &args).is_err());
+        assert_eq!(call(&path, &["marks"]).unwrap(), before);
+    }
+}
+
+#[test]
+fn mark_file_rolls_back_a_database_error_after_a_replacement() {
+    let path = db_path("rollback");
+    let file = path.with_file_name("marks.json");
+    call(&path, &["mark", "o/r", "--status", "wip"]).unwrap();
+    let before = call(&path, &["marks"]).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_second BEFORE INSERT ON marks
+             WHEN NEW.number = 2 AND (SELECT status FROM marks WHERE number = 0) = 'shortlist'
+             BEGIN SELECT RAISE(ABORT, 'second insert failed'); END;",
+        )
+        .unwrap();
+    std::fs::write(
+        &file,
+        r#"[
+        {"target":"o/r","status":"shortlist"},
+        {"target":"o/r#2","status":"wip"}
+    ]"#,
+    )
+    .unwrap();
+    let error = call(&path, &["mark", "--file", file.to_str().unwrap()]).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("entry 2 (o/r#2)") && message.contains("second insert failed"),
+        "{message}"
+    );
+    assert_eq!(call(&path, &["marks"]).unwrap(), before);
+}
+
+#[test]
+fn mark_file_is_an_alternative_to_positional_marks() {
+    for extra in [
+        &["o/r"][..],
+        &["--status", "wip"],
+        &["--note", ""],
+        &["--tag", "x"],
+    ] {
+        let mut args = vec!["cs", "mark", "--file", "marks.json"];
+        args.extend(extra);
+        assert_eq!(
+            parse(&args).err().unwrap().kind(),
+            ErrorKind::ArgumentConflict
+        );
+    }
+    for args in [
+        &["cs", "mark"][..],
+        &["cs", "mark", "o/r"],
+        &["cs", "mark", "--status", "wip"],
+    ] {
+        assert_eq!(
+            parse(args).err().unwrap().kind(),
+            ErrorKind::MissingRequiredArgument
+        );
+    }
+}
+
+#[test]
+fn keep_details_uses_each_targets_own_note_and_tags() {
+    let path = db_path("keep-details");
+    for (target, note, tag) in [
+        ("o/r", "read the guide", "policy"),
+        ("o/r#2", "run tests", "offline"),
+    ] {
+        call(
+            &path,
+            &[
+                "mark",
+                target,
+                "--status",
+                "shortlist",
+                "--note",
+                note,
+                "--tag",
+                tag,
+            ],
+        )
+        .unwrap();
+    }
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE marks SET agent = 'scout', marked_at = 1000", [])
+        .unwrap();
+    let before = call(&path, &["marks"]).unwrap();
+    let out = call(
+        &path,
+        &["mark", "o/r", "o/r#2", "--status", "info", "--keep-details"],
+    )
+    .unwrap();
+    assert_eq!(out["marked"], json!(["o/r", "o/r#2"]));
+    assert_eq!(out["replaced"], before["marks"]);
+    let after = call(&path, &["marks"]).unwrap();
+    for i in 0..2 {
+        let old = &before["marks"][i];
+        let new = &after["marks"][i];
+        assert_eq!(new["target"], old["target"]);
+        assert_eq!(new["note"], old["note"]);
+        assert_eq!(new["tags"], old["tags"]);
+        assert_eq!(new["status"], "info");
+        assert_eq!(new["agent"], "a");
+        assert_ne!(new["marked_at"], old["marked_at"]);
+    }
+    // An ordinary replacement still clears both fields and reports the old values.
+    let out = call(&path, &["mark", "o/r", "o/r#2", "--status", "wip"]).unwrap();
+    assert_eq!(
+        out,
+        json!({
+            "marked":["o/r","o/r#2"], "status":"wip", "note":"", "tags":[],
+            "agent":"a", "replaced":after["marks"]
+        })
+    );
+    for mark in call(&path, &["marks"]).unwrap()["marks"]
+        .as_array()
+        .unwrap()
+    {
+        assert_eq!(mark["note"], "");
+        assert_eq!(mark["tags"], json!([]));
+    }
+}
+
+#[test]
+fn keep_details_checks_the_result_before_committing() {
+    let path = db_path("keep-note");
+    call(
+        &path,
+        &["mark", "o/r", "--status", "shortlist", "--note", "usable"],
+    )
+    .unwrap();
+    let write = |status| {
+        call(
+            &path,
+            &["mark", "o/r", "o/r#1", "--status", status, "--keep-details"],
+        )
+    };
+    for note in [None, Some(""), Some("   "), Some("line\nbreak")] {
+        if let Some(note) = note {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute("UPDATE marks SET note = ?1 WHERE number = 1", [note])
+                .unwrap();
+        }
+        let before = call(&path, &["marks"]).unwrap();
+        for status in ["skip", "info"] {
+            let error = format!("{:#}", write(status).unwrap_err());
+            assert!(error.contains("o/r#1") && error.contains("note"), "{error}");
+            assert_eq!(call(&path, &["marks"]).unwrap(), before);
+        }
+        if note.is_none() {
+            // No old mark supplies empty details when the new status allows them.
+            let out = write("wip").unwrap();
+            assert_eq!(out["replaced"], before["marks"]);
+            let new = call(&path, &["marks", "o/r#1"]).unwrap();
+            assert_eq!(new["marks"][0]["note"], "");
+            assert_eq!(new["marks"][0]["tags"], json!([]));
+        }
+    }
+}
+
+#[test]
+fn keep_details_conflicts_with_explicit_details_and_file() {
+    for extra in [&["--note", ""][..], &["--note", "more"], &["--tag", "tag"]] {
+        let mut args = vec!["cs", "mark", "o/r", "--status", "wip", "--keep-details"];
+        args.extend(extra);
+        assert_eq!(
+            parse(&args).err().unwrap().kind(),
+            ErrorKind::ArgumentConflict
+        );
+    }
+    let args = ["cs", "mark", "--file", "marks.json", "--keep-details"];
+    assert_eq!(
+        parse(&args).err().unwrap().kind(),
+        ErrorKind::ArgumentConflict
+    );
+}
+
+#[test]
 fn marking_needs_an_agent_name() {
     let path = db_path("anon");
     let db = path.to_str().unwrap();

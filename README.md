@@ -122,6 +122,21 @@ contrib-scout tags                            # tags in use, to reuse rather tha
 
 `mark`, `unmark`, `marks` and `tags` print a JSON object. An error prints `{"error": ...}` and exits 1, or 2 when the command line itself could not be read. `--agent` and `--db` (or `CONTRIB_SCOUT_AGENT` and `CONTRIB_SCOUT_DB`) go before the command.
 
+### Different marks in one command
+
+`contrib-scout mark owner/repo#12 owner/repo#14 --status wip --keep-details` changes the status, writer and time while keeping each target's own note and tags. An unmarked target starts with empty details. If any target lacks a usable note for `info` or `skip`, nothing is written. Use `--keep-details` without `--note`, `--tag` or `--file`. Without it, omitted details are cleared as usual.
+
+`contrib-scout mark --file marks.json` reads a nonempty UTF-8 JSON array. Give each target its own status, note and tags in the file. The whole batch has one writer (`--agent` or `CONTRIB_SCOUT_AGENT`) and one timestamp.
+
+```json
+[
+  {"target":"owner/repo#12","status":"info","note":"Covered by https://github.com/owner/repo/pull/18","tags":["issue:has-pr"]},
+  {"target":"owner/repo#14","status":"shortlist","note":"Test the empty list."}
+]
+```
+
+Each entry needs `target` and `status`. A one-line `note` is required for `info` and `skip`. Omitted notes and tags default to `""` and `[]`. Use `--file` on its own after `mark`. An invalid entry or a repeated target (even under a different spelling) fails the whole batch. Entries are numbered from 1. The answer lists the targets in `marked`, the writer in `agent` and the previous marks in `replaced`, in input order.
+
 ### Where the marks are
 
 By default, all marks are in one SQLite file:

@@ -5,6 +5,7 @@
 //! written by column name, its cache tables and its `user_version` are left
 //! alone, so those versions can go on using it.
 
+use crate::mark::Change;
 use crate::model::{Repo, Status, Target};
 use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::{params, Connection, ErrorCode, TransactionBehavior};
@@ -130,17 +131,12 @@ impl Store {
         Ok(Self { conn })
     }
 
-    /// Writes the mark on every target in one transaction, over whatever
-    /// mark is there, and returns the marks it replaced.
-    pub fn set_marks(
+    /// Writes all the marks in one transaction and returns the marks they replaced.
+    pub fn set_marks<'a>(
         &mut self,
-        targets: &[Target],
-        status: Status,
-        note: &str,
-        tags: &[String],
+        entries: impl IntoIterator<Item = (&'a Target, &'a Change)>,
         agent: &str,
     ) -> Result<Vec<Mark>> {
-        let tags = serde_json::to_string(tags)?;
         // The write lock is taken first, so a busy file is waited for
         // instead of failing halfway.
         let tx = self
@@ -149,8 +145,22 @@ impl Store {
         // Read once: every target of one write gets the same time.
         let now: i64 = tx.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
         let mut replaced = Vec::new();
-        for target in targets {
-            replaced.extend(mark_in(&tx, target)?);
+        for (i, (target, change)) in entries.into_iter().enumerate() {
+            let context = || format!("entry {} ({target})", i + 1);
+            let previous =
+                read_target(&tx, target, change.details.is_none()).with_context(context)?;
+            let (note, tags) = match &change.details {
+                Some(details) => (details.note.as_str(), details.tags.as_slice()),
+                None => {
+                    let (note, tags) = match &previous {
+                        Some(old) => (old.note.as_str(), old.tags.as_slice()),
+                        None => ("", &[][..]),
+                    };
+                    change.check_kept(note, tags).with_context(context)?;
+                    (note, tags)
+                }
+            };
+            let tags = serde_json::to_string(tags)?;
             let (repo, number) = columns(target);
             // REPLACE writes a new row. In a file 0.6 also uses, that clears
             // its `seen_at` column: 0.6 would date this mark by the copy the
@@ -159,8 +169,10 @@ impl Store {
                 &format!(
                     "INSERT OR REPLACE INTO marks ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
                 ),
-                params![repo, number, status.as_str(), note, tags, agent, now],
-            )?;
+                params![repo, number, change.status.as_str(), note, tags, agent, now],
+            )
+            .with_context(context)?;
+            replaced.extend(previous);
         }
         tx.commit()?;
         Ok(replaced)
@@ -215,11 +227,16 @@ impl Store {
 }
 
 fn mark_in(conn: &Connection, target: &Target) -> Result<Option<Mark>> {
+    read_target(conn, target, false)
+}
+
+fn read_target(conn: &Connection, target: &Target, keep_details: bool) -> Result<Option<Mark>> {
     let (repo, number) = columns(target);
-    Ok(query_marks(
+    Ok(read_marks(
         conn,
         &format!("SELECT {READ} FROM marks WHERE repo = ?1 AND number = ?2"),
         params![repo, number],
+        keep_details,
     )?
     .pop())
 }
@@ -232,6 +249,15 @@ thread_local! {
 }
 
 fn query_marks(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Vec<Mark>> {
+    read_marks(conn, sql, args, false)
+}
+
+fn read_marks(
+    conn: &Connection,
+    sql: &str,
+    args: impl rusqlite::Params,
+    keep_details: bool,
+) -> Result<Vec<Mark>> {
     let mut statement = conn.prepare(sql)?;
     let rows = statement.query_map(args, |row| {
         Ok((
@@ -255,7 +281,12 @@ fn query_marks(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Res
             },
             status: status.parse()?,
             note,
-            tags: serde_json::from_str(&tags).unwrap_or_default(),
+            // A read can show [] for bad JSON. Saving that fallback would lose the original.
+            tags: match serde_json::from_str(&tags) {
+                Ok(tags) => tags,
+                Err(error) if keep_details => bail!("cannot keep invalid tags: {error}"),
+                Err(_) => Vec::new(),
+            },
             agent,
             marked_at,
         });
@@ -331,8 +362,9 @@ mod tests {
         let repo: Target = "A/B".parse().unwrap();
         let issue: Target = "a/b#7".parse().unwrap();
         let both = [repo.clone(), issue.clone()];
+        let wip = Change::new(Status::Wip, "", &["ai:banned".into()]).unwrap();
         let first = store
-            .set_marks(&both, Status::Wip, "", &["ai:banned".into()], "x")
+            .set_marks(both.iter().map(|t| (t, &wip)), "x")
             .unwrap();
         assert!(first.is_empty());
         let mark = store.mark(&repo).unwrap().unwrap();
@@ -344,9 +376,8 @@ mod tests {
         // Anyone writes over any mark, a `wip` and their own included.
         for (agent, status) in [("y", Status::Skip), ("y", Status::Wip), ("z", Status::Info)] {
             let before = store.mark(&issue).unwrap().unwrap();
-            let replaced = store
-                .set_marks(std::slice::from_ref(&issue), status, "note", &[], agent)
-                .unwrap();
+            let change = Change::new(status, "note", &[]).unwrap();
+            let replaced = store.set_marks([(&issue, &change)], agent).unwrap();
             assert_eq!(replaced, [before]);
             let now = store.mark(&issue).unwrap().unwrap();
             assert_eq!((now.status, now.agent.as_str()), (status, agent));
@@ -370,8 +401,9 @@ mod tests {
             .iter()
             .map(|t| t.parse().unwrap())
             .collect();
+        let change = Change::new(Status::Shortlist, "", &[]).unwrap();
         store
-            .set_marks(&targets, Status::Shortlist, "", &[], "x")
+            .set_marks(targets.iter().map(|t| (t, &change)), "x")
             .unwrap();
         store
             .conn
@@ -443,9 +475,8 @@ mod tests {
         // The time it was given, to the second.
         assert_eq!(mark.marked_at, "2026-01-02T03:04:05Z");
         assert_eq!(store.marks(None).unwrap().len(), 2);
-        let replaced = store
-            .set_marks(std::slice::from_ref(&issue), Status::Wip, "", &[], "b")
-            .unwrap();
+        let change = Change::new(Status::Wip, "", &[]).unwrap();
+        let replaced = store.set_marks([(&issue, &change)], "b").unwrap();
         assert_eq!(replaced, [mark]);
         store.unmark(&["o/r".parse().unwrap()]).unwrap();
         // Nothing but the marks changed.
@@ -472,6 +503,67 @@ mod tests {
     }
 
     #[test]
+    fn keeping_details_preserves_distinct_tags_from_older_files() {
+        let mut store = Store::open(&older_file("keep-old")).unwrap();
+        let issue: Target = "o/r#4".parse().unwrap();
+        // 0.4 lowercased ASCII only. Both tags could occur on the same mark.
+        store
+            .conn
+            .execute(
+                "UPDATE marks SET tags = ?1 WHERE number = 4",
+                [r#"["École:x","école:x"]"#],
+            )
+            .unwrap();
+        let before = store.mark(&issue).unwrap().unwrap();
+        let keep = Change {
+            status: Status::Info,
+            details: None,
+        };
+        let replaced = store.set_marks([(&issue, &keep)], "worker").unwrap();
+        assert_eq!(replaced, std::slice::from_ref(&before));
+        let after = store.mark(&issue).unwrap().unwrap();
+        assert_eq!(after.tags, ["École:x", "école:x"]);
+        assert_eq!(after.note, before.note);
+        assert_eq!(after.status, Status::Info);
+        assert_eq!(user_version(&store.conn), 10);
+    }
+
+    #[test]
+    fn keeping_details_never_replaces_unreadable_tags_with_an_empty_list() {
+        let mut store = Store::open(&older_file("invalid-tags")).unwrap();
+        let issue: Target = "o/r#4".parse().unwrap();
+        let keep = Change {
+            status: Status::Wip,
+            details: None,
+        };
+        for tags in [r#"["bad tag"]"#, "broken JSON"] {
+            store
+                .conn
+                .execute("UPDATE marks SET tags = ?1 WHERE number = 4", [tags])
+                .unwrap();
+            let error = store.set_marks([(&issue, &keep)], "worker").unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("o/r#4") && message.contains("tag"),
+                "{message}"
+            );
+            let row: (String, String) = store
+                .conn
+                .query_row(
+                    "SELECT status, tags FROM marks WHERE number = 4",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(row, ("skip".into(), tags.into()));
+        }
+        // Ordinary reads and replacements still tolerate the malformed tag list.
+        assert!(store.mark(&issue).unwrap().unwrap().tags.is_empty());
+        let replace = Change::new(Status::Wip, "", &[]).unwrap();
+        assert!(store.set_marks([(&issue, &replace)], "worker").is_ok());
+    }
+
+    #[test]
     fn a_mark_is_dated_now_in_seconds() {
         let mut store = temp_store("now");
         let targets: Vec<Target> = ["a/b", "a/b#7"]
@@ -482,8 +574,9 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64;
+        let change = Change::new(Status::Wip, "", &[]).unwrap();
         store
-            .set_marks(&targets, Status::Wip, "", &[], "x")
+            .set_marks(targets.iter().map(|t| (t, &change)), "x")
             .unwrap();
         let mut statement = store.conn.prepare("SELECT marked_at FROM marks").unwrap();
         let written: Vec<i64> = statement
