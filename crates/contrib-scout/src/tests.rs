@@ -7,6 +7,7 @@ use std::cell::{Cell, RefCell};
 struct FakeApi {
     rest: RefCell<Vec<Value>>,
     graphql: RefCell<Vec<Value>>,
+    queries: RefCell<Vec<String>>,
     calls: Cell<usize>,
 }
 
@@ -15,7 +16,8 @@ impl gh::Api for FakeApi {
         self.calls.set(self.calls.get() + 1);
         Ok(self.rest.borrow_mut().remove(0))
     }
-    fn graphql(&self, _query: &str, _vars: &Value) -> Result<(Value, Vec<gh::GraphqlError>)> {
+    fn graphql(&self, query: &str, _vars: &Value) -> Result<(Value, Vec<gh::GraphqlError>)> {
+        self.queries.borrow_mut().push(query.to_owned());
         self.calls.set(self.calls.get() + 1);
         gh::split_graphql(self.graphql.borrow_mut().remove(0))
     }
@@ -378,13 +380,162 @@ fn new_tags_get_hints_but_are_written() {
 fn readme_listing() -> Value {
     json!({
         "data": {
-            "repository": {"nameWithOwner": "o/r", "isArchived": false,
+            "listing": {"nameWithOwner": "o/r", "isArchived": false,
                 "root": {"entries": [{"name": "README.md", "type": "blob"}, {"name": "CONTRIBUTING.md", "type": "blob"}]},
-                "github": null, "docs": null},
+                "github": null, "templates": null, "docs": null},
             "org": null
         },
         "errors": [{"type": "NOT_FOUND", "path": ["org"], "message": "no .github"}]
     })
+}
+
+#[test]
+fn issue_commands_prime_policy_only_with_a_complete_listing() {
+    for (command, error) in [
+        ("issue", None),
+        ("issues", None),
+        ("issue", Some("listing")),
+        ("issues", Some("org")),
+    ] {
+        let mut store = store(&format!("policy-{command}-{}", error.unwrap_or("ok")));
+        let api = FakeApi::default();
+        let repo = "o/r".parse().unwrap();
+        let mut first = readme_listing();
+        if let Some(field) = error {
+            first["errors"] =
+                json!([{"type": "INTERNAL", "path": [field, "root"], "message": "timeout"}]);
+        }
+        let mut node = issue_node(1, "2020-01-01T00:00:00Z");
+        let app = App {
+            store: &mut store,
+            api: &api,
+            refresh: false,
+        };
+        if command == "issue" {
+            node["__typename"] = json!("Issue");
+            first["data"]["repository"] =
+                json!({"nameWithOwner": "o/r", "issueOrPullRequest": node});
+            api.graphql.borrow_mut().push(first);
+            let out = app.issue(&"o/r#1".parse().unwrap()).unwrap();
+            assert_eq!(out["issue"]["number"], 1);
+        } else {
+            first["data"]["repository"] =
+                issues_page(vec![node], Some("c1"))["data"]["repository"].take();
+            api.graphql.borrow_mut().extend([
+                first,
+                issues_page(vec![issue_node(2, "2020-01-01T00:00:00Z")], None),
+                counts_page(&[1, 2]),
+            ]);
+            let out = app.issues(&repo, 100).unwrap();
+            assert_eq!(out["listed"], 2);
+            assert!(!api.queries.borrow()[1].contains("listing:"));
+            assert!(!api.queries.borrow()[1].contains("org:"));
+        }
+        assert!(api.queries.borrow()[0].contains("listing:"));
+        assert!(api.queries.borrow()[0].contains("org:"));
+        let calls = if command == "issue" { 1 } else { 3 };
+        assert_eq!(api.calls.get(), calls);
+        if error.is_some() {
+            api.graphql.borrow_mut().push(readme_listing());
+        }
+        api.graphql
+            .borrow_mut()
+            .push(json!({"data": {"f0": blob("No AI PRs."), "f1": blob("# R")}}));
+        let out = App {
+            store: &mut store,
+            api: &api,
+            refresh: false,
+        }
+        .policy(&repo, &[], &[], false)
+        .unwrap();
+        assert_eq!(out["files"][0]["text"], "No AI PRs.");
+        assert_eq!(out["files"][1]["text"], "# R");
+        assert_eq!(api.calls.get(), calls + if error.is_some() { 2 } else { 1 });
+    }
+}
+
+#[test]
+fn an_empty_listing_is_usable_before_the_rest_of_the_pages_arrive() {
+    let mut store = store("empty-policy");
+    let api = FakeApi::default();
+    let mut first = issues_page(vec![issue_node(1, "2020-01-01T00:00:00Z")], Some("c1"));
+    first["data"]["listing"] = json!({"nameWithOwner": "o/r", "root": {"entries": []},
+        "github": null, "templates": null, "docs": null});
+    first["data"]["org"] = Value::Null;
+    api.graphql
+        .borrow_mut()
+        .extend([first, json!({"errors": [{"message": "page two failed"}]})]);
+    let repo = "o/r".parse().unwrap();
+    let error = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .issues(&repo, 20)
+    .unwrap_err();
+    assert!(error.to_string().contains("page two failed"));
+    let out = App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .policy(&repo, &[], &[], false)
+    .unwrap();
+    assert_eq!(api.calls.get(), 2);
+    assert_eq!(out["files"], json!([]));
+    assert_eq!(out["meta"]["cached"], true);
+}
+
+#[test]
+fn policy_preserves_listing_age_until_refresh() {
+    let path = db_path("policy-age");
+    let mut store = Store::open(&path).unwrap();
+    let api = FakeApi::default();
+    let files = json!({"data": {"f0": blob("No AI PRs."), "f1": blob("# R")}});
+    let mut issue = readme_listing();
+    issue["data"]["repository"] = json!({"nameWithOwner": "o/r", "issueOrPullRequest": issue_node(1, "2020-01-01T00:00:00Z")});
+    api.graphql
+        .borrow_mut()
+        .extend([issue, files.clone(), readme_listing(), files]);
+    App {
+        store: &mut store,
+        api: &api,
+        refresh: false,
+    }
+    .issue(&"o/r#1".parse().unwrap())
+    .unwrap();
+    let older = Utc::now().timestamp_millis() - 3_600_000;
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "UPDATE cache SET fetched_at = ?1 WHERE key = 'policy-listing:o/r'",
+            [older],
+        )
+        .unwrap();
+    let repo = "o/r".parse().unwrap();
+    let mut policy = |refresh| {
+        App {
+            store: &mut store,
+            api: &api,
+            refresh,
+        }
+        .policy(&repo, &[], &[], false)
+        .unwrap()
+    };
+    let first = policy(false);
+    assert_eq!(first["meta"]["cached"], false);
+    assert_eq!(
+        first["meta"]["fetched_at"],
+        json!(DateTime::<Utc>::from_timestamp_millis(older).unwrap())
+    );
+    let cached = policy(false);
+    assert_eq!(cached["meta"]["cached"], true);
+    assert_eq!(cached["meta"]["fetched_at"], first["meta"]["fetched_at"]);
+    assert_eq!(api.calls.get(), 2);
+    let fresh = policy(true);
+    assert_eq!(fresh["files"], first["files"]);
+    assert_ne!(fresh["meta"]["fetched_at"], first["meta"]["fetched_at"]);
+    assert_eq!(api.calls.get(), 4);
 }
 
 #[test]
@@ -398,7 +549,6 @@ fn failed_policy_read_is_an_error_and_not_cached() {
             "data": {"f0": {"object": {"text": "No AI PRs.", "byteSize": 10, "isBinary": false}}, "f1": null},
             "errors": [{"type": "INTERNAL", "path": ["f1"], "message": "timeout"}]
         }),
-        readme_listing(),
         json!({"data": {
             "f0": {"object": {"text": "No AI PRs.", "byteSize": 10, "isBinary": false}},
             "f1": {"object": {"text": "# R", "byteSize": 3, "isBinary": false}},
@@ -412,7 +562,7 @@ fn failed_policy_read_is_an_error_and_not_cached() {
     .policy(&"o/r".parse().unwrap(), &[], &[], false)
     .unwrap_err();
     assert!(error.to_string().contains("timeout"), "{error}");
-    // Nothing was cached: the next call asks GitHub again and gets the file.
+    // The listing succeeded, so only the files need another request.
     let out = App {
         store: &mut store,
         api: &api,
@@ -420,7 +570,7 @@ fn failed_policy_read_is_an_error_and_not_cached() {
     }
     .policy(&"o/r".parse().unwrap(), &[], &[], false)
     .unwrap();
-    assert_eq!(api.calls.get(), 4);
+    assert_eq!(api.calls.get(), 3);
     assert_eq!(out["files"][0]["text"], "No AI PRs.");
 }
 
@@ -429,7 +579,7 @@ fn listing_errors_other_than_a_missing_org_repo_fail() {
     let mut store = store("policy-list-error");
     let api = FakeApi::default();
     api.graphql.borrow_mut().push(json!({
-        "data": {"repository": {"nameWithOwner": "o/r", "isArchived": false, "root": null, "github": null, "docs": null}, "org": null},
+        "data": {"listing": {"nameWithOwner": "o/r", "isArchived": false, "root": null, "github": null, "templates": null, "docs": null}, "org": null},
         "errors": [{"type": "RATE_LIMITED", "path": ["org"], "message": "slow down"}]
     }));
     let error = App {
@@ -1510,7 +1660,7 @@ fn policy_searches_and_shows_cached_files_without_a_request() {
         .unwrap();
     let api = FakeApi::default();
     let mut listing = readme_listing();
-    listing["data"]["repository"]["hasPullRequestsEnabled"] = json!(false);
+    listing["data"]["listing"]["hasPullRequestsEnabled"] = json!(false);
     let guide = format!(
         "No AI PRs.\n{}Add a changelog entry.\n",
         "Build it.\n".repeat(500)

@@ -6,7 +6,7 @@ pub(crate) mod history;
 pub(crate) mod opinions;
 pub(crate) mod policy;
 
-use crate::gh::Api;
+use crate::gh::{Api, GraphqlError};
 use crate::model::Repo;
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
@@ -275,12 +275,25 @@ fn partial(errors: &[crate::gh::GraphqlError], what: &str) -> Result<()> {
     Ok(())
 }
 
-/// Up to [`MAX_ISSUES`] open issues, most recently updated first; `capped`
-/// when the repository has more.
-pub fn list_issues(api: &dyn Api, repo: &Repo) -> Result<Value> {
-    let query = format!(
-        "query($owner: String!, $name: String!, $after: String) {{
-          repository(owner: $owner, name: $name) {{
+/// An optional listing must never turn a successful issue read into an
+/// error. Leave all other errors to the usual issue checks.
+fn take_listing(
+    repo: &Repo,
+    data: &Value,
+    errors: &mut Vec<GraphqlError>,
+    save: impl FnOnce(Value),
+) {
+    if let Ok(listing) = policy::listing(repo, data, errors) {
+        save(listing);
+    }
+    errors.retain(|e| !matches!(e.field.as_deref(), Some("listing" | "org")));
+}
+
+/// Up to [`MAX_ISSUES`] open issues, most recently updated first. Save the
+/// listing as soon as the first page arrives, before paging through the rest.
+pub fn list_issues(api: &dyn Api, repo: &Repo, save: impl Fn(Value)) -> Result<Value> {
+    let fields = format!(
+        "repository(owner: $owner, name: $name) {{
             nameWithOwner isArchived hasIssuesEnabled
             issues(states: OPEN, first: 100, after: $after, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
               totalCount
@@ -291,8 +304,7 @@ pub fn list_issues(api: &dyn Api, repo: &Repo) -> Result<Value> {
                 bodyText
               }}
             }}
-          }}
-        }}",
+          }}",
         fields = issue_fields()
     );
     let mut issues = Vec::new();
@@ -301,8 +313,19 @@ pub fn list_issues(api: &dyn Api, repo: &Repo) -> Result<Value> {
     let mut after = Value::Null;
     let mut head = None; // the repository as the first page saw it
     loop {
+        let extra = if after.is_null() {
+            policy::listing_fields(repo)
+        } else {
+            String::new()
+        };
+        let query = format!(
+            "query($owner: String!, $name: String!, $after: String) {{ {fields} {extra} }}"
+        );
         let variables = json!({ "owner": repo.owner, "name": repo.name, "after": after });
-        let (data, errors) = api.graphql(&query, &variables)?;
+        let (data, mut errors) = api.graphql(&query, &variables)?;
+        if after.is_null() {
+            take_listing(repo, &data, &mut errors, &save);
+        }
         not_found(&data, &errors, repo)?;
         partial(&errors, &repo.to_string())?;
         let repository = &data["repository"];
@@ -467,7 +490,7 @@ fn pr_references(issue: &Value, out: &mut Value) {
 }
 
 /// One issue with its body, the last 100 comments and PR references by state.
-pub fn issue(api: &dyn Api, repo: &Repo, number: u64) -> Result<Value> {
+pub fn issue(api: &dyn Api, repo: &Repo, number: u64, save: impl FnOnce(Value)) -> Result<Value> {
     let query = format!(
         "query($owner: String!, $name: String!, $number: Int!) {{
           repository(owner: $owner, name: $name) {{
@@ -492,11 +515,14 @@ pub fn issue(api: &dyn Api, repo: &Repo, number: u64) -> Result<Value> {
               ... on PullRequest {{ number title url state }}
             }}
           }}
+          {listing}
         }}",
+        listing = policy::listing_fields(repo),
         fields = issue_fields()
     );
     let variables = json!({ "owner": repo.owner, "name": repo.name, "number": number });
-    let (data, errors) = api.graphql(&query, &variables)?;
+    let (data, mut errors) = api.graphql(&query, &variables)?;
+    take_listing(repo, &data, &mut errors, save);
     not_found(&data, &errors, repo)?;
     let issue = &data["repository"]["issueOrPullRequest"];
     // A missing number is a null issue with a NOT_FOUND error; any other
@@ -605,6 +631,14 @@ mod issue_tests {
     use crate::gh::{split_graphql, GraphqlError};
     use anyhow::anyhow;
     use std::cell::RefCell;
+
+    fn issue(api: &dyn Api, repo: &Repo, number: u64) -> Result<Value> {
+        super::issue(api, repo, number, |_| {})
+    }
+
+    fn list_issues(api: &dyn Api, repo: &Repo) -> Result<Value> {
+        super::list_issues(api, repo, |_| {})
+    }
 
     /// GitHub as canned answers, one per call in order: a REST body, or a
     /// GraphQL body split as `gh` would; `Err` fails the call itself.

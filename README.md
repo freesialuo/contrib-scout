@@ -78,6 +78,8 @@ In `issue` details, `linked_prs` holds GitHub's open closing links. Other open P
 
 Check `complete`, `truncated` and any `unavailable` fields before relying on coverage. Supplemental reads have separate caches (PR history 10 minutes, counts and activity 30 minutes). A cached base result can still need a supplemental request. Missing evidence never changes marks, grouping or order.
 
+`issue` and the first page of `issues` also fetch the names of contribution documents. With that listing cached, `policy` usually needs just one more request for the files. Without it, `policy` lists the directories first. Both parts are cached for 24 hours, and `--refresh` reads both again.
+
 Files are read at HEAD. A file that fits 3,000 characters is shown whole in the summary; of a longer one, `shown` and `matches` say how many matching lines are in the answer. `--path` takes a path as printed, including `owner/.github:FILE`, or any other path in the repository.
 
 ## Upgrading from 0.5

@@ -80,7 +80,7 @@ issue 列表里的 `last_human_comment` / `maintainer_replied` 忽略 bot 评论
 | 命令 | 请求 |
 |---|---|
 | `search repos|issues <query>` | 1 次 REST 搜索，最多 100 条（缓存 6h）；GitHub 只返回部分结果时带 `incomplete` |
-| `policy owner/repo [--grep 正则] [--path f] [--text]` | 2 次 GraphQL；之后的 `--grep` 和已缓存文件的 `--path` 为 0 次，其他 `--path` 每个 1 次（缓存 24h）。做法见下文 |
+| `policy owner/repo [--grep 正则] [--path f] [--text]` | 有目录缓存时 1 次 GraphQL，否则 2 次。之后的 `--grep` 和已缓存文件的 `--path` 为 0 次，其他 `--path` 每个 1 次（缓存 24h） |
 | `maintainers owner/repo` | 1 次 GraphQL，近期 PR、审查和 CODEOWNERS（缓存 30min） |
 | `issues owner/repo [--limit n]` | 计数额外 0–4 次 GraphQL。基础列表每 100 个开放 issue 1 次 GraphQL，最多 1000 个（缓存 30min）；带关联 PR、指派人、标签、正文摘要、作者身份；默认完整输出 20 个未标记的。超过 1000 个时 `capped: true`，保留最近更新的；`issues_enabled: false` 表示仓库关闭了 issue |
 | `issue owner/repo#n` | 历史证据额外 0–5 次 GraphQL。基础详情 1 次 GraphQL，正文、最近 100 条评论、关联 PR、开放提及、历史 PR 和弱交叉引用（缓存 10min） |
@@ -91,7 +91,7 @@ issue 列表里的 `last_human_comment` / `maintainer_replied` 忽略 bot 评论
 早先的版本会解析 Markdown、reStructuredText、AsciiDoc、Org 和 HTML，从中找小节、标题和链接。仓库的写法无法穷举，每修好一种格式就又冒出几种，所以改成和格式无关的做法：
 
 1. **按文件名找文件。** 只看真人贡献者会去的地方：根目录、`.github/`、`.github/PULL_REQUEST_TEMPLATE/`、`docs/`，以及 `owner/.github` 里的同样位置。一次 GraphQL 列出文件名（GraphQL 不能按名字过滤，所以由本地的一张名字表来挑），再用一次取回内容。只读三类，按这个顺序最多 12 个：贡献指南和 PR 模板；AI 政策和 agent 文件；README（不含翻译版，也不含 `owner/.github` 自己的）。根目录和 `.github/` 里的其他文档只在 `not_read` 列出路径，名字对得上的子目录也列在那里，以 `/` 结尾。`docs/` 里的其他文件不列，要看就用 `--path docs/`。
-2. **缓存原文。** 一个仓库的文件存成一行，每个文件最多 100,000 字符。摘要在回答时才生成，所以换关键词不用重新请求。
+2. **复用目录，缓存原文。** `issue` 和 `issues` 的第一页顺带取目录和仓库信息，单独缓存 24 小时（`policy-listing:owner/repo`）。没有 `owner/.github` 很常见。目录查询遇到其他错误时只放弃这份目录，照常返回 issue。`policy` 复用目录，只需再取文件内容。`--refresh` 重新取两者。结果按较早的目录时间计算有效期并显示 `meta.fetched_at`。一个仓库的文件存成一行，每个文件最多 100,000 字符。摘要在回答时才生成，所以换关键词不用重新请求。
 3. **返回命中的原文。** 每个文件的预算是 3,000 字符：装得下就给全文，装不下就给命中的行和前后各两行，带行号。先放和 AI 有关的行，再放和贡献有关的行。过长的行只截取命中处附近，用 `…` 标出。
 4. **说明没给什么。** 每个文件都有总行数、命中行数和已显示的命中行数，没有命中也照样列出。用到的关键词在 `patterns` 里。GitHub 没有返回文本的文件标 `unreadable`，内容不全的标 `truncated`。
 
