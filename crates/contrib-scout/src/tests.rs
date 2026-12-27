@@ -1176,7 +1176,7 @@ fn policy_urls_keep_their_refs_separate_in_the_cache() {
         .policy(&repo, &[input.to_owned()], text)
         .unwrap()
     };
-    for git_ref in ["v1.2.3", "release/1.0", "main"] {
+    for git_ref in ["v1.2.3", "main"] {
         api.graphql
             .borrow_mut()
             .extend([listing.clone(), file.clone()]);
@@ -1200,62 +1200,37 @@ fn policy_urls_keep_their_refs_separate_in_the_cache() {
 }
 
 #[test]
-fn a_url_to_a_nested_file_is_not_answered_with_its_root_namesake() {
+fn a_pasted_url_is_stored_without_its_query_and_anchor() {
+    let path = db_path("url-query");
+    let mut store = Store::open(&path).unwrap();
     let api = FakeApi::default();
-    let repo = "o/r".parse().unwrap();
-    let mut listing = readme_listing();
-    listing["data"]["repository"]["defaultBranchRef"] = json!({"name":"main"});
-    listing["data"]["repository"]["root"]["entries"] = json!([
-        {"name": "AGENTS.md", "type": "blob"},
-        {"name": "crates", "type": "tree"},
+    api.graphql.borrow_mut().extend([
+        readme_listing(),
+        json!({"data": {"f0": {"object": {"text": "x", "byteSize": 1, "isBinary": false}}}}),
     ]);
-    let blob = |text: &str| json!({"object":{"text":text, "byteSize":4, "isBinary":false}});
-    let url = "https://github.com/o/r/blob/v1.2.3/crates/foo/AGENTS.md";
-    // f0 is the listed root file, f1 the nested path, f2 its folder.
-    let folder = json!({"object":{"entries":[{"name":"AGENTS.md","type":"blob","mode":33188}]}});
-    for (name, nested, path, text, git_ref) in [
-        (
-            "nested-there",
-            blob("FOO"),
-            "crates/foo/AGENTS.md",
-            "FOO",
-            "v1.2.3",
-        ),
-        (
-            "nested-missing",
-            json!({"object":null}),
-            "AGENTS.md",
-            "ROOT",
-            "v1.2.3/crates/foo",
-        ),
-        // The same text as the root file: still the nested file, in full.
-        (
-            "nested-same",
-            blob("ROOT"),
-            "crates/foo/AGENTS.md",
-            "ROOT",
-            "v1.2.3",
-        ),
-    ] {
-        let mut store = store(name);
-        api.graphql.borrow_mut().extend([
-            listing.clone(),
-            json!({"data":{"f0":blob("ROOT"), "f1":nested, "f2":folder.clone()}}),
-        ]);
+    let repo: Repo = "o/r".parse().unwrap();
+    let url = "https://github.com/o/r/blob/v1/CONTRIBUTING.md";
+    for tail in ["?token=SECRET#L10", "#L20", "?plain=1", ""] {
         let answer = App {
             store: &mut store,
             api: &api,
             refresh: false,
         }
-        .policy(&repo, &[url.to_owned()], false)
+        .policy(&repo, &[format!("{url}{tail}")], false)
         .unwrap();
-        let files = answer["files"].as_array().unwrap();
-        assert_eq!(files.len(), 1, "{answer}");
-        assert_eq!(files[0]["path"], path);
-        assert_eq!(files[0]["text"], text);
-        assert_eq!(files[0]["from_url"], url);
-        assert_eq!(files[0]["ref_ignored"], git_ref);
+        assert_eq!(answer["files"][0]["from_url"], url, "{tail}");
     }
+    // One listing and one read: every spelling shares the cached answer.
+    assert_eq!(api.calls.get(), 2);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let leaks: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM cache WHERE key || value LIKE '%SECRET%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(leaks, 0);
 }
 
 #[test]
