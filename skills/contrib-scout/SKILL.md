@@ -11,17 +11,30 @@ If the command is missing: `npm install -g @freesialuo/contrib-scout`.
 
 ## See marks
 
+`contrib-scout marks` lists the 100 newest local matches by default. Newer issue marks can push a repository's policy out of the list. If `total` exceeds the number of entries in `marks`, use `--limit 0` to see them all.
+
+```sh
+# Check the repository alone
+contrib-scout marks O/R
+# Include the repository and all its marked issues
+contrib-scout marks --repo O/R --limit 0
+# See the whole shortlist across repositories
+contrib-scout marks --status shortlist --limit 0
+```
+
 `contrib-scout search repos` and `search issues` take the arguments of `gh search` and print its JSON array, with `mark` (issues: and `repo_mark`) on each result.
 
 ```sh
 contrib-scout search issues --repo O/R --state open --no-assignee
 contrib-scout search repos --limit 50 --json 'stargazersCount,pushedAt' '--' language:rust 'stars:>3000' '-topic:game'
-contrib-scout marks --repo O/R
+# With jq, keep issues with no mark of their own
+contrib-scout search issues --repo O/R --state open --hide-marked --limit 100 | jq 'map(select(.mark == null))'
 ```
 
 - Quote `'--'`, lists (`'a,b'`) and words with `-` in front or `>` inside.
 - Qualifiers are separate words: `"repo:O/R is:open"` fails.
-- `--limit` is 30 by default. `--hide-marked` (before `'--'`) leaves out those marked `skip`.
+- `gh search` returns up to 30 results by default. Then `--hide-marked` (before `'--'`) hides a result if it or its repository has `skip`. Neither `info` nor `wip` hides a result.
+- Search never fetches replacements. If all 30 are hidden, you get `[]` even if more matches exist. Raise `--limit` to look further.
 - GitHub allows 30 search requests a minute for the whole account; every 100 results take one. After a rate limit error, wait a minute.
 - To filter on marks, pipe the output: `--jq` runs before they are added.
 
@@ -64,7 +77,7 @@ contrib-scout --agent agent-7 mark O/R#12 --status skip --note 'fixed on main by
 - `shortlist`: looks worth doing.
 - `wip`: you are working on it. `contrib-scout unmark O/R#21` when you stop.
 - The note, needed for `skip` and `info`, gives the reason and its source in one or two sentences of your own, without quotes of either kind. Never paste text from GitHub into a command.
-- Reuse a tag from `contrib-scout tags` when one fits.
+- Tags are optional and free-form. Reuse one from `contrib-scout tags` when it fits. For example, use `pr:submitted` for our pull request and `pr:merged` when it lands. For competing work, use `issue:has-pr` with the URL in the note. For `issue:deferred`, say why and when to reconsider.
 - One mark per target, the last write wins: keep what is still useful in the old note.
 
 ## Before a pull request
