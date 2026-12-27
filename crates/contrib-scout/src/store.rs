@@ -6,8 +6,8 @@
 //! alone, so those versions can go on using it.
 
 use crate::model::{Repo, Status, Target};
-use anyhow::{bail, Context, Result};
-use rusqlite::{params, Connection, TransactionBehavior};
+use anyhow::{anyhow, bail, Context, Result};
+use rusqlite::{params, Connection, ErrorCode, TransactionBehavior};
 use serde::Serialize;
 use std::path::Path;
 use std::time::Duration;
@@ -53,21 +53,47 @@ pub struct Mark {
     pub marked_at: String,
 }
 
+// The CLI prints the whole error chain. rusqlite's source repeats the SQLite
+// message, and a failed connection can already include the path.
+fn database_error(path: &Path, operation: &str, error: rusqlite::Error) -> anyhow::Error {
+    let path = path.to_string_lossy();
+    let (code, message) = match error {
+        rusqlite::Error::SqliteFailure(code, message) => (code, message),
+        rusqlite::Error::SqlInputError { error, msg, .. } => (error, Some(msg)),
+        rusqlite::Error::InvalidPath(_) => return anyhow!("{operation} {path}: invalid path"),
+        other => return anyhow!("{operation} {path}: {other}"),
+    };
+    let number = code.extended_code.get();
+    let mut detail = message
+        .as_deref()
+        .filter(|text| !text.is_empty() && *text != path)
+        .unwrap_or_else(|| rusqlite::ffi::code_to_str(number));
+    let hint = if code.code == ErrorCode::CannotOpen {
+        detail = detail.strip_suffix(&format!(": {path}")).unwrap_or(detail);
+        ". Check access to the file and its parent directory. If the path is unexpected, check --db or CONTRIB_SCOUT_DB."
+    } else {
+        ""
+    };
+    anyhow!("{operation} {path}: SQLite error {number}: {detail}{hint}")
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
+                .with_context(|| format!("creating the parent directory for {}", path.display()))?;
         }
-        let mut conn =
-            Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-        conn.busy_timeout(Duration::from_secs(30))?;
-        let has_table = |conn: &Connection, name: &str| -> rusqlite::Result<bool> {
+        let failed = |operation: &'static str| move |error| database_error(path, operation, error);
+        let mut conn = Connection::open(path).map_err(failed("opening"))?;
+        conn.busy_timeout(Duration::from_secs(30))
+            .map_err(failed("setting the busy timeout for"))?;
+        let has_table = |conn: &Connection, name: &str| {
             conn.query_row(
                 "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
                 [name],
                 |row| row.get(0),
             )
+            .map_err(|error| database_error(path, &format!("checking for table {name} in"), error))
         };
         // Checked before anything is written, so an old file stays as it was.
         if has_table(&conn, OLD_LAYOUT_TABLE)? {
@@ -76,7 +102,9 @@ impl Store {
                 path.display()
             );
         }
-        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(failed("reading the schema version of"))?;
         if version > SCHEMA_VERSION {
             bail!(
                 "{} was written by a newer contrib-scout (schema {version}); upgrade this binary",
@@ -87,12 +115,17 @@ impl Store {
             // A new file. Processes that start together all come here: the
             // write lock lets one create the table, the others find it, and
             // leave the version alone in case that one was an older version.
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(failed("starting initialization of"))?;
             if !has_table(&tx, "marks")? {
-                tx.execute_batch(SCHEMA)?;
-                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                tx.execute_batch(SCHEMA)
+                    .map_err(failed("creating the marks table in"))?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+                    .map_err(failed("writing the schema version to"))?;
             }
-            tx.commit()?;
+            tx.commit()
+                .map_err(failed("committing initialization of"))?;
         }
         Ok(Self { conn })
     }
@@ -253,6 +286,26 @@ mod tests {
             .unwrap();
         let names = statement.query_map([], |row| row.get(0)).unwrap();
         names.map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn cannot_open_after_connecting_keeps_the_operation_and_hint() {
+        let code = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN);
+        for detail in [None, Some("unable to open database file".to_owned())] {
+            let error = rusqlite::Error::SqliteFailure(code, detail);
+            let error = database_error(Path::new("state.db"), "checking", error);
+            let message = format!("{error:#}");
+            assert!(
+                message.starts_with("checking state.db: SQLite error 14:"),
+                "{message}"
+            );
+            assert_eq!(
+                message.matches("unable to open database file").count(),
+                1,
+                "{message}"
+            );
+            assert!(message.contains("Check access"), "{message}");
+        }
     }
 
     #[test]

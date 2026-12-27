@@ -41,6 +41,119 @@ fn run(db: &Path, args: &[&str]) -> (Option<i32>, Value) {
     answer(&command(db).args(args).output().unwrap())
 }
 
+fn lookup_error(command: &mut Command, db: &Path, operation: &str) -> String {
+    let output = command.args(["marks", "o/r", "o/r#12"]).output().unwrap();
+    let (code, answer) = answer(&output);
+    assert_eq!(code, Some(1), "{answer}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let message = answer["error"].as_str().unwrap();
+    assert_eq!(answer, json!({ "error": message }));
+    assert!(message.contains(operation), "{message}");
+    assert_eq!(
+        message.matches(&db.display().to_string()).count(),
+        1,
+        "{message}"
+    );
+    message.to_owned()
+}
+
+#[test]
+fn database_directory_failure_names_the_whole_path() {
+    let file = temp_dir("parent").join("file");
+    std::fs::write(&file, "keep").unwrap();
+    let db = file.join("state.db");
+    lookup_error(&mut command(&db), &db, "creating the parent directory");
+    assert_eq!(std::fs::read(file).unwrap(), b"keep");
+}
+
+#[test]
+fn database_open_failure_reports_the_flag_path_once_without_falling_back() {
+    let dir = temp_dir("open");
+    let db = dir.join("board with spaces.db");
+    std::fs::create_dir(&db).unwrap();
+    // SQLite can return an extended CANTOPEN code for a directory.
+    let code = rusqlite::Connection::open(&db)
+        .err()
+        .unwrap()
+        .sqlite_extended_error_code()
+        .unwrap();
+    let other = dir.join("unused.db");
+    let message = lookup_error(command(&other).arg("--db").arg(&db), &db, "opening");
+    assert!(
+        message.contains(&format!("SQLite error {code}:")),
+        "{message}"
+    );
+    assert_eq!(
+        message.matches("unable to open database file").count(),
+        1,
+        "{message}"
+    );
+    for hint in [
+        "Check access to the file and its parent directory",
+        "--db",
+        "CONTRIB_SCOUT_DB",
+    ] {
+        assert!(message.contains(hint), "{message}");
+    }
+    assert!(!other.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn database_path_with_an_unpaired_surrogate_is_reported_once() {
+    use std::os::windows::ffi::OsStringExt;
+    let db = temp_dir("invalid").join(std::ffi::OsString::from_wide(&[0xd800]));
+    lookup_error(&mut command(&db), &db, "opening");
+}
+
+#[test]
+fn database_inspection_failure_names_the_environment_path() {
+    let db = temp_dir("inspect").join("board.db");
+    let contents = b"this is not a SQLite database";
+    std::fs::write(&db, contents).unwrap();
+    let message = lookup_error(&mut command(&db), &db, "checking");
+    assert!(message.contains("SQLite error 26:"), "{message}");
+    assert_eq!(
+        message.matches("file is not a database").count(),
+        1,
+        "{message}"
+    );
+    assert!(!message.contains("Check access"), "{message}");
+    assert_eq!(std::fs::read(db).unwrap(), contents);
+}
+
+#[test]
+fn database_initialization_failure_keeps_the_specific_sqlite_message() {
+    let db = temp_dir("initialize").join("board.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("CREATE TABLE t(x); CREATE INDEX marks ON t(x);")
+        .unwrap();
+    let message = lookup_error(&mut command(&db), &db, "creating the marks table");
+    assert!(
+        message.contains("SQLite error 1: there is already an index named marks"),
+        "{message}"
+    );
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 0);
+}
+
+// Windows resolves the roaming data directory through the OS, even with APPDATA set.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn database_failure_names_the_default_path() {
+    let home = temp_dir("default").canonicalize().unwrap();
+    let data = home.join("Library/Application Support");
+    let db = data.join("contrib-scout/state.db");
+    std::fs::create_dir_all(&db).unwrap();
+    let mut cmd = command(&db);
+    cmd.env_remove("CONTRIB_SCOUT_DB")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &data);
+    lookup_error(&mut cmd, &db, "opening");
+}
+
 #[test]
 fn a_command_line_it_cannot_read_exits_2_and_a_refused_call_exits_1() {
     let db = temp_dir("exit").join("state.db");
