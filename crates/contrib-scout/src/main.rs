@@ -70,8 +70,8 @@ enum Command {
         targets: Vec<Target>,
         #[arg(long, value_enum)]
         status: Status,
-        /// What you found and where, in your own words (required for skip and
-        /// info).
+        /// What you found and where, in one line of your own words (required
+        /// for skip and info).
         #[arg(long, default_value = "")]
         note: String,
         /// Free-form tags, repeatable: ai:banned, ai:human-review-required,
@@ -268,7 +268,7 @@ fn run(cli: Cli) -> Result<String> {
             let note = one_line("--note", &note)?;
             if matches!(status, Status::Skip | Status::Info) && note.is_empty() {
                 bail!(
-                    "--note is required for {}: say what you found, so others need not reread it",
+                    "--note is required for {}: say what you found and where, in your own words",
                     status.as_str()
                 );
             }
