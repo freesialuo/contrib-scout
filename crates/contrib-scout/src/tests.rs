@@ -592,6 +592,7 @@ fn mark_file_rolls_back_a_database_error_after_a_replacement() {
 fn mark_file_is_an_alternative_to_positional_marks() {
     for extra in [
         &["o/r"][..],
+        &["--if-unchanged", "{}"],
         &["--status", "wip"],
         &["--note", ""],
         &["--tag", "x"],
@@ -731,6 +732,45 @@ fn keep_details_conflicts_with_explicit_details_and_file() {
         parse(&args).err().unwrap().kind(),
         ErrorKind::ArgumentConflict
     );
+}
+
+#[test]
+fn if_unchanged_requires_one_target_and_its_complete_mark() {
+    let path = db_path("precondition");
+    call(&path, &["mark", "o/r", "--status", "shortlist"]).unwrap();
+    let before = call(&path, &["marks"]).unwrap();
+    let saved = before["marks"][0].to_string();
+    for (targets, expected) in [
+        (&["o/r", "o/r#1"][..], saved.as_str()),
+        (&["o/r#1"], &saved),
+        (&["o/r"], "null"),
+        (&["o/r"], r#"{"target":"o/r","note":"partial"}"#),
+        (&["o/r"], "[]"),
+    ] {
+        let mut args = vec!["mark", "--status", "wip", "--if-unchanged", expected];
+        args.extend(targets);
+        let error = call(&path, &args).unwrap_err();
+        assert!(error.to_string().contains("--if-unchanged"), "{error}");
+        assert_eq!(call(&path, &["marks"]).unwrap(), before);
+    }
+}
+
+#[test]
+fn if_unchanged_does_not_treat_unreadable_tags_as_empty() {
+    let path = db_path("broken-tags");
+    call(&path, &["mark", "o/r", "--status", "shortlist"]).unwrap();
+    let saved = call(&path, &["marks"]).unwrap()["marks"][0].to_string();
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other
+        .execute("UPDATE marks SET tags = 'broken'", [])
+        .unwrap();
+    let args = ["mark", "o/r", "--status", "wip", "--if-unchanged", &saved];
+    let error = call(&path, &args).unwrap_err();
+    assert!(format!("{error:#}").contains("invalid tags"), "{error:#}");
+    let tags: String = other
+        .query_row("SELECT tags FROM marks", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(tags, "broken");
 }
 
 #[test]

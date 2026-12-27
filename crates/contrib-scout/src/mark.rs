@@ -1,6 +1,7 @@
 //! The fields shared by positional targets or supplied per entry in a file.
 
 use crate::model::{normalize_tag, Status, Target};
+use crate::store::Mark;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -41,6 +42,27 @@ impl Change {
 pub struct Details {
     pub note: String,
     pub tags: Vec<String>,
+}
+
+/// Read the original mark verbatim, before taking the write lock.
+pub fn read_expected(input: String, targets: &[Target]) -> Result<Mark> {
+    let [target] = targets else {
+        bail!("--if-unchanged requires exactly one target");
+    };
+    let text = if input == "-" {
+        std::io::read_to_string(std::io::stdin()).context("reading --if-unchanged from stdin")?
+    } else {
+        input
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text).trim_start();
+    if !text.starts_with('{') {
+        bail!("--if-unchanged expects a JSON mark object");
+    }
+    let mark: Mark = serde_json::from_str(text).context("invalid --if-unchanged mark")?;
+    if mark.target != target.to_string() {
+        bail!("--if-unchanged expects the mark for {target}");
+    }
+    Ok(mark)
 }
 
 fn checked_note(status: Status, note: &str) -> Result<&str> {
