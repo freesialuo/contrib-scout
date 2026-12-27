@@ -138,7 +138,8 @@ fn parse_number(text: &str, input: &str) -> Result<u64> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
-    /// Nobody can do it, for example no outside pull requests, or already fixed.
+    /// No agent can do it, for example AI banned, no outside pull requests, or
+    /// already fixed.
     Skip,
     /// Looks worth doing.
     Shortlist,

@@ -4,8 +4,6 @@
 
 ## 之后
 
-- Windows 程序依赖 VC++ 运行库，干净的系统上可能打不开（[#93](https://github.com/freesialuo/contrib-scout/issues/93)）。
-
 普通 agent 会碰到的问题才留着，其他的关掉，真有人遇到再重开。
 
 ## 不做
