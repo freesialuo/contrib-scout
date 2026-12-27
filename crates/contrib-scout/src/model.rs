@@ -138,16 +138,14 @@ fn parse_number(text: &str, input: &str) -> Result<u64> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
-    /// Not worth anyone's time (no PRs accepted, AI PRs banned, issue taken,
-    /// rejected, too large, ...). `search --hide-marked` leaves it out.
+    /// Nobody can do it, for example no outside pull requests, or already fixed.
     Skip,
-    /// Worth working on: a recommended repository or a shortlisted issue.
+    /// Looks worth doing.
     #[value(alias = "good")]
     Shortlist,
-    /// Information only, no verdict (e.g. "AI PRs allowed, a human must
-    /// review and own them").
+    /// Something worth knowing.
     Info,
-    /// "I am working on this."
+    /// I am working on this.
     Wip,
 }
 
