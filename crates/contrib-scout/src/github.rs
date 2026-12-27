@@ -1844,7 +1844,7 @@ fn raw_links(text: &str) -> Vec<(String, bool)> {
         .collect()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq)]
 enum Link {
     /// A path in the repository, usable with `--path`.
     Repo(String),
@@ -1937,14 +1937,14 @@ struct UrlSplit {
 /// a path under `docs/`. Any other ref is taken to be one segment. It may
 /// hold slashes, but the URL alone cannot say so: see [`other_reading`].
 fn own_path(tail: &str, default_branch: Option<&str>) -> UrlSplit {
-    let decoded = percent_decode(tail);
-    if let Some((branch, rest)) = default_branch.and_then(|branch| {
-        let rest = decoded.strip_prefix(branch)?.strip_prefix('/')?;
-        Some((branch, rest))
-    }) {
+    // Split before decoding: `main%2Fnext` is one ref, not `main`.
+    let head = tail
+        .match_indices('/')
+        .find(|(at, _)| Some(percent_decode(&tail[..*at]).as_str()) == default_branch);
+    if let Some((at, _)) = head {
         return UrlSplit {
-            git_ref: branch.to_owned(),
-            path: normalize(rest),
+            git_ref: percent_decode(&tail[..at]),
+            path: normalize(&percent_decode(&tail[at + 1..])),
             at_head: true,
         };
     }
@@ -2013,7 +2013,8 @@ impl PolicyPath {
 /// `#anchor` or `?query`. Plain tokens (`plain`) are read from the root
 /// unless they start with `./` or `../`, and must name a listed file (`known`
 /// holds every listed repository file). A file URL at another ref stays a URL
-/// unless its path is listed.
+/// unless its path is listed. `default_branch` is `None` for a file of
+/// `owner/.github`, where every file URL stays as written.
 fn classify(
     raw: &str,
     plain: bool,
@@ -2032,7 +2033,10 @@ fn classify(
     if lower.starts_with("https://") || lower.starts_with("http://") {
         if let Some(tail) = url_tail(raw, repo) {
             let split = own_path(tail, default_branch);
-            return Some(if split.at_head || known.contains(&split.path) {
+            // A `#` in the name would be read as an anchor by `--path`.
+            let certain =
+                split.at_head && default_branch.is_some() && clean_path(&split.path) == split.path;
+            return Some(if certain || known.contains(&split.path) {
                 Link::Repo(split.path)
             } else {
                 Link::RepoUrl(raw.to_owned())
@@ -2650,16 +2654,16 @@ pub fn policy_files(api: &dyn Api, repo: &Repo, extra: &[PolicyPath]) -> Result<
     // The repository's own files before other URLs, in reading order; none to a file whose
     // whole text is already here.
     found_links.sort_by_key(|link| matches!(link, Link::Web(_)));
-    let mut unique: HashSet<Link> = HashSet::new();
+    let mut unique: HashSet<String> = HashSet::new();
     let mut outbound: Vec<String> = Vec::new();
     for link in found_links {
-        if matches!(&link, Link::Repo(path) if answered.contains(path))
-            || !unique.insert(link.clone())
-        {
+        if matches!(&link, Link::Repo(path) if answered.contains(path)) {
             continue;
         }
         let (Link::Repo(target) | Link::RepoUrl(target) | Link::Web(target)) = link;
-        outbound.push(target);
+        if unique.insert(target.clone()) {
+            outbound.push(target);
+        }
     }
     let links_truncated = outbound.len() > MAX_LINKS;
     outbound.truncate(MAX_LINKS);
@@ -3030,6 +3034,22 @@ mod tests {
             ("release".into(), "docs/AGENTS.md".into())
         );
         assert_eq!(on(None), ("release".into(), "docs/AGENTS.md".into()));
+        // An escaped slash is part of the ref.
+        for (tail, expected) in [
+            ("main%2Fnext/AGENTS.md", ("main/next", "AGENTS.md", false)),
+            (
+                "release%2Fdocs/AGENTS.md",
+                ("release/docs", "AGENTS.md", false),
+            ),
+            ("main/a%2Fb.md", ("main", "a/b.md", true)),
+        ] {
+            let split = own_path(tail, Some("main"));
+            assert_eq!(
+                (split.git_ref.as_str(), split.path.as_str(), split.at_head),
+                expected
+            );
+        }
+        assert!(own_path("release%2Fdocs/AGENTS.md", Some("release/docs")).at_head);
         let sha = "a".repeat(40);
         assert_eq!(
             path(&format!(
@@ -3403,6 +3423,91 @@ mod tests {
             let url = format!("https://github.com/o/r/blob/{git_ref}/crates/x/AGENTS.md#L3");
             assert_eq!(links(&url, &[]), ["crates/x/AGENTS.md"]);
         }
+        // `--path crates/x/AI#guide.md` would drop the part after the `#`.
+        let hash = "https://github.com/o/r/blob/main/crates/x/AI%23guide.md";
+        assert_eq!(links(hash, &[]), [hash]);
+    }
+
+    fn run_urls(api: &Fake, extra: &[&str]) -> Vec<Value> {
+        let repo: Repo = "o/r".parse().unwrap();
+        let extra: Vec<PolicyPath> = extra
+            .iter()
+            .map(|p| PolicyPath::parse(p, &repo).unwrap())
+            .collect();
+        let out = policy_files(api, &repo, &extra).unwrap();
+        out["files"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn a_url_is_never_answered_with_another_file() {
+        let nested = "crates/foo/AGENTS.md";
+        let api = |files: &[(&str, Value)]| {
+            let mut listing = listing(
+                vec![blob("AGENTS.md"), folder("crates", vec![])],
+                vec![],
+                vec![],
+            );
+            listing["repository"]["defaultBranchRef"] = json!({ "name": "main" });
+            fake(listing, files)
+        };
+        let url = |tail: &str| format!("https://github.com/o/r/blob/{tail}");
+
+        let there = api(&[("AGENTS.md", text("ROOT")), (nested, text("FOO"))]);
+        let files = run_urls(&there, &[&url("v1.2.3/crates/foo/AGENTS.md")]);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["path"], nested);
+        assert_eq!(files[0]["text"], "FOO");
+        assert_eq!(files[0]["ref_ignored"], "v1.2.3");
+
+        // Gone at HEAD, its top folder still there or not, or a ref with a
+        // slash: the listed AGENTS.md is named, and neither read nor returned.
+        for (tail, path, git_ref) in [
+            ("v1.2.3/crates/foo/AGENTS.md", nested, "v1.2.3"),
+            ("v1.2.3/gone/AGENTS.md", "gone/AGENTS.md", "v1.2.3"),
+            ("release/1.0/AGENTS.md", "1.0/AGENTS.md", "release"),
+        ] {
+            let gone = api(&[("AGENTS.md", text("ROOT"))]);
+            let files = run_urls(&gone, &[&url(tail)]);
+            assert_eq!(files.len(), 1, "{files:?}");
+            assert_eq!(files[0]["missing"], true);
+            assert_eq!(files[0]["path"], path);
+            assert_eq!(files[0]["from_url"], url(tail));
+            assert_eq!(files[0]["ref_ignored"], git_ref);
+            let note = files[0]["note"].as_str().unwrap();
+            assert!(note.contains("may mean AGENTS.md"), "{note}");
+            let queries = gone.queries.borrow();
+            assert_eq!(queries.len(), 2);
+            assert!(queries[1].contains(&format!("\"HEAD:{path}\"")));
+            assert!(!queries[1].contains("\"HEAD:AGENTS.md\""));
+        }
+
+        // The same path asked for by name as well is still answered.
+        let gone = api(&[("AGENTS.md", text("ROOT"))]);
+        let files = run_urls(&gone, &[nested, &url("v1.2.3/crates/foo/AGENTS.md")]);
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(files[0]["path"], nested);
+        assert_eq!(files[0]["missing"], true);
+    }
+
+    #[test]
+    fn owner_wide_file_urls_stay_as_written_and_links_are_listed_once() {
+        let folder = "https://github.com/o/.github/tree/HEAD/docs#scope";
+        let rules = "https://github.com/o/r/blob/v1/crates/rules.md";
+        let mut data = listing(vec![blob("CONTRIBUTING.md")], vec![], vec![]);
+        data["org"] = json!({ "root": { "entries": [blob("AI_POLICY.md")] } });
+        let api = Fake {
+            listing: data,
+            files: vec![
+                ("r", "CONTRIBUTING.md".to_owned(), text(rules)),
+                (
+                    ".github",
+                    "AI_POLICY.md".to_owned(),
+                    text(&format!("{folder} {rules}")),
+                ),
+            ],
+            queries: RefCell::new(Vec::new()),
+        };
+        assert_eq!(run(&api, &[])["links"], json!([rules, folder]));
     }
 
     #[test]
