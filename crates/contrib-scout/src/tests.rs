@@ -200,46 +200,6 @@ fn search_annotates_and_hides() {
 }
 
 #[test]
-fn policy_reads_repo_and_org_files() {
-    let mut store = store("policy");
-    let api = FakeApi::default();
-    api.graphql.borrow_mut().extend([
-        json!({
-            "data": {
-                "repository": {"nameWithOwner": "o/r", "isArchived": false,
-                    "root": {"entries": [{"name": "README.md", "type": "blob"}, {"name": "AGENTS.md", "type": "blob"}]},
-                    "github": {"entries": [{"name": "CONTRIBUTING.md", "type": "blob"}, {"name": "ISSUE_TEMPLATE", "type": "tree"}]},
-                    "docs": null},
-                "org": null
-            },
-            "errors": [{"type": "NOT_FOUND", "path": ["org"], "message": "no .github"}]
-        }),
-        json!({"data": {
-            "f0": {"object": {"text": "# R
-no contributing section here", "byteSize": 30, "isBinary": false}},
-            "f1": {"object": {"text": "be nice", "byteSize": 7, "isBinary": false}},
-            "f2": {"object": {"text": "No AI PRs. See [rules](docs/ai.md).", "byteSize": 36, "isBinary": false}},
-        }}),
-    ]);
-    let out = App {
-        store: &mut store,
-        api: &api,
-        refresh: false,
-    }
-    .policy(&"o/r".parse().unwrap(), &[], false)
-    .unwrap();
-    let files = out["files"].as_array().unwrap();
-    assert_eq!(files.len(), 2);
-    assert_eq!(files[0]["path"], "AGENTS.md");
-    assert_eq!(files[1]["path"], ".github/CONTRIBUTING.md");
-    assert_eq!(files[1]["text"], "No AI PRs. See [rules](docs/ai.md).");
-    assert_eq!(files[1]["file_bytes"], 36);
-    // A README without a Contributing section is left out; links are listed.
-    assert_eq!(out["links"], json!([".github/docs/ai.md"]));
-    assert!(out["searched"].as_str().unwrap().contains("o/.github"));
-}
-
-#[test]
 fn missing_repo_is_an_error() {
     let mut store = store("missing");
     let api = FakeApi::default();
@@ -433,15 +393,15 @@ fn failed_policy_read_is_an_error_and_not_cached() {
     let api = FakeApi::default();
     api.graphql.borrow_mut().extend([
         readme_listing(),
-        // CONTRIBUTING.md (f1) failed to load: partial data plus an error.
+        // README.md (f1) failed to load: partial data plus an error.
         json!({
-            "data": {"f0": {"object": {"text": "# R", "byteSize": 3, "isBinary": false}}, "f1": null},
+            "data": {"f0": {"object": {"text": "No AI PRs.", "byteSize": 10, "isBinary": false}}, "f1": null},
             "errors": [{"type": "INTERNAL", "path": ["f1"], "message": "timeout"}]
         }),
         readme_listing(),
         json!({"data": {
-            "f0": {"object": {"text": "# R", "byteSize": 3, "isBinary": false}},
-            "f1": {"object": {"text": "No AI PRs.", "byteSize": 10, "isBinary": false}},
+            "f0": {"object": {"text": "No AI PRs.", "byteSize": 10, "isBinary": false}},
+            "f1": {"object": {"text": "# R", "byteSize": 3, "isBinary": false}},
         }}),
     ]);
     let error = App {
@@ -449,7 +409,7 @@ fn failed_policy_read_is_an_error_and_not_cached() {
         api: &api,
         refresh: false,
     }
-    .policy(&"o/r".parse().unwrap(), &[], false)
+    .policy(&"o/r".parse().unwrap(), &[], &[], false)
     .unwrap_err();
     assert!(error.to_string().contains("timeout"), "{error}");
     // Nothing was cached: the next call asks GitHub again and gets the file.
@@ -458,7 +418,7 @@ fn failed_policy_read_is_an_error_and_not_cached() {
         api: &api,
         refresh: false,
     }
-    .policy(&"o/r".parse().unwrap(), &[], false)
+    .policy(&"o/r".parse().unwrap(), &[], &[], false)
     .unwrap();
     assert_eq!(api.calls.get(), 4);
     assert_eq!(out["files"][0]["text"], "No AI PRs.");
@@ -477,36 +437,9 @@ fn listing_errors_other_than_a_missing_org_repo_fail() {
         api: &api,
         refresh: false,
     }
-    .policy(&"o/r".parse().unwrap(), &[], false)
+    .policy(&"o/r".parse().unwrap(), &[], &[], false)
     .unwrap_err();
     assert!(error.to_string().contains("slow down"), "{error}");
-}
-
-#[test]
-fn explicit_readme_path_returns_the_whole_file() {
-    let mut store = store("policy-readme");
-    let api = FakeApi::default();
-    let readme = "# Tool\nAI-generated PRs are not accepted.\n## Install\nx";
-    api.graphql.borrow_mut().extend([
-        readme_listing(),
-        json!({"data": {
-            "f0": {"object": {"text": readme, "byteSize": 50, "isBinary": false}},
-            "f1": {"object": {"text": "be nice", "byteSize": 7, "isBinary": false}},
-        }}),
-    ]);
-    let out = App {
-        store: &mut store,
-        api: &api,
-        refresh: false,
-    }
-    .policy(&"o/r".parse().unwrap(), &["README.md".into()], false)
-    .unwrap();
-    let files = out["files"].as_array().unwrap();
-    // Without a Contributing heading the README would be left out; asked for
-    // by name, it comes back whole.
-    assert_eq!(files[0]["path"], "README.md");
-    assert_eq!(files[0]["text"], readme);
-    assert_eq!(files[0]["section"], Value::Null);
 }
 
 #[test]
@@ -1058,58 +991,6 @@ fn marked_issue_notes_are_clipped_on_a_char_boundary() {
 }
 
 #[test]
-fn policy_text_shows_what_the_json_knows() {
-    let mut store = store("policy-text");
-    store
-        .set_marks(
-            &["o/r".parse().unwrap()],
-            Status::Info,
-            "old\x1bnote",
-            &[],
-            "old\tagent",
-            false,
-        )
-        .unwrap();
-    let api = FakeApi::default();
-    let mut listing = readme_listing();
-    listing["data"]["repository"]["isArchived"] = json!(true);
-    listing["data"]["repository"]["pushedAt"] = json!("2021-05-01T00:00:00Z");
-    let long = "y".repeat(github::POLICY_TEXT_CHARS + 1);
-    api.graphql.borrow_mut().extend([
-        listing,
-        json!({"data": {
-            "f0": {"object": {"text": "# Tool\n## Contributing\nPRs welcome\n## Install\nx", "byteSize": 50, "isBinary": false}},
-            "f1": {"object": {"text": long, "byteSize": 100_001, "isBinary": false}},
-        }}),
-    ]);
-    let out = App {
-        store: &mut store,
-        api: &api,
-        refresh: false,
-    }
-    .policy(&"o/r".parse().unwrap(), &[], true)
-    .unwrap();
-    let text = out.as_str().unwrap();
-    assert!(
-        text.contains("archived: true, pushed_at: 2021-05-01T00:00:00Z\n"),
-        "{text}"
-    );
-    assert!(
-        text.contains("==> o/r/README.md <== (only these sections: Contributing)\n"),
-        "{text}"
-    );
-    assert!(text.contains("==> o/r/CONTRIBUTING.md <== (truncated)\n"));
-    assert!(text.contains("by old�agent [] old�note"));
-    assert!(!text.contains('\x1b'));
-    // The headings that were not returned are still named, so a rule under
-    // a heading the matcher does not know is not invisible.
-    assert!(
-        text.contains("==> README headings <==\nTool | Contributing | Install\n"),
-        "{text}"
-    );
-}
-
-#[test]
 fn list_and_search_pass_on_what_github_said_about_the_answer() {
     let mut store = store("answer-facts");
     let api = FakeApi::default();
@@ -1156,164 +1037,6 @@ fn list_and_search_pass_on_what_github_said_about_the_answer() {
     )
     .unwrap();
     assert_eq!(out["incomplete"], json!(true));
-}
-
-#[test]
-fn policy_urls_keep_their_refs_separate_in_the_cache() {
-    let mut store = store("policy-url-refs");
-    let api = FakeApi::default();
-    let repo = "o/r".parse().unwrap();
-    let mut listing = readme_listing();
-    listing["data"]["repository"]["defaultBranchRef"] = json!({"name":"main"});
-    let file =
-        json!({"data":{"f0":{"object":{"text":"HEAD content", "byteSize":12, "isBinary":false}}}});
-    let mut read = |input: &str, text| {
-        App {
-            store: &mut store,
-            api: &api,
-            refresh: false,
-        }
-        .policy(&repo, &[input.to_owned()], text)
-        .unwrap()
-    };
-    for git_ref in ["v1.2.3", "main"] {
-        api.graphql
-            .borrow_mut()
-            .extend([listing.clone(), file.clone()]);
-        let url = format!("https://github.com/o/r/blob/{git_ref}/CONTRIBUTING.md");
-        let answer = read(&url, false);
-        let entry = &answer["files"][0];
-        assert_eq!(entry["path"], "CONTRIBUTING.md");
-        assert_eq!(entry["text"], "HEAD content");
-        assert_eq!(entry["from_url"], url);
-        if git_ref == "main" {
-            assert!(entry.get("ref_ignored").is_none());
-        } else {
-            assert_eq!(entry["ref_ignored"], git_ref);
-            assert!(read(&url, true).as_str().unwrap().contains("Read at HEAD"));
-        }
-    }
-    api.graphql.borrow_mut().extend([listing, file]);
-    let plain = read("CONTRIBUTING.md", false);
-    assert!(plain["files"][0].get("from_url").is_none());
-    assert!(plain["files"][0].get("ref_ignored").is_none());
-}
-
-#[test]
-fn a_pasted_url_is_stored_without_its_query_and_anchor() {
-    let path = db_path("url-query");
-    let mut store = Store::open(&path).unwrap();
-    let api = FakeApi::default();
-    api.graphql.borrow_mut().extend([
-        readme_listing(),
-        json!({"data": {"f0": {"object": {"text": "x", "byteSize": 1, "isBinary": false}}}}),
-    ]);
-    let repo: Repo = "o/r".parse().unwrap();
-    let url = "https://github.com/o/r/blob/v1/CONTRIBUTING.md";
-    for tail in ["?token=SECRET#L10", "#L20", "?plain=1", ""] {
-        let answer = App {
-            store: &mut store,
-            api: &api,
-            refresh: false,
-        }
-        .policy(&repo, &[format!("{url}{tail}")], false)
-        .unwrap();
-        assert_eq!(answer["files"][0]["from_url"], url, "{tail}");
-    }
-    // One listing and one read: every spelling shares the cached answer.
-    assert_eq!(api.calls.get(), 2);
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    let leaks: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM cache WHERE key || value LIKE '%SECRET%'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(leaks, 0);
-}
-
-#[test]
-fn policy_says_what_github_says_and_reads_only_the_paths_asked_for() {
-    let path = db_path("policy-facts");
-    let mut store = Store::open(&path).unwrap();
-    let api = FakeApi::default();
-    let mut listing = readme_listing();
-    listing["data"]["repository"]["description"] = json!("Mirror. Patches go to the list.");
-    listing["data"]["repository"]["hasPullRequestsEnabled"] = json!(false);
-    listing["data"]["repository"]["hasIssuesEnabled"] = json!(false);
-    let file = |text: &str| json!({"object": {"text": text, "byteSize": 9, "isBinary": false}});
-    api.graphql.borrow_mut().extend([
-        listing.clone(),
-        json!({"data": { "f0": file("# R\n## Install\nx"), "f1": file("Send patches.") }}),
-        listing,
-        json!({"data": { "f0": file("the style") }}),
-    ]);
-    let repo: Repo = "o/r".parse().unwrap();
-    let mut policy = |paths: &[String], text: bool| {
-        App {
-            store: &mut store,
-            api: &api,
-            refresh: false,
-        }
-        .policy(&repo, paths, text)
-    };
-    let out = policy(&[], true).unwrap();
-    let text = out.as_str().unwrap();
-    assert!(
-        text.contains("description: Mirror. Patches go to the list.\n"),
-        "{text}"
-    );
-    assert!(
-        text.contains("pull requests are turned off on GitHub\n"),
-        "{text}"
-    );
-    assert!(text.contains("issues are turned off on GitHub\n"), "{text}");
-    assert!(text.contains("\nfetched: "), "{text}");
-
-    // The file's own GitHub URL is the file; the answer is that file alone.
-    let url = "https://github.com/O/R/blob/main/docs/style.md#naming".to_owned();
-    let out = policy(&[url], false).unwrap();
-    assert_eq!(out["pull_requests"], "disabled");
-    assert_eq!(out["files"].as_array().unwrap().len(), 1);
-    assert_eq!(out["files"][0]["path"], "docs/style.md");
-    assert_eq!(out["files"][0]["text"], "the style");
-
-    // `--path .` (the root folder) is not the plain answer and must not
-    // be cached as it.
-    let keys: Vec<String> = {
-        let conn = rusqlite::Connection::open(&path).unwrap();
-        let mut statement = conn.prepare("SELECT key FROM cache ORDER BY key").unwrap();
-        let rows = statement.query_map([], |row| row.get(0)).unwrap();
-        rows.map(Result::unwrap).collect()
-    };
-    assert_eq!(keys.len(), 2);
-    assert!(keys.iter().any(|key| key.contains("docs/style.md")));
-    api.graphql.borrow_mut().push(
-        json!({"data": {"repository": {"nameWithOwner": "o/r", "isArchived": false,
-            "root": {"entries": []}, "github": null, "docs": null}, "org": null}}),
-    );
-    api.graphql.borrow_mut().push(json!({"data": {
-        "f0": {"object": {"entries": [{"name": "README.md", "type": "blob"}]}}
-    }}));
-    let root = policy(&[".".to_owned()], false).unwrap();
-    assert_eq!(root["files"][0]["is_directory"], true, "{root}");
-    let plain = policy(&[], false).unwrap();
-    assert_eq!(plain["files"][0]["path"], "CONTRIBUTING.md", "{plain}");
-
-    // Anything else on the web is not a file of this repository.
-    let error = policy(&["https://example.com/rules".to_owned()], false).unwrap_err();
-    assert!(error.to_string().contains("open it yourself"), "{error}");
-
-    // A URL's escapes are read: `%23` is a `#` in the file's name, not an anchor.
-    api.graphql.borrow_mut().extend([
-        readme_listing(),
-        json!({"data": { "f0": file("the spec") }}),
-    ]);
-    let url = "https://github.com/o/r/blob/main/docs/%231%20Style.md#L3".to_owned();
-    let out = policy(&[url], false).unwrap();
-    assert_eq!(out["files"][0]["path"], "docs/#1 Style.md", "{out}");
-    assert_eq!(out["files"][0]["text"], "the spec");
 }
 
 #[test]
@@ -1766,4 +1489,100 @@ fn evidence_malformed_comments_keep_the_issue_but_not_a_complete_snapshot() {
     );
     assert_eq!(run()["meta"]["cached"], true);
     assert_eq!(api.calls.get(), 5);
+}
+
+fn blob(text: &str) -> Value {
+    json!({"object": {"text": text, "byteSize": text.len(), "isBinary": false}})
+}
+
+#[test]
+fn policy_searches_and_shows_cached_files_without_a_request() {
+    let mut store = store("policy-cache");
+    store
+        .set_marks(
+            &["o/r".parse().unwrap()],
+            Status::Info,
+            "old\x1bnote",
+            &[],
+            "old\tagent",
+            false,
+        )
+        .unwrap();
+    let api = FakeApi::default();
+    let mut listing = readme_listing();
+    listing["data"]["repository"]["hasPullRequestsEnabled"] = json!(false);
+    let guide = format!(
+        "No AI PRs.\n{}Add a changelog entry.\n",
+        "Build it.\n".repeat(500)
+    );
+    api.graphql.borrow_mut().extend([
+        listing,
+        json!({"data": {"f0": blob(&guide), "f1": blob("# R")}}),
+        json!({"data": {"f0": blob("the style"), "f1": {"object": null}}}),
+    ]);
+    let repo: Repo = "o/r".parse().unwrap();
+    let mut policy = |paths: &[&str], grep: &[&str], text: bool| {
+        let own = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        App {
+            store: &mut store,
+            api: &api,
+            refresh: false,
+        }
+        .policy(&repo, &own(paths), &own(grep), text)
+    };
+
+    // The summary: matching lines of a long file, a short one whole.
+    let out = policy(&[], &[], false).unwrap();
+    assert_eq!(out["pull_requests"], "disabled");
+    assert_eq!(out["patterns"].as_array().unwrap().len(), 2);
+    let files = out["files"].as_array().unwrap();
+    assert_eq!(files[0]["path"], "CONTRIBUTING.md");
+    assert_eq!(files[0]["excerpts"][0]["line"], 1);
+    assert!(files[0].get("text").is_none());
+    assert_eq!(files[1]["text"], "# R");
+    assert_eq!(api.calls.get(), 2);
+
+    // The agent's own search, and the whole file, come from the cache.
+    let out = policy(&[], &["changelog"], false).unwrap();
+    assert_eq!(out["patterns"], json!(["changelog"]));
+    assert_eq!(out["files"][0]["excerpts"][0]["line"], 500);
+    assert_eq!(out["files"][1]["matches"], 0);
+    let out = policy(&["./CONTRIBUTING.md"], &[], false).unwrap();
+    assert_eq!(out["files"].as_array().unwrap().len(), 1);
+    assert_eq!(out["files"][0]["text"], guide);
+    let out = policy(&["CONTRIBUTING.md"], &["changelog"], false).unwrap();
+    assert_eq!(out["files"].as_array().unwrap().len(), 1);
+    assert_eq!(out["files"][0]["shown"], 1);
+    assert_eq!(api.calls.get(), 2, "no request");
+
+    // Another file is read once, then cached.
+    for cached in [false, true] {
+        let out = policy(&["docs/style.md"], &[], false).unwrap();
+        assert_eq!(out["meta"]["cached"], cached);
+        assert_eq!(out["files"][0]["text"], "the style");
+        assert!(out["files"][0]["fetched_at"].is_string());
+    }
+    assert_eq!(api.calls.get(), 3);
+
+    // A pattern or path that cannot be used is an error before any request.
+    assert!(policy(&[], &["("], false).is_err());
+    assert!(policy(&["https://github.com/o/r/blob/main/x.md"], &[], false).is_err());
+    assert_eq!(api.calls.get(), 3);
+
+    let out = policy(&[], &[], true).unwrap();
+    let text = out.as_str().unwrap();
+    assert!(
+        text.contains("pull requests on GitHub: disabled\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("mark: info by old\tagent [] old�note\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "\n==> CONTRIBUTING.md <== 502 lines, 1 of 1 matches shown\n    1: No AI PRs.\n"
+        ),
+        "{text}"
+    );
 }

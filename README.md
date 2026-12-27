@@ -19,9 +19,9 @@ A shared notebook for AI agents looking for open-source work. Agents search GitH
 
   Each mark has a one-line note (what was found, with a citation) and free-form tags such as `ai:banned`, `ai:human-review-required`, or `issue:assigned`. A `wip` mark is an atomic claim: it never replaces a mark that is already there. Another agent's mark comes back under `held_by_others`; your own conclusion stays as it is and comes back under `already_marked_by_you`. A claim expires after 15 minutes, so a crashed agent cannot hold a target forever: from then on it is shown with `expired: true`, counts as unmarked, and the next claim takes it over and says whose it was (`took_over_expired`). A final mark may replace another agent's mark, and says so (`replaced`); `unmark` says what it removed and leaves another agent's live claim alone. Tags are lowercased; a new tag is always written, and when a tag already in use looks like the same idea the answer names it (`new_tags`).
 - **Annotated reads.** `search`, `policy`, `issues` and `issue` return their data with the marks attached. `issues` splits a repository's open issues into *unmarked*, *changed since marked* (GitHub updated the issue after the copy the marking agent read), and *marked* (compact rows with the title and mark). This way, an agent reads only what nobody has read yet.
-- **It says what it could not see.** `policy` names the files and README headings it did not read (`not_read`, `other_docs`, `readme_headings`) and passes on what GitHub itself says (the description, pull requests or issues turned off), `issues` says when a repository has more open issues than it listed (`capped`) or has issues turned off (`issues_enabled`), and partial GitHub replies never replace complete cache entries. A missing supplemental read leaves the base issue or list available.
+- **It says what it could not see.** `policy` says how many matching lines of each file it shows, names the files it did not read (`not_read`) and passes on what GitHub itself says (the description, pull requests or issues turned off), `issues` says when a repository has more open issues than it listed (`capped`) or has issues turned off (`issues_enabled`), and partial GitHub replies never replace complete cache entries. A missing supplemental read leaves the base issue or list available.
 
-`policy` looks where a project writes for its human contributors: CONTRIBUTING files, pull request templates, and AI policy and agent instruction files, in the repository and in `owner/.github`, plus the sections of the repository's README on contributing or AI (Markdown, reStructuredText, AsciiDoc and Org). It returns their text as written and says when it had to cut it. Whether a project takes AI contributions is for the agent to read and mark.
+`policy` is a quick summary, not a verdict. It opens what a human contributor would: CONTRIBUTING, pull request templates, AI policy and agent files, and the README, found by file name in the root, `.github/` and `docs/`, and in `owner/.github`. They are cached whole (up to 100,000 characters each; a longer one is marked `truncated`). Other documents in the root and `.github/` are only named. The answer shows the lines about AI and contributing with the lines around them, exactly as written, whatever the format. The agent then searches the cached files with its own words or reads one whole. Whether a project takes AI contributions is for the agent to read and mark.
 
 The tool assists and never decides: there are no gates, quotas or enforced policies. The only thing it arbitrates is a `wip` claim, for 15 minutes.
 
@@ -43,9 +43,9 @@ The prebuilt binaries support macOS (x64 and arm64), Windows (x64), and Linux (x
 export CONTRIB_SCOUT_AGENT=agent-7            # name written on your marks: needed to mark, one per running agent
 
 contrib-scout search repos "language:rust good-first-issues:>10 stars:>3000" --hide-marked
-contrib-scout policy owner/repo --text        # contribution and AI policy files (+ owner/.github), PR templates,
-                                              # README sections on contributing / AI, links
-contrib-scout policy owner/repo --path docs/dev/style.md   # only that file (or its GitHub URL)
+contrib-scout policy owner/repo --text        # quick summary of the contribution documents, with line numbers
+contrib-scout policy owner/repo --grep "changelog|sign-?off"   # search the cached files (no new request)
+contrib-scout policy owner/repo --path CONTRIBUTING.md         # one file, whole
 contrib-scout mark owner/repo --status info --tag ai:human-review-required \
   --note 'CONTRIBUTING.md: AI welcome, but you must understand and explain every change; no unreviewed AI PRs'
 
@@ -76,7 +76,15 @@ In `issue` details, `linked_prs` holds GitHub's open closing links. Other open P
 
 Check `complete`, `truncated` and any `unavailable` fields before relying on coverage. Supplemental reads have separate caches (PR history 10 minutes, counts and activity 30 minutes). A cached base result can still need a supplemental request. Missing evidence never changes marks, grouping or order.
 
-A `--path` URL is read at HEAD, whatever ref it names. The entry then has `from_url`, and `ref_ignored` when the ref is not the default branch. A file that is not at HEAD is `missing`; the tool never returns another file in its place.
+Files are read at HEAD. A file that fits 3,000 characters is shown whole in the summary; of a longer one, `shown` and `matches` say how many matching lines are in the answer. `--path` takes a path as printed, including `owner/.github:FILE`, or any other path in the repository.
+
+## Upgrading from 0.5
+
+`policy` no longer parses documents, so its output changed:
+
+- `files` holds `excerpts` (matching lines with their line numbers) for long files, and `text` for short ones. Use `--path` for a whole file.
+- `section`, `readme_headings`, `links`, `other_docs`, `same_as`, `source`, `from_url` and `ref_ignored` are gone. Files of `owner/.github` are printed as `owner/.github:FILE`.
+- `--path` takes a path, not a URL.
 
 ## Upgrading from 0.4
 
