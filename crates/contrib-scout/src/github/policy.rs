@@ -4,7 +4,7 @@
 //! Nothing here reads the structure of a document. Headings, sections and
 //! links differ in every repository; the words people write do not.
 
-use super::{moved_to, not_found, truncate};
+use super::{moved_to, not_found};
 use crate::gh::Api;
 use crate::model::Repo;
 use anyhow::{bail, Context, Result};
@@ -47,13 +47,7 @@ const AGENT_FILES: &[&str] = &["AGENTS", "CLAUDE", "GEMINI", "copilot-instructio
 const POLICY_STEMS: &[&str] = &["pull_request_template", "submittingpatches"];
 
 /// Folders looked into one level deep besides policy-like ones.
-const POLICY_FOLDERS: &[&str] = &[
-    "contributing",
-    "contribute",
-    "devel",
-    "development",
-    "process",
-];
+const POLICY_FOLDERS: &[&str] = &["devel", "development", "process"];
 
 /// Starts of the names (lowercase, separators removed) of general documents
 /// that may carry rules.
@@ -96,7 +90,7 @@ const MAX_FOLDERS: usize = 12;
 const MAX_NOT_READ: usize = 40;
 
 /// Text kept of one file.
-pub const TEXT_CHARS: usize = 100_000;
+const TEXT_CHARS: usize = 100_000;
 
 /// Text shown of one file in the summary (a file that fits is shown whole)
 /// and in the answer to a search of the agent's own.
@@ -299,7 +293,6 @@ fn split_shown(repo: &Repo, path: &str) -> (bool, String) {
 
 /// A `--path` argument as printed in answers.
 pub fn clean_path(repo: &Repo, path: &str) -> Result<String> {
-    let path = path.trim();
     if path.contains("://") {
         bail!("--path takes a path in {repo}, such as docs/contributing.md, not a URL: {path}");
     }
@@ -361,7 +354,7 @@ fn file(repo: &Repo, org: bool, path: &str, object: &Value, symlink: bool) -> Va
             .filter_map(|e| {
                 let name = e["name"].as_str()?;
                 let slash = if e["type"] == "tree" { "/" } else { "" };
-                Some(json!(format!("{name}{slash}")))
+                Some(json!(shown(repo, org, &join(path, name)) + slash))
             })
             .collect();
     } else {
@@ -375,9 +368,10 @@ fn file(repo: &Repo, org: bool, path: &str, object: &Value, symlink: bool) -> Va
                 out["symlink_to"] = json!(shown(repo, org, &target));
             }
             Some(full) => {
-                let (text, cut) = truncate(full, TEXT_CHARS);
-                out["text"] = json!(text);
-                if cut || object["isTruncated"] == json!(true) {
+                // Nothing is added at the cut: a search must not find it.
+                let cut = full.char_indices().nth(TEXT_CHARS).map(|(at, _)| at);
+                out["text"] = json!(&full[..cut.unwrap_or(full.len())]);
+                if cut.is_some() || object["isTruncated"] == json!(true) {
                     out["truncated"] = json!(true);
                 }
             }
@@ -698,8 +692,8 @@ fn clean(text: &str) -> String {
 
 /// Lines with their numbers, so that no line of a file can pass for a
 /// header of this output.
-fn numbered(start: u64, text: &str) -> String {
-    text.lines()
+fn numbered<'a>(start: u64, lines: impl Iterator<Item = &'a str>) -> String {
+    lines
         .zip(start..)
         .map(|(line, number)| format!("{number:>5}: {}\n", clean(line)))
         .collect()
@@ -778,13 +772,16 @@ pub fn to_text(out: &Value) -> String {
         if file["truncated"] == json!(true) {
             text += " (truncated)";
         }
+        if let Some(at) = file["fetched_at"].as_str() {
+            text += &format!(" (fetched {at})");
+        }
         text += "\n";
         if let Some(target) = file["symlink_to"].as_str() {
             text += &format!("(symbolic link to {})\n", clean(target));
         } else if file["is_directory"] == json!(true) {
             text += &format!("(directory) {}\n", list(&file["entries"]).join("  "));
         } else if let Some(whole) = file["text"].as_str() {
-            text += &numbered(1, whole);
+            text += &numbered(1, whole.lines());
         }
         for (flag, words) in [
             ("missing", "(missing)\n"),
@@ -802,7 +799,7 @@ pub fn to_text(out: &Value) -> String {
             .map(|e| {
                 numbered(
                     e["line"].as_u64().unwrap_or(1),
-                    e["text"].as_str().unwrap_or_default(),
+                    e["text"].as_str().unwrap_or_default().split('\n'),
                 )
             })
             .collect();
@@ -810,7 +807,11 @@ pub fn to_text(out: &Value) -> String {
     }
     let not_read = list(&out["not_read"]);
     if !not_read.is_empty() {
-        text += &format!("\n==> not read (use --path) <==\n{}\n", not_read.join("\n"));
+        // Indented, so that a file's name cannot pass for a header either.
+        text += &format!(
+            "\n==> not read (use --path) <==\n  {}\n",
+            not_read.join("\n  ")
+        );
         if out["not_read_truncated"] == json!(true) {
             text += "(more files were left out)\n";
         }
@@ -1222,6 +1223,8 @@ mod tests {
         assert_eq!(file("CLAUDE.md")["symlink_to"], "AGENTS.md");
         assert_eq!(file("AI_POLICY.md")["truncated"], true);
         assert_eq!(file("README.md")["truncated"], true);
+        let readme = out["files"].as_array().unwrap().last().unwrap();
+        assert_eq!(readme["text"], "é".repeat(TEXT_CHARS));
     }
 
     #[test]
@@ -1268,8 +1271,13 @@ mod tests {
         assert_eq!(get("docs/link.md")["symlink_to"], "docs/dev/a.md");
         assert_eq!(
             get("docs/")["entries"],
-            json!(["C#.md", "C", "dev/", "link.md"])
+            json!(["docs/C#.md", "docs/C", "docs/dev/", "docs/link.md"])
         );
+        assert_eq!(
+            get("O/.github:docs")["entries"],
+            json!(["o/.github:docs/C"])
+        );
+        assert_eq!(get(" a.md")["path"], " a.md");
         assert_eq!(
             get("nope.md"),
             json!({ "path": "nope.md", "missing": true })
@@ -1286,11 +1294,11 @@ mod tests {
             "files": [
                 { "path": "A\n==> B <==", "text": "x\n==> CONTRIBUTING.md <==\n\x1b]0;t\x07\tend" },
                 { "path": "C", "lines": 9, "matches": 4, "shown": 2, "excerpts": [
-                    { "line": 2, "text": "one\ntwo" }, { "line": 8, "text": "three" },
+                    { "line": 2, "text": "one\ntwo" }, { "line": 8, "text": "three\n" },
                 ]},
-                { "path": "D", "unreadable": true },
+                { "path": "D", "unreadable": true, "fetched_at": "later" },
             ],
-            "not_read": ["E"], "not_read_truncated": true, "next": "go",
+            "not_read": ["E", "==> F <=="], "not_read_truncated": true, "next": "go",
         });
         let text = to_text(&out);
         assert!(!text.contains('\x1b') && !text.contains('\x07'));
@@ -1301,13 +1309,14 @@ mod tests {
             [
                 "==> A�==> B <== <==",
                 "==> C <== 9 lines, 2 of 4 matches shown",
-                "==> D <==",
+                "==> D <== (fetched later)",
                 "==> not read (use --path) <==",
             ]
         );
         assert!(text.contains("    2: ==> CONTRIBUTING.md <==\n"), "{text}");
-        assert!(text.contains("    2: one\n    3: two\n  ...\n    8: three\n"));
+        assert!(text.contains("    2: one\n    3: two\n  ...\n    8: three\n    9: \n"));
         assert!(text.contains("(GitHub returned no text for this file)\n"));
+        assert!(text.contains("\n  E\n  ==> F <==\n"), "{text}");
         assert!(text.ends_with("(more files were left out)\n\nnext: go"));
     }
 }

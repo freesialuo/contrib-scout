@@ -639,13 +639,13 @@ impl App<'_> {
             || policy::read(self.api, repo),
         )?;
         let known = fetched.value["files"].as_array();
-        let known: Vec<&Value> = known.into_iter().flatten().collect();
+        let known = known.map(Vec::as_slice).unwrap_or_default();
         // A file asked for without a pattern is returned whole.
         let whole = !paths.is_empty() && grep.is_empty();
         let mut files: Vec<Value> = Vec::new();
         for path in &paths {
             if let Some(file) = known.iter().find(|file| file["path"] == path.as_str()) {
-                files.push((*file).clone());
+                files.push(file.clone());
                 continue;
             }
             let read = self.store.fetch(
@@ -659,7 +659,7 @@ impl App<'_> {
             files.push(file);
         }
         if paths.is_empty() {
-            files = known.into_iter().cloned().collect();
+            files = known.to_vec();
         }
         if !whole {
             files = files.iter().map(|file| search.show(file)).collect();
@@ -670,7 +670,7 @@ impl App<'_> {
         } else if whole {
             "Mark the repository when you know enough.".to_owned()
         } else {
-            "These are the lines matching `patterns`, not whole files. Search them with --grep, read one whole with --path, or use gh for anything else; then mark the repository.".to_owned()
+            "Files with `excerpts` show only lines that match `patterns`. Search the files with --grep, read one whole with --path, or use gh for anything else; then mark the repository.".to_owned()
         };
         if let Some(moved) = fetched.value["moved_to"].as_str() {
             next += &format!(" The repository moved to {moved}: read and mark it under that name.");
