@@ -49,7 +49,7 @@ CREATE TABLE marks (
     note      TEXT NOT NULL,
     tags      TEXT NOT NULL DEFAULT '[]',   -- JSON 字符串数组
     agent     TEXT NOT NULL,
-    marked_at INTEGER NOT NULL,   -- unix 秒
+    marked_at INTEGER NOT NULL,   -- unix 秒，由 SQLite 取当前时间；一次写入的所有目标时间相同
     PRIMARY KEY (repo, number)
 );
 ```
@@ -67,9 +67,10 @@ CREATE TABLE marks (
 
 ## 几个不显然的决定
 
-- **搜索参数不解析。** `search repos` 或 `search issues` 之后的内容全部属于 `gh`：程序在交给 clap 之前先在这个位置插入一个 `--`，所以 `gh` 的任何参数（包括以后新增的）和 agent 自己写的 `--` 都能原样到达。因此 `--agent` 和 `--db` 必须写在 `search` 之前。`--hide-marked` 是唯一自己的参数，只在 agent 的 `--` 之前按字面识别。
+- **搜索参数不解析。** `search repos` 或 `search issues` 之后的内容全部属于 `gh`：程序在交给 clap 之前先在这个位置插入一个 `--`，所以 `gh` 的任何参数（包括以后新增的）和 agent 自己写的 `--` 都能原样到达。因此 `--agent` 和 `--db` 必须写在 `search` 之前。`--hide-marked` 是唯一自己的参数，只在 agent 的 `--` 之前按字面识别；写在 `--` 之后会报错并说明该写在前面，否则 `gh` 会把它当成搜索词，安静地返回空结果。
 - **加字段而不是换字段。** `gh` 会合并重复的 `--json`，所以程序只在前面加一个 `--json`：agent 没写 `--json` 时是 `gh` 默认显示的列加 `url`，写了就只加能确定结果身份的字段（`fullName`，或 `repository` 和 `number`）。
-- **只检查输出，不检查参数。** `--jq` 和 `--template` 可以把输出改成任何样子。程序不看这些参数，只要求输出仍是带有身份字段的对象数组，否则报错，并建议改为把 contrib-scout 的输出交给管道处理。
+- **做不了的事报错，不加代码去凑。** `--web` 在运行 `gh` 之前就报错，并指向 `gh search ... --web`。`--jq` 和 `--template` 在 `gh` 里面执行，早于附加标记，所以按标记筛选要用管道处理 contrib-scout 的输出；它们可以把输出改成任何样子，程序不看这些参数，只要求输出仍是带有身份字段的对象数组，否则报错并给出同样的建议。
+- **`gh` 的意外写进 skill，不写进程序。** 实际使用中遇到的问题（例如 timeline 会列出 fork 里的 PR），由 skill 提醒 agent。
 - **输出和 `gh` 一致。** 搜索输出是 `gh` 在管道里打印的那种单行 JSON 数组，键按字母排序。`gh` 的报错原样转述；它在用法错误后打印的整段帮助会被去掉。
 - **旧文件原样使用。** 0.3 到 0.6 的数据库不迁移：只按列名读写 `marks` 表，不改 `user_version`，不动缓存表，0.6 仍然可以打开它。覆盖标记用 `INSERT OR REPLACE`，这样 0.6 的 `seen_at` 列会变回 NULL，0.6 不会把新标记当成是对着旧副本写的。新文件只有 `marks` 表，`user_version` 是 11，旧版本会拒绝它并提示升级。0.2 及更早的数据库不读也不动。
 - **不切换到 WAL。** 0.6 的并发报错（[#76](https://github.com/freesialuo/contrib-scout/issues/76)）只出在把新文件切到 WAL 的那一步。没有缓存就不需要 WAL，所以新文件保持 SQLite 的默认模式，旧文件保持原来的模式。写操作一开始就取写锁（`BEGIN IMMEDIATE`），遇到锁最多等 30 秒。测试让 24 个进程同时在新文件和 0.6 的文件上写标记。
