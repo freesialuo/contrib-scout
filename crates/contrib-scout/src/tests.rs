@@ -173,6 +173,26 @@ fn hide_marked_is_ours_wherever_it_stands_before_a_double_dash() {
 }
 
 #[test]
+fn only_unmarked_is_ours_too_with_or_without_hide_marked() {
+    for argv in [
+        &["cs", "search", "repos", "--only-unmarked", "q", "-L", "5"][..],
+        &["cs", "search", "repos", "q", "-L", "5", "--only-unmarked"],
+        &[
+            "cs",
+            "search",
+            "repos",
+            "--hide-marked",
+            "q",
+            "--only-unmarked",
+            "-L",
+            "5",
+        ],
+    ] {
+        assert_eq!(sent(argv)[4..], ["q", "-L", "5"], "{argv:?}");
+    }
+}
+
+#[test]
 fn the_agents_double_dash_reaches_gh() {
     let fields = "repository,number,state,title,labels,updatedAt,url";
     // First, in the middle, and with negative words behind it.
@@ -233,6 +253,7 @@ fn search_help_is_our_own_and_opens_nothing() {
     ] {
         let help = run(parse(argv).unwrap()).unwrap();
         assert!(help.contains("--hide-marked"), "{help}");
+        assert!(help.contains("--only-unmarked"), "{help}");
         assert!(help.contains("gh search"), "{help}");
     }
     assert!(run(parse(&["cs", "--db", dir, "tags"]).unwrap()).is_err());
@@ -376,6 +397,72 @@ fn hide_marked_leaves_out_skip_and_nothing_else() {
 }
 
 #[test]
+fn only_unmarked_leaves_out_every_result_with_a_mark_of_its_own() {
+    let path = db_path("only-unmarked");
+    // Each status on a repository with an unmarked issue, #5, and on an issue
+    // of o/none, which has no mark.
+    let statuses = ["skip", "info", "shortlist", "wip"];
+    for (n, status) in (1..).zip(statuses) {
+        let (repo, issue) = (format!("o/{status}"), format!("o/none#{n}"));
+        let mark = ["mark", &repo, &issue, "--status", status, "--note", status];
+        call(&path, &mark).unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    let find = |kind, printed: &[u8], flags: &[&str]| {
+        let mut args = q();
+        args.extend(flags.iter().map(|flag| (*flag).to_owned()));
+        search(&store, kind, &args, |_| Ok(printed.to_vec())).unwrap()
+    };
+
+    let printed = issues(&[
+        ("o/wip", 5),
+        ("o/none", 1),
+        ("o/skip", 5),
+        ("o/none", 2),
+        ("o/none", 5),
+        ("o/info", 5),
+        ("o/none", 3),
+        ("o/none", 4),
+        ("o/shortlist", 5),
+    ]);
+    let (results, hidden) = find(Kind::Issues, &printed, &["--only-unmarked"]);
+    let kept: Vec<_> = results
+        .iter()
+        .map(|r| (&r["repository"]["nameWithOwner"], &r["repo_mark"]["note"]))
+        .collect();
+    // In the order of gh, and with the mark of the repository.
+    assert_eq!(
+        json!(kept),
+        json!([
+            ["o/wip", "wip"],
+            ["o/none", null],
+            ["o/info", "info"],
+            ["o/shortlist", "shortlist"]
+        ])
+    );
+    assert_eq!(hidden, 5);
+    // The same as filtering what --hide-marked leaves, which it includes.
+    let (mut piped, _) = find(Kind::Issues, &printed, &["--hide-marked"]);
+    piped.retain(|result| result["mark"].is_null());
+    assert_eq!(results, piped);
+    let both = find(
+        Kind::Issues,
+        &printed,
+        &["--only-unmarked", "--hide-marked"],
+    );
+    assert_eq!(both, (results, hidden));
+
+    let printed = br#"[{"fullName":"o/wip"},{"fullName":"o/none"},{"fullName":"o/info"},
+        {"fullName":"o/new"},{"fullName":"o/shortlist"},{"fullName":"o/skip"}]"#;
+    let (results, hidden) = find(Kind::Repos, printed, &["--only-unmarked"]);
+    assert_eq!(
+        json!(results),
+        json!([{"fullName": "o/none", "mark": null}, {"fullName": "o/new", "mark": null}])
+    );
+    assert_eq!(hidden, 4);
+}
+
+#[test]
 fn output_that_is_not_a_list_of_results_is_an_error() {
     let store = Store::open(&db_path("reshaped")).unwrap();
     for (kind, printed) in [
@@ -418,6 +505,10 @@ fn output_that_is_not_a_list_of_results_is_an_error() {
             &["q", "--", "--hide-marked"][..],
             "--hide-marked goes before `--`",
         ),
+        (
+            &["q", "--", "--only-unmarked"],
+            "--only-unmarked goes before `--`",
+        ),
         (&["q", "--web"], "gh search repos ... --web"),
         (&["-w", "q"], "gh search repos ... --web"),
     ] {
@@ -429,7 +520,11 @@ fn output_that_is_not_a_list_of_results_is_an_error() {
     let args = ["--".to_owned(), "--web".to_owned()];
     assert!(search(&store, Kind::Repos, &args, |_| Ok(b"[]".to_vec())).is_ok());
     // A search for nothing is refused as gh refuses it, and not sent.
-    for args in [&[][..], &["--hide-marked".to_owned()]] {
+    for args in [
+        &[][..],
+        &["--hide-marked".to_owned()],
+        &["--only-unmarked".to_owned()],
+    ] {
         let error = search(&store, Kind::Repos, args, |_| panic!("sent")).unwrap_err();
         assert_eq!(error.to_string(), "specify search keywords or flags");
     }
@@ -502,12 +597,42 @@ fn mark_file_writes_each_entry_and_reports_what_it_replaced() {
 }
 
 #[test]
+fn mark_file_writes_entries_whose_expected_marks_are_still_there() {
+    let path = db_path("file-unchanged");
+    let file = path.with_file_name("marks.json");
+    let old = ["mark", "o/r#1", "o/r#2", "--status", "shortlist"];
+    call(&path, &old).unwrap();
+    let before = call(&path, &["marks"]).unwrap()["marks"].clone();
+    // One entry has nothing to expect, and is written as before.
+    let entries = json!([
+        {"target":"O/R#2","status":"info","note":"taken","tags":["x"],"if_unchanged":before[1]},
+        {"target":"o/r","status":"wip"},
+        {"target":"o/r#1","status":"wip","if_unchanged":before[0]}
+    ]);
+    std::fs::write(&file, entries.to_string()).unwrap();
+    let out = call(&path, &["mark", "--file", file.to_str().unwrap()]).unwrap();
+    assert_eq!(
+        out,
+        json!({
+            "marked": ["o/r#2", "o/r", "o/r#1"], "agent": "a",
+            "replaced": [before[1], before[0]]
+        })
+    );
+    let after = call(&path, &["marks", "o/r#2"]).unwrap()["marks"][0].clone();
+    assert_eq!(
+        (&after["status"], &after["note"], &after["tags"]),
+        (&json!("info"), &json!("taken"), &json!(["x"]))
+    );
+}
+
+#[test]
 fn mark_file_names_the_bad_entry_and_leaves_the_board_alone() {
     let path = db_path("bad-entry");
     let file = path.with_file_name("marks.json");
     call(&path, &["mark", "o/r#2", "--status", "wip"]).unwrap();
     let before = call(&path, &["marks"]).unwrap();
     let args = ["mark", "--file", file.to_str().unwrap()];
+    let expecting = |mark: Value| json!({"target":"o/r","status":"wip","if_unchanged":mark});
     for (bad, reason) in [
         (json!({"target":"o/r","status":"info"}), "note"),
         (json!({"target":"o/r","status":"skip","note":"  "}), "note"),
@@ -530,6 +655,18 @@ fn mark_file_names_the_bad_entry_and_leaves_the_board_alone() {
         (json!({"status":"wip"}), "target"),
         (json!({"target":"o/r","status":"wip","tag":["x"]}), "tag"),
         (json!(["o/r", "wip", "", []]), "object"),
+        // What `.marks[0]` gives for an unmarked target is not a missing field.
+        (expecting(Value::Null), "if_unchanged expects a JSON mark"),
+        (expecting(json!([])), "if_unchanged expects a JSON mark"),
+        (expecting(json!({"target":"o/r"})), "invalid if_unchanged"),
+        (
+            expecting(before["marks"][0].clone()),
+            "if_unchanged expects the mark for o/r",
+        ),
+        (
+            json!({"target":"o/r","status":"wip","if_unchaged":before["marks"][0]}),
+            "unknown field",
+        ),
     ] {
         let entries = json!([{"target":"o/r#2","status":"shortlist"}, bad]);
         std::fs::write(&file, entries.to_string()).unwrap();
@@ -593,6 +730,7 @@ fn mark_file_is_an_alternative_to_positional_marks() {
     for extra in [
         &["o/r"][..],
         &["--if-unchanged", "{}"],
+        &["--if-unmarked"],
         &["--status", "wip"],
         &["--note", ""],
         &["--tag", "x"],
@@ -740,19 +878,51 @@ fn if_unchanged_requires_one_target_and_its_complete_mark() {
     call(&path, &["mark", "o/r", "--status", "shortlist"]).unwrap();
     let before = call(&path, &["marks"]).unwrap();
     let saved = before["marks"][0].to_string();
-    for (targets, expected) in [
-        (&["o/r", "o/r#1"][..], saved.as_str()),
-        (&["o/r#1"], &saved),
-        (&["o/r"], "null"),
-        (&["o/r"], r#"{"target":"o/r","note":"partial"}"#),
-        (&["o/r"], "[]"),
+    for (targets, expected, reason) in [
+        (
+            &["o/r", "o/r#1"][..],
+            saved.as_str(),
+            "--if-unchanged requires exactly one target",
+        ),
+        (
+            &["o/r#1"],
+            &saved,
+            "--if-unchanged expects the mark for o/r#1",
+        ),
+        (
+            &["o/r"],
+            "null",
+            "--if-unchanged expects a JSON mark object",
+        ),
+        (
+            &["o/r"],
+            r#"{"target":"o/r","note":"partial"}"#,
+            "invalid --if-unchanged mark",
+        ),
+        (&["o/r"], "[]", "--if-unchanged expects a JSON mark object"),
     ] {
-        let mut args = vec!["mark", "--status", "wip", "--if-unchanged", expected];
-        args.extend(targets);
-        let error = call(&path, &args).unwrap_err();
-        assert!(error.to_string().contains("--if-unchanged"), "{error}");
-        assert_eq!(call(&path, &["marks"]).unwrap(), before);
+        for command in [&["mark", "--status", "wip"][..], &["unmark"]] {
+            let args = [command, targets, &["--if-unchanged", expected]].concat();
+            let error = call(&path, &args).unwrap_err();
+            assert_eq!(error.to_string(), reason);
+            assert_eq!(call(&path, &["marks"]).unwrap(), before);
+        }
     }
+}
+
+#[test]
+fn if_unmarked_is_for_one_target_and_no_other_check() {
+    let path = db_path("if-unmarked");
+    let args = ["mark", "o/r#1", "o/r#2", "--status", "wip", "--if-unmarked"];
+    let error = call(&path, &args).unwrap_err().to_string();
+    assert_eq!(error, "--if-unmarked requires exactly one target");
+    assert_eq!(call(&path, &["marks"]).unwrap()["total"], 0);
+    let mut args = vec!["cs", "mark", "o/r", "--status", "wip", "--if-unmarked"];
+    args.extend(["--if-unchanged", "{}"]);
+    assert_eq!(
+        parse(&args).err().unwrap().kind(),
+        ErrorKind::ArgumentConflict
+    );
 }
 
 #[test]
@@ -764,13 +934,21 @@ fn if_unchanged_does_not_treat_unreadable_tags_as_empty() {
     other
         .execute("UPDATE marks SET tags = 'broken'", [])
         .unwrap();
-    let args = ["mark", "o/r", "--status", "wip", "--if-unchanged", &saved];
-    let error = call(&path, &args).unwrap_err();
-    assert!(format!("{error:#}").contains("invalid tags"), "{error:#}");
-    let tags: String = other
-        .query_row("SELECT tags FROM marks", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(tags, "broken");
+    let file = path.with_file_name("marks.json");
+    let entry = format!(r#"[{{"target":"o/r","status":"wip","if_unchanged":{saved}}}]"#);
+    std::fs::write(&file, entry).unwrap();
+    for args in [
+        &["mark", "o/r", "--status", "wip", "--if-unchanged", &saved][..],
+        &["mark", "--file", file.to_str().unwrap()],
+        &["unmark", "o/r", "--if-unchanged", &saved],
+    ] {
+        let error = call(&path, args).unwrap_err();
+        assert!(format!("{error:#}").contains("invalid tags"), "{error:#}");
+        let tags: String = other
+            .query_row("SELECT tags FROM marks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(tags, "broken");
+    }
 }
 
 #[test]
@@ -1003,15 +1181,64 @@ fn with_repo_keeps_parent_marks_separate_from_the_requested_targets() {
         assert_eq!(out, plain, "{filters:?}");
     }
 
-    // Only explicitly named issues contribute parents.
+    // A repository contributes no parent.
     let out = call(&path, &["marks", "o/a", "--with-repo"]).unwrap();
     assert_eq!(out["repo_marks"], json!({}));
-    // A listing names no issue: an error, not an empty answer.
-    let error = call(&path, &["marks", "--status", "skip", "--with-repo"]).unwrap_err();
-    assert!(
-        error.to_string().starts_with("--with-repo needs"),
-        "{error}"
-    );
+}
+
+#[test]
+fn with_repo_adds_the_parents_of_the_issues_a_listing_returns() {
+    let path = db_path("listed-repo-marks");
+    let mark = ["mark", "--status"];
+    // Another agent's mark on the repository, which no filter below matches.
+    let db = path.to_str().unwrap();
+    let rules = [
+        "cs", "--db", db, "--agent", "b", "mark", "O/A", "--status", "info", "--note", "one PR",
+    ];
+    run(parse(&rules).unwrap()).unwrap();
+    for rest in [
+        &["skip", "--note", "no PRs", "o/c", "o/d"][..],
+        &["shortlist", "--tag", "ready", "O/A#1", "o/a#2", "o/b#3"],
+    ] {
+        call(&path, &[&mark, rest].concat()).unwrap();
+    }
+    let rules = &call(&path, &["marks", "o/a"]).unwrap()["marks"][0];
+    assert_eq!(rules["agent"], "b");
+
+    let both = json!({"o/a": rules, "o/b": null});
+    for (filters, total, rows, expected) in [
+        (&["--status", "shortlist", "--limit", "0"][..], 3, 3, &both),
+        (&["--tag", "ready"], 3, 3, &both),
+        (&["--by", "a"], 5, 5, &both),
+        (&[], 6, 6, &both),
+        // Only the rows that are left count: here o/a#1, then o/b#3.
+        (
+            &["--status", "shortlist", "--limit", "1"],
+            3,
+            1,
+            &json!({"o/a": rules}),
+        ),
+        (
+            &["--tag", "ready", "--repo", "O/B"],
+            1,
+            1,
+            &json!({"o/b": null}),
+        ),
+        // Repositories only, and nothing at all.
+        (&["--status", "skip"], 2, 2, &json!({})),
+        (&["--status", "wip"], 0, 0, &json!({})),
+    ] {
+        let mut args = [&["marks"], filters].concat();
+        let plain = call(&path, &args).unwrap();
+        assert_eq!(plain["total"], total, "{filters:?}");
+        assert_eq!(plain["marks"].as_array().unwrap().len(), rows);
+        assert_eq!(plain.get("repo_marks"), None);
+        args.push("--with-repo");
+        let mut out = call(&path, &args).unwrap();
+        let repo_marks = out.as_object_mut().unwrap().remove("repo_marks").unwrap();
+        assert_eq!(&repo_marks, expected, "{filters:?}");
+        assert_eq!(out, plain, "{filters:?}");
+    }
 }
 
 #[test]
@@ -1023,6 +1250,17 @@ fn with_repo_reads_the_parent_in_the_same_snapshot() {
     let out = lookup();
     assert_eq!(out["unmarked"], json!(["o/r#1"]));
     assert_eq!(out["repo_marks"]["o/r"]["note"], "old");
+    assert_eq!(lookup()["repo_marks"], json!({"o/r": null}));
+}
+
+#[test]
+fn with_repo_reads_a_listing_and_its_parents_in_the_same_snapshot() {
+    let path = wal_db("listing-snapshot");
+    call(&path, &["mark", "o/r", "--status", "info", "--note", "old"]).unwrap();
+    call(&path, &["mark", "o/r#1", "--status", "shortlist"]).unwrap();
+    let lookup = || call(&path, &["marks", "--status", "shortlist", "--with-repo"]).unwrap();
+    write_after_first_read(&path, &["unmark", "o/r"]);
+    assert_eq!(lookup()["repo_marks"]["o/r"]["note"], "old");
     assert_eq!(lookup()["repo_marks"], json!({"o/r": null}));
 }
 

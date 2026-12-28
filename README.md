@@ -103,6 +103,7 @@ contrib-scout unmark owner/repo#151
 contrib-scout marks --repo owner/repo         # a repository and its issues, newest 100 (`--limit 0`: all)
 contrib-scout marks o/a o/b o/c               # batch lookup; `unmarked` lists those without a mark
 contrib-scout marks o/a#12 o/a#14 --with-repo # include the mark on o/a once
+contrib-scout marks --status shortlist --with-repo --limit 0 # the shortlist, with the marks on its repositories
 contrib-scout marks --tag ai:banned
 contrib-scout tags                            # tags in use, to reuse rather than invent synonyms
 ```
@@ -111,14 +112,15 @@ contrib-scout tags                            # tags in use, to reuse rather tha
 
 - Without `--json` the fields are the columns `gh` shows by default, and `url`: `fullName,description,visibility,updatedAt,url` for repositories, `repository,number,state,title,labels,updatedAt,url` for issues.
 - With `--json` the fields are the ones asked for, and those that name the result (`fullName`, or `repository` and `number`).
-- `--hide-marked` is the one flag `gh` does not have. It leaves out results whose mark, or whose repository's mark, is `skip`, and says on stderr how many: an option for when there are too many results, since it also hides the reasons. It goes before a `--`; behind one it is an error.
-- `--jq` and `--template` run inside `gh`, before the marks are added: to filter on marks, pipe the output instead. With them the output must still be a list of results, or the command fails.
+- `--hide-marked` and `--only-unmarked` are the two flags `gh` does not have. `--hide-marked` leaves out results whose mark, or whose repository's mark, is `skip`: an option for when there are too many results, since it also hides the reasons. `--only-unmarked` does the same, and leaves out every other result with a mark of its own, to show what no agent has marked yet. An unmarked issue stays, with its `repo_mark`, even if its repository has `info`, `shortlist` or `wip`. With both flags, `--only-unmarked` applies.
+- These two filter the results `gh` returned and fetch no others: stderr says how many they left out, and if that is all of them, you get `[]` even if more matches exist. They go before a `--`; behind one they are an error.
+- `--jq` and `--template` run inside `gh`, before the marks are added: for other filters on marks, pipe the output instead. In PowerShell 5.1, put the part before the filter in parentheses, or it sees all results as one: `(contrib-scout search ... | ConvertFrom-Json) | Where-Object { ... }`. With `--jq` or `--template` the output must still be a list of results, or the command fails.
 - `--web` is an error: contrib-scout cannot open a browser, `gh search ... --web` can.
 - Query qualifiers are separate words, as for `gh`: `"repo:o/r is:open"` in one pair of quotes fails. Put negative words after `--`.
 - For PowerShell 5.1, write `'--'`, lists such as `'title,assignees'` and words such as `'-label:bug'` or `'>10'` in quotes, as above: it drops a bare `--` on the way to the npm launcher, splits `a,b` in two and breaks `-label:bug` apart. In a `--note`, write your own words without quotes of either kind: a quote or an apostrophe can end the text early, and the shell would run the rest. The quoted forms work in Git Bash and PowerShell alike.
 - GitHub allows 30 search requests a minute for an account, shared by all its agents. Every 100 results take one, so `--limit 300` can take three. An error from `gh` is reported as `gh` words it.
 
-`marks --with-repo` needs issues named on the command line. It adds a `repo_marks` object for the issues you name, even those without a mark. Each lowercase `owner/repo` appears once, with its mark or `null`. Filters and `--limit` do not affect this object, and the extra marks do not count toward `total`.
+`marks --with-repo` adds a `repo_marks` object with the marks on the repositories of the issues in `marks`. Each lowercase `owner/repo` appears once, with its mark or `null`. A repository's mark need not match the filters, and `repo_marks` does not change `total`. If you name targets, the object covers every issue you name, even one without a mark or left out by a filter or `--limit`.
 
 `mark`, `unmark`, `marks` and `tags` print a JSON object. An error prints `{"error": ...}` and exits 1, or 2 when the command line itself could not be read. `--agent` and `--db` (or `CONTRIB_SCOUT_AGENT` and `CONTRIB_SCOUT_DB`) go before the command.
 
@@ -137,6 +139,8 @@ contrib-scout tags                            # tags in use, to reuse rather tha
 
 Each entry needs `target` and `status`. A one-line `note` is required for `info` and `skip`. Omitted notes and tags default to `""` and `[]`. Use `--file` on its own after `mark`. An invalid entry or a repeated target (even under a different spelling) fails the whole batch. Entries are numbered from 1. The answer lists the targets in `marked`, the writer in `agent` and the previous marks in `replaced`, in input order.
 
+An entry can also have `if_unchanged`, the complete mark you read for its target from `marks` or `search`. If one of these marks changed or was removed, nothing in the file is written, and the error names the entry. Entries without the field are written over any mark. `null` is an error, so leave the field out for a target that had no mark.
+
 ### Check a mark before replacing it
 
 For one target, pass the complete JSON mark you read from `marks` or `search` to `mark --if-unchanged`. For example, in Bash with `jq`, save the mark before you start reviewing the issue.
@@ -147,17 +151,33 @@ before=$(contrib-scout marks owner/repo#12 | jq -ec '.marks[0]')
 contrib-scout mark owner/repo#12 --status wip --keep-details --if-unchanged "$before"
 ```
 
-Use `--if-unchanged -` to read the object from standard input. The check works with `--keep-details` or new details. It cannot be combined with `--file`. A target without a mark cannot be checked.
+Use `--if-unchanged -` to read the object from standard input. The check works with `--keep-details` or new details. It cannot be combined with `--file`, whose entries have their own `if_unchanged`.
 
-PowerShell 5.1 takes the quotes out of a JSON argument, and its pipes change non-ASCII text unless both encodings are UTF-8. Set them, then pipe the mark in:
+`unmark` takes the same option for one target, so that cleaning up does not remove what someone else wrote in the meantime. Save your mark right after you write it, and check that its `agent` is you.
+
+```sh
+mine=$(contrib-scout marks owner/repo#12 | jq -ec '.marks[0]')
+# When you stop working on the issue
+contrib-scout unmark owner/repo#12 --if-unchanged "$mine"
+```
+
+If the target had no mark when you read it, `contrib-scout mark owner/repo#12 --status wip --if-unmarked` writes yours only if there is still none. A mark on the repository does not count as one on its issue. The option is for one target, without `--if-unchanged` or `--file`.
+
+In PowerShell, pipe the mark in. Version 5.1 takes the quotes out of a JSON argument, and the pipes can change non-ASCII text unless both encodings are UTF-8. PowerShell 7 also turns a note that looks like a date, such as `2026-12-24T02:00:00+03:00`, into one and writes it back in another form, which is then a false conflict. `-DateKind String` prevents that from 7.5 on. PowerShell 5.1 leaves the note alone. In 7.0 to 7.4, which lack the option, the example stops with an error: update, or use 5.1 or Bash.
+
+The example needs one shell from reading to writing. Otherwise keep `$before` in a UTF-8 file outside the checkout you work in, as the [skill](skills/contrib-scout/SKILL.md#in-powershell) does.
 
 ```powershell
 [Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)
-$before = (contrib-scout marks owner/repo#12 | ConvertFrom-Json).marks[0] | ConvertTo-Json -Compress
+$asText = if ($PSVersionTable.PSVersion.Major -gt 5) { @{ DateKind = 'String' } } else { @{} }
+$read = contrib-scout marks owner/repo#12 | ConvertFrom-Json @asText
+if (!$read.marks) { throw "No mark to compare. $($read.error)" }
+$before = $read.marks[0] | ConvertTo-Json -Compress
+# After reviewing the issue
 $before | contrib-scout mark owner/repo#12 --status wip --keep-details --if-unchanged -
 ```
 
-The write transaction compares every field, so even a note edited in the same second counts as a change. A match gives the usual answer. If the mark changed or was removed, the command writes nothing and exits 1. The JSON error includes `"code":"mark_conflict"` and `current`, the mark at the time of the check or `null` if it was removed. Without the option, writes remain unconditional.
+All these checks run in the write transaction and compare every field, so even a note edited in the same second counts as a change. A match gives the usual answer. Otherwise the command changes nothing and exits 1. The JSON error includes `"code":"mark_conflict"` and `current`, the mark at the time of the check or `null` if it was removed. Without a check, writes and removals remain unconditional.
 
 ### Where the marks are
 

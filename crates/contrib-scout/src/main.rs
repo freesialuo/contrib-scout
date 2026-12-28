@@ -49,14 +49,19 @@ enum Command {
     /// With --json they are the ones you ask for, and those that name the
     /// result (`fullName`, or `repository` and `number`).
     ///
-    /// --hide-marked is the one flag `gh` does not have: it leaves out the
-    /// results whose mark, or whose repository's mark, is `skip`, and says on
-    /// stderr how many. --agent and --db go before `search`.
+    /// Two flags are not from `gh`, and say on stderr how many of the results
+    /// they left out. --hide-marked leaves out those whose mark, or whose
+    /// repository's mark, is `skip`. --only-unmarked does the same, and leaves
+    /// out every other result with a mark of its own: an unmarked issue stays
+    /// even if its repository has `info`, `shortlist` or `wip`. With both,
+    /// --only-unmarked applies.
     ///
-    /// --jq and --template run inside `gh`, before the marks are added: to
-    /// filter on marks, pipe the output of this command instead.
+    /// --agent and --db go before `search`.
+    ///
+    /// --jq and --template run inside `gh`, before the marks are added: for
+    /// other filters on marks, pipe the output of this command instead.
     #[command(
-        override_usage = "contrib-scout search <repos|issues> [--hide-marked] [FLAGS AND WORDS OF gh search]"
+        override_usage = "contrib-scout search <repos|issues> [--hide-marked] [--only-unmarked] [FLAGS AND WORDS OF gh search]"
     )]
     Search {
         kind: Kind,
@@ -74,7 +79,8 @@ enum Command {
         targets: Vec<Target>,
         #[arg(long, value_enum, required_unless_present = "file")]
         status: Option<Status>,
-        /// Instead, read a UTF-8 JSON array of marks (target, status, optional note and tags).
+        /// Instead, read a UTF-8 JSON array of marks (target, status, optional
+        /// note, tags and if_unchanged).
         #[arg(long, conflicts_with_all = ["targets", "status", "note", "tags"])]
         file: Option<PathBuf>,
         /// Change status but keep each target's own note and tags (empty if unmarked).
@@ -84,6 +90,9 @@ enum Command {
         /// object from marks or search. Use - to read the object from stdin.
         #[arg(long, value_name = "MARK", conflicts_with = "file")]
         if_unchanged: Option<String>,
+        /// Mark one target only if it has no mark.
+        #[arg(long, conflicts_with_all = ["file", "if_unchanged"])]
+        if_unmarked: bool,
         /// What you found and where, in one line of your own words (required
         /// for skip and info).
         #[arg(long, default_value = "")]
@@ -97,13 +106,18 @@ enum Command {
     Unmark {
         #[arg(required = true)]
         targets: Vec<Target>,
+        /// Remove the mark on one target only if it still matches this complete
+        /// JSON object from marks or search. Use - to read the object from stdin.
+        #[arg(long, value_name = "MARK")]
+        if_unchanged: Option<String>,
     },
     /// List marks, newest first.
     Marks {
         /// Only these targets (owner/repo or owner/repo#123).
         targets: Vec<Target>,
-        /// Include `repo_marks` for explicitly named issues, keyed by owner/repo
-        /// (null if unmarked). Filters and --limit do not apply to these marks.
+        /// Add `repo_marks`: the marks on the repositories of the issues listed,
+        /// keyed by owner/repo (null if unmarked). With targets, of every issue
+        /// named, even one left out by a filter or --limit.
         #[arg(long)]
         with_repo: bool,
         /// Only this repository and its issues.
@@ -274,8 +288,14 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
             let program = std::env::var_os("CONTRIB_SCOUT_GH").unwrap_or_else(|| "gh".into());
             let (results, hidden) = search(&store, kind, &args, |args| gh::run(&program, args))?;
             if hidden > 0 {
+                // With both flags, the one that leaves out more.
+                let filter = if flags(&args).iter().any(|arg| arg == "--only-unmarked") {
+                    "--only-unmarked"
+                } else {
+                    "--hide-marked"
+                };
                 eprintln!(
-                    "contrib-scout: --hide-marked left out {hidden} of {} results",
+                    "contrib-scout: {filter} left out {hidden} of {} results",
                     hidden + results.len()
                 );
             }
@@ -288,6 +308,7 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
             file,
             keep_details,
             if_unchanged,
+            if_unmarked,
             note,
             tags,
         } => {
@@ -299,28 +320,27 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
             }
             if let Some(path) = file {
                 let entries = mark::read_file(&path)?;
-                let replaced = store.set_marks(entries.iter().map(|(t, c)| (t, c)), agent, None)?;
+                let replaced = store.set_marks(entries.iter().map(|(t, c)| (t, c)), agent)?;
                 let marked: Vec<_> = entries.iter().map(|(t, _)| t.to_string()).collect();
                 json!({ "marked": marked, "agent": agent, "replaced": replaced })
             } else {
                 let status = status.expect("clap requires --status without --file");
-                let change = if keep_details {
+                let mut change = if keep_details {
                     mark::Change {
                         status,
                         details: None,
+                        expected: None,
                     }
                 } else {
                     mark::Change::new(status, &note, &tags)?
                 };
-                let expected = if_unchanged
-                    .map(|input| mark::read_expected(input, &targets))
-                    .transpose()?;
+                if if_unmarked {
+                    change.expected = Some(mark::if_unmarked(&targets)?);
+                } else if let Some(input) = if_unchanged {
+                    change.expected = Some(mark::if_unchanged(input, &targets)?);
+                }
                 let targets = unique(targets);
-                let replaced = store.set_marks(
-                    targets.iter().map(|t| (t, &change)),
-                    agent,
-                    expected.as_ref(),
-                )?;
+                let replaced = store.set_marks(targets.iter().map(|t| (t, &change)), agent)?;
                 let marked: Vec<String> = targets.iter().map(Target::to_string).collect();
                 let mut out = json!({
                     "marked": marked,
@@ -336,7 +356,15 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
                 out
             }
         }
-        Command::Unmark { targets } => json!({ "removed": store.unmark(&unique(targets))? }),
+        Command::Unmark {
+            targets,
+            if_unchanged,
+        } => {
+            let expected = if_unchanged
+                .map(|input| mark::if_unchanged(input, &targets))
+                .transpose()?;
+            json!({ "removed": store.unmark(&unique(targets), expected.as_ref())? })
+        }
         Command::Marks {
             targets,
             with_repo,
@@ -346,30 +374,12 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
             tag,
             limit,
         } => {
-            if with_repo && targets.is_empty() {
-                bail!("--with-repo needs the issues by name: contrib-scout marks owner/repo#12 --with-repo");
-            }
             let tag = tag.map(|t| model::normalize_tag(&t)).transpose()?;
             let targets = unique(targets);
             let wanted: Vec<String> = targets.iter().map(Target::to_string).collect();
             let snapshot = store.read_snapshot()?;
-            let marks = store.marks(repo.as_ref())?;
-            // Missing targets and parent marks depend only on the targets named.
-            let mut unmarked = Vec::new();
-            let mut repo_marks = BTreeMap::new();
-            for target in &targets {
-                if store.mark(target)?.is_none() {
-                    unmarked.push(target.to_string());
-                }
-                if let (true, Target::Issue(repo, _)) = (with_repo, target) {
-                    if let Entry::Vacant(parent) = repo_marks.entry(repo.key()) {
-                        parent.insert(store.mark(&Target::Repo(repo.clone()))?);
-                    }
-                }
-            }
-            snapshot.commit()?;
-
-            let mut marks: Vec<Mark> = marks
+            let mut marks: Vec<Mark> = store
+                .marks(repo.as_ref())?
                 .into_iter()
                 .filter(|m| wanted.is_empty() || wanted.contains(&m.target))
                 .filter(|m| by.as_ref().is_none_or(|b| &m.agent == b))
@@ -382,11 +392,34 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
             }
             let mut out = json!({ "total": total, "marks": marks });
             if !targets.is_empty() {
+                // Depends only on the targets, not on the filters.
+                let mut unmarked = Vec::new();
+                for target in &targets {
+                    if store.mark(target)?.is_none() {
+                        unmarked.push(target.to_string());
+                    }
+                }
                 out["unmarked"] = json!(unmarked);
             }
             if with_repo {
+                // The issues named, marked or not; without targets, those listed.
+                let issues: Vec<Target> = if targets.is_empty() {
+                    let listed = marks.iter().map(|m| m.target.parse());
+                    listed.collect::<Result<_>>()?
+                } else {
+                    targets
+                };
+                let mut repo_marks = BTreeMap::new();
+                for target in issues {
+                    if let Target::Issue(repo, _) = target {
+                        if let Entry::Vacant(parent) = repo_marks.entry(repo.key()) {
+                            parent.insert(store.mark(&Target::Repo(repo))?);
+                        }
+                    }
+                }
                 out["repo_marks"] = json!(repo_marks);
             }
+            snapshot.commit()?;
             out
         }
         Command::Tags => {
@@ -416,10 +449,13 @@ fn unique(mut targets: Vec<Target>) -> Vec<Target> {
     targets
 }
 
-/// `gh search` with the agent's arguments as given, except that
-/// `--hide-marked` is ours and the fields that name a result are added.
-/// Returns the results `gh` printed, in its order, each with its marks, and
-/// how many `--hide-marked` left out.
+/// The flags of `search` that `gh` does not have.
+const FILTERS: [&str; 2] = ["--hide-marked", "--only-unmarked"];
+
+/// `gh search` with the agent's arguments as given, except that `FILTERS`
+/// are ours and the fields that name a result are added. Returns the results
+/// `gh` printed, in its order, each with its marks, and how many the filter
+/// left out.
 fn search(
     store: &Store,
     kind: Kind,
@@ -435,10 +471,12 @@ fn search(
             kind.as_str()
         );
     }
-    if words.iter().any(|arg| arg == "--hide-marked") {
-        bail!("--hide-marked goes before `--`: behind it, gh would search for it as a word");
+    let ours = |arg: &&String| FILTERS.contains(&arg.as_str());
+    if let Some(filter) = words.iter().find(ours) {
+        bail!("{filter} goes before `--`: behind it, gh would search for it as a word");
     }
-    let hide = flags.iter().any(|arg| arg == "--hide-marked");
+    let hide = flags.iter().any(|arg| ours(&arg));
+    let only_unmarked = flags.iter().any(|arg| arg == "--only-unmarked");
     let fields = if flags
         .iter()
         .any(|arg| arg == "--json" || arg.starts_with("--json="))
@@ -450,7 +488,7 @@ fn search(
     let mut sent: Vec<String> = ["search", kind.as_str(), "--json", fields]
         .map(String::from)
         .to_vec();
-    sent.extend(flags.iter().filter(|arg| *arg != "--hide-marked").cloned());
+    sent.extend(flags.iter().filter(|arg| !ours(arg)).cloned());
     sent.extend_from_slice(words);
     if sent.len() == 4 {
         // gh refuses a search for nothing, but would take our --json for a flag.
@@ -491,7 +529,8 @@ fn search(
             Some(number) => store.mark(&Target::Issue(repo, number))?,
             None => None,
         };
-        if hide && (skipped(&repo_mark) || skipped(&mark)) {
+        let own = if number.is_some() { &mark } else { &repo_mark };
+        if hide && (skipped(&repo_mark) || skipped(&mark)) || only_unmarked && own.is_some() {
             hidden += 1;
             continue;
         }

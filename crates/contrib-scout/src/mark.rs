@@ -3,7 +3,7 @@
 use crate::model::{normalize_tag, Status, Target};
 use crate::store::Mark;
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use std::collections::HashSet;
 use std::path::Path;
@@ -12,6 +12,8 @@ pub struct Change {
     pub status: Status,
     /// None keeps this target's details from the row read under the write lock.
     pub details: Option<Details>,
+    /// None writes over whatever is there.
+    pub expected: Option<Expected>,
 }
 
 impl Change {
@@ -26,6 +28,7 @@ impl Change {
         Ok(Self {
             status,
             details: Some(Details { note, tags }),
+            expected: None,
         })
     }
 
@@ -44,25 +47,57 @@ pub struct Details {
     pub tags: Vec<String>,
 }
 
-/// Read the original mark verbatim, before taking the write lock.
-pub fn read_expected(input: String, targets: &[Target]) -> Result<Mark> {
-    let [target] = targets else {
-        bail!("--if-unchanged requires exactly one target");
-    };
+/// What the caller read on a target, to be compared under the write lock.
+pub struct Expected {
+    /// None: the target had no mark.
+    pub mark: Option<Mark>,
+    /// The error when something else is there.
+    pub conflict: String,
+}
+
+impl Expected {
+    /// The original mark verbatim. `option` is where the caller gave it.
+    fn unchanged(option: &str, text: &str, target: &Target) -> Result<Self> {
+        if !text.starts_with('{') {
+            bail!("{option} expects a JSON mark object");
+        }
+        let mark: Mark =
+            serde_json::from_str(text).with_context(|| format!("invalid {option} mark"))?;
+        if mark.target != target.to_string() {
+            bail!("{option} expects the mark for {target}");
+        }
+        Ok(Self {
+            mark: Some(mark),
+            conflict: format!("{option}: the mark changed or was removed"),
+        })
+    }
+}
+
+fn one_target<'a>(option: &str, targets: &'a [Target]) -> Result<&'a Target> {
+    match targets {
+        [target] => Ok(target),
+        _ => bail!("{option} requires exactly one target"),
+    }
+}
+
+pub fn if_unmarked(targets: &[Target]) -> Result<Expected> {
+    one_target("--if-unmarked", targets)?;
+    Ok(Expected {
+        mark: None,
+        conflict: "--if-unmarked: the target has a mark".into(),
+    })
+}
+
+/// Reads the value of `--if-unchanged`, before taking the write lock.
+pub fn if_unchanged(input: String, targets: &[Target]) -> Result<Expected> {
+    let target = one_target("--if-unchanged", targets)?;
     let text = if input == "-" {
         std::io::read_to_string(std::io::stdin()).context("reading --if-unchanged from stdin")?
     } else {
         input
     };
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text).trim_start();
-    if !text.starts_with('{') {
-        bail!("--if-unchanged expects a JSON mark object");
-    }
-    let mark: Mark = serde_json::from_str(text).context("invalid --if-unchanged mark")?;
-    if mark.target != target.to_string() {
-        bail!("--if-unchanged expects the mark for {target}");
-    }
-    Ok(mark)
+    Expected::unchanged("--if-unchanged", text, target)
 }
 
 fn checked_note(status: Status, note: &str) -> Result<&str> {
@@ -78,16 +113,23 @@ fn checked_note(status: Status, note: &str) -> Result<&str> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Entry {
+struct Entry<'a> {
     target: String,
     status: String,
     #[serde(default)]
     note: String,
     #[serde(default)]
     tags: Vec<String>,
+    #[serde(default, borrow, deserialize_with = "present")]
+    if_unchanged: Option<&'a RawValue>,
 }
 
-fn entry(raw: &RawValue, seen: &mut HashSet<Target>) -> Result<(Target, Change)> {
+/// Some for `null` too: only a missing field means there is nothing to check.
+fn present<'de, D: Deserializer<'de>>(field: D) -> Result<Option<&'de RawValue>, D::Error> {
+    Deserialize::deserialize(field).map(Some)
+}
+
+fn entry(number: usize, raw: &RawValue, seen: &mut HashSet<Target>) -> Result<(Target, Change)> {
     if !raw.get().starts_with('{') {
         bail!("expected a mark object");
     }
@@ -96,7 +138,12 @@ fn entry(raw: &RawValue, seen: &mut HashSet<Target>) -> Result<(Target, Change)>
     if !seen.insert(target.clone()) {
         bail!("duplicate target {target}");
     }
-    let change = Change::new(entry.status.parse()?, &entry.note, &entry.tags)?;
+    let mut change = Change::new(entry.status.parse()?, &entry.note, &entry.tags)?;
+    if let Some(mark) = entry.if_unchanged {
+        let mut expected = Expected::unchanged("if_unchanged", mark.get(), &target)?;
+        expected.conflict = format!("entry {number} ({target}): {}", expected.conflict);
+        change.expected = Some(expected);
+    }
     Ok((target, change))
 }
 
@@ -115,7 +162,9 @@ pub fn read_file(path: &Path) -> Result<Vec<(Target, Change)>> {
         .into_iter()
         .enumerate()
         .map(|(i, raw)| {
-            entry(raw, &mut seen).with_context(|| format!("{}, entry {}", path.display(), i + 1))
+            let number = i + 1;
+            entry(number, raw, &mut seen)
+                .with_context(|| format!("{}, entry {number}", path.display()))
         })
         .collect()
 }

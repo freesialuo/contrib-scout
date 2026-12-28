@@ -262,6 +262,16 @@ fn invalid_issue_numbers_leave_the_board_unchanged() {
     }
 }
 
+#[test]
+fn a_listing_with_repository_marks_never_asks_gh() {
+    let db = temp_dir("local").join("state.db");
+    mark_repo_and_last_issue(&db);
+    // `run` names a gh that does not exist.
+    let (code, answer) = run(&db, &["marks", "--limit", "0", "--with-repo"]);
+    assert_eq!(code, Some(0), "{answer}");
+    assert_eq!(answer["repo_marks"]["o/r"]["target"], "o/r");
+}
+
 /// A stand-in for `gh` in `dir`. It records its arguments on one line in
 /// `args.txt` and the environment this tool sets in `env.txt`, then prints
 /// `out.json`; or, when `fail.txt` exists, prints that to stderr and fails.
@@ -407,6 +417,25 @@ fn a_search_is_gh_search_with_the_marks_added() {
         "contrib-scout: --hide-marked left out 1 of 2 results"
     );
 
+    // --only-unmarked too. With both, it is the one that applied.
+    let mark = ["--agent", "a", "mark", "o/r#3", "--status", "wip"];
+    assert_eq!(run(&db, &mark).0, Some(0));
+    for args in [
+        &["search", "issues", "q", "--only-unmarked"][..],
+        &["search", "issues", "q", "--only-unmarked", "--hide-marked"],
+    ] {
+        let output = search(args);
+        assert_eq!(answer(&output), (Some(0), json!([])));
+        assert_eq!(
+            recorded(&dir, "args.txt"),
+            "search issues --json repository,number,state,title,labels,updatedAt,url q"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).trim(),
+            "contrib-scout: --only-unmarked left out 2 of 2 results"
+        );
+    }
+
     // An error is reported as gh words it.
     std::fs::write(
         dir.join("fail.txt"),
@@ -505,20 +534,25 @@ fn if_unchanged_compares_details_even_in_the_same_second() {
         assert_eq!(other.execute(sql, []).unwrap(), 1);
         let current = read();
         assert_eq!(current["marked_at"], expected["marked_at"]);
-        let output = command(&db)
-            .args(update)
-            .args(["--if-unchanged", &expected.to_string()])
-            .output()
-            .unwrap();
-        let (code, conflict) = answer(&output);
-        assert_eq!(code, Some(1), "{conflict}");
-        assert_eq!(conflict["code"], "mark_conflict");
-        assert!(conflict["error"]
-            .as_str()
-            .unwrap()
-            .contains("--if-unchanged"));
-        assert_eq!(conflict["current"], current);
-        assert_eq!(read(), current);
+        for change in [&update[..], &["unmark", "O/R#1"]] {
+            let output = command(&db)
+                .args(change)
+                .args(["--if-unchanged", &expected.to_string()])
+                .output()
+                .unwrap();
+            assert_eq!(
+                answer(&output),
+                (
+                    Some(1),
+                    json!({
+                        "error": "--if-unchanged: the mark changed or was removed",
+                        "code": "mark_conflict",
+                        "current": current
+                    })
+                )
+            );
+            assert_eq!(read(), current);
+        }
     }
 
     // Without the check, anyone can still replace the mark.
@@ -532,45 +566,291 @@ fn if_unchanged_compares_details_even_in_the_same_second() {
 fn if_unchanged_reports_a_deleted_mark_before_checking_kept_details() {
     let (db, expected) = shortlist("deleted", "o/r");
     assert_eq!(run(&db, &["unmark", "o/r"]).0, Some(0));
-    let output = command(&db)
-        .args(["--agent", "b", "mark", "o/r", "--status", "info"])
-        .args(["--keep-details", "--if-unchanged", &expected.to_string()])
-        .output()
-        .unwrap();
-    let (code, conflict) = answer(&output);
-    assert_eq!(code, Some(1), "{conflict}");
+    let keep = [
+        "--agent",
+        "b",
+        "mark",
+        "o/r",
+        "--status",
+        "info",
+        "--keep-details",
+    ];
+    for change in [&keep[..], &["unmark", "o/r"]] {
+        let output = command(&db)
+            .args(change)
+            .args(["--if-unchanged", &expected.to_string()])
+            .output()
+            .unwrap();
+        let (code, conflict) = answer(&output);
+        assert_eq!(code, Some(1), "{conflict}");
+        assert_eq!(conflict["code"], "mark_conflict");
+        assert_eq!(conflict.get("current"), Some(&Value::Null));
+        assert_eq!(run(&db, &["marks", "o/r"]).1["unmarked"], json!(["o/r"]));
+    }
+}
+
+#[test]
+fn a_changed_mark_stops_the_whole_file() {
+    let (db, first) = shortlist("stale-entry", "o/r#1");
+    let other = rusqlite::Connection::open(&db).unwrap();
+    let copy = "INSERT INTO marks SELECT repo, 2, status, note, tags, agent, marked_at FROM marks";
+    other.execute(copy, []).unwrap();
+    let second = &run(&db, &["marks", "o/r#2"]).1["marks"][0];
+    let file = db.with_file_name("marks.json");
+    let entries = json!([
+        {"target":"o/r#1","status":"wip","if_unchanged":first},
+        {"target":"o/r#2","status":"info","note":"done","if_unchanged":second}
+    ]);
+    std::fs::write(&file, entries.to_string()).unwrap();
+    // The first three in the second of the mark that was read, the fourth with only another time.
+    for sql in [
+        "UPDATE marks SET note = 'new' WHERE number = 2",
+        r#"UPDATE marks SET note = 'check tests', tags = '["new"]' WHERE number = 2"#,
+        r#"UPDATE marks SET status = 'wip', agent = 'b', tags = '["offline"]' WHERE number = 2"#,
+        "UPDATE marks SET status = 'shortlist', agent = 'a', marked_at = marked_at - 1 WHERE number = 2",
+        "DELETE FROM marks WHERE number = 2",
+    ] {
+        assert_eq!(other.execute(sql, []).unwrap(), 1);
+        let (_, before) = run(&db, &["marks", "o/r#1", "o/r#2"]);
+        assert_eq!(before["marks"][0], first);
+        let write = ["--agent", "a", "mark", "--file", file.to_str().unwrap()];
+        assert_eq!(
+            run(&db, &write),
+            (
+                Some(1),
+                json!({
+                    "error": "entry 2 (o/r#2): if_unchanged: the mark changed or was removed",
+                    "code": "mark_conflict",
+                    "current": before["marks"][1]
+                })
+            )
+        );
+        assert_eq!(run(&db, &["marks", "o/r#1", "o/r#2"]).1, before);
+    }
+}
+
+/// What `change` answers each agent when all of them start while another
+/// connection holds the write lock, and `sql` is committed before they get it.
+/// A check made before taking the lock would miss both `sql` and each other.
+fn behind_a_writer<const N: usize>(
+    db: &Path,
+    sql: &str,
+    agents: [&str; N],
+    change: &[&str],
+) -> [(Option<i32>, Value); N] {
+    let writer = rusqlite::Connection::open(db).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let waiting = agents.map(|agent| {
+        let mut cmd = command(db);
+        cmd.args(["--agent", agent]).args(change);
+        cmd.stdout(std::process::Stdio::piped()).spawn().unwrap()
+    });
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    writer.execute_batch(sql).unwrap();
+    writer.execute_batch("COMMIT").unwrap();
+    waiting.map(|child| answer(&child.wait_with_output().unwrap()))
+}
+
+/// Two agents at once: the answers of the one that succeeds and of the one
+/// that is refused.
+fn compete(db: &Path, change: &[&str]) -> (Value, Value) {
+    let mut results = behind_a_writer(db, "", ["b", "c"], change);
+    results.sort_by_key(|(code, _)| *code);
+    let [(ok, written), (failed, conflict)] = results;
+    assert_eq!((ok, failed), (Some(0), Some(1)), "{written} {conflict}");
+    assert!(matches!(written["agent"].as_str(), Some("b" | "c")));
     assert_eq!(conflict["code"], "mark_conflict");
-    assert_eq!(conflict.get("current"), Some(&Value::Null));
-    assert_eq!(run(&db, &["marks", "o/r"]).1["unmarked"], json!(["o/r"]));
+    assert_eq!(conflict["current"]["agent"], written["agent"]);
+    let target = written["marked"][0].as_str().unwrap();
+    assert_eq!(
+        conflict["current"],
+        run(db, &["marks", target]).1["marks"][0]
+    );
+    (written, conflict)
 }
 
 #[test]
 fn if_unchanged_allows_only_one_writer_to_replace_the_same_mark() {
     let (db, expected) = shortlist("competing", "o/r");
-    let barrier = Barrier::new(2);
-    let write = |agent: &str| {
-        let mut cmd = command(&db);
-        cmd.args(["--agent", agent, "mark", "o/r", "--status", "wip"])
-            .args(["--if-unchanged", &expected.to_string()]);
-        barrier.wait();
-        answer(&cmd.output().unwrap())
-    };
-    let mut results = std::thread::scope(|s| {
-        let first = s.spawn(|| write("b"));
-        [write("c"), first.join().unwrap()]
-    });
-    results.sort_by_key(|(code, _)| *code);
-    let [(ok, written), (failed, conflict)] = results;
-    assert_eq!((ok, failed), (Some(0), Some(1)), "{written} {conflict}");
+    let saved = expected.to_string();
+    let write = ["mark", "o/r", "--status", "wip", "--if-unchanged", &saved];
+    let (written, _) = compete(&db, &write);
     assert_eq!(written["replaced"], json!([expected]));
     assert_eq!(written["marked"], json!(["o/r"]));
-    assert!(matches!(written["agent"].as_str(), Some("b" | "c")));
-    assert_eq!(conflict["code"], "mark_conflict");
-    assert_eq!(conflict["current"]["agent"], written["agent"]);
+}
+
+#[test]
+fn if_unmarked_allows_only_one_writer_to_make_the_first_mark() {
+    // The mark on the repository is not a mark on its issue.
+    let (db, _) = shortlist("first", "o/r");
+    let write = ["mark", "o/r#1", "--status", "wip", "--if-unmarked"];
+    let (written, conflict) = compete(&db, &write);
     assert_eq!(
-        conflict["current"],
-        run(&db, &["marks", "o/r"]).1["marks"][0]
+        written,
+        json!({
+            "marked":["o/r#1"], "agent":written["agent"], "status":"wip",
+            "note":"", "tags":[], "replaced":[]
+        })
     );
+    assert_eq!(conflict["error"], "--if-unmarked: the target has a mark");
+}
+
+#[test]
+fn if_unmarked_leaves_any_mark_alone_even_the_writers_own() {
+    let (db, _) = shortlist("marked", "o/r#1");
+    for status in ["shortlist", "info", "skip", "wip"] {
+        let mark = ["--agent", "a", "mark", "--note", "x", "--status", status];
+        assert_eq!(run(&db, &[&mark[..], &["o/r#1"]].concat()).0, Some(0));
+        let current = &run(&db, &["marks"]).1["marks"][0];
+        for target in ["O/R#1", "https://github.com/o/r/issues/1#issuecomment-2"] {
+            let (code, conflict) = run(&db, &[&mark[..], &[target, "--if-unmarked"]].concat());
+            assert_eq!(code, Some(1), "{conflict}");
+            assert_eq!(conflict["code"], "mark_conflict");
+            assert_eq!(&conflict["current"], current);
+        }
+        assert_eq!(&run(&db, &["marks"]).1["marks"][0], current);
+    }
+}
+
+#[test]
+fn unmark_if_unchanged_keeps_a_change_made_just_before_it() {
+    let (db, before) = shortlist("late-change", "o/r#1");
+    let sql = "UPDATE marks SET note = 'new'";
+    let unmark = ["unmark", "o/r#1", "--if-unchanged", &before.to_string()];
+    let [(code, conflict)] = behind_a_writer(&db, sql, ["b"], &unmark);
+    assert_eq!(code, Some(1), "{conflict}");
+    assert_eq!(conflict["code"], "mark_conflict");
+    assert_eq!(conflict["current"]["note"], "new");
+    assert_eq!(conflict["current"], run(&db, &["marks"]).1["marks"][0]);
+}
+
+#[test]
+fn unmark_if_unchanged_removes_the_mark_it_was_given() {
+    for stdin in [false, true] {
+        let (db, before) = shortlist("unmark", "o/r#1");
+        let mut cmd = command(&db);
+        cmd.args(["unmark", "O/R#1", "--if-unchanged"]);
+        if stdin {
+            let input = db.with_file_name("before.json");
+            std::fs::write(&input, before.to_string()).unwrap();
+            cmd.arg("-").stdin(std::fs::File::open(input).unwrap());
+        } else {
+            cmd.arg(before.to_string());
+        }
+        let removed = answer(&cmd.output().unwrap());
+        assert_eq!(removed, (Some(0), json!({ "removed": [before] })));
+        assert_eq!(run(&db, &["marks"]).1["total"], 0);
+    }
+}
+
+/// The lines of the PowerShell example in a document.
+fn powershell_example(document: &str) -> Vec<&str> {
+    let lines = document.lines().skip_while(|line| *line != "```powershell");
+    lines.skip(1).take_while(|line| *line != "```").collect()
+}
+
+/// Run a script that finds this build on its PATH. None if this PowerShell is not installed.
+fn powershell(shell: &str, dir: &Path, script: &str) -> Option<Output> {
+    let program = Path::new(env!("CARGO_BIN_EXE_contrib-scout"));
+    let mut path = vec![program.parent().unwrap().to_owned()];
+    path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    // An example may write below ~, which is not the home of whoever runs the test.
+    let script = format!("(Get-PSProvider FileSystem).Home = \"$PWD\"\n{script}");
+    let output = Command::new(shell)
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .current_dir(dir)
+        .env("PATH", std::env::join_paths(path).unwrap())
+        .env("CONTRIB_SCOUT_DB", dir.join("state.db"))
+        .env("CONTRIB_SCOUT_AGENT", "b")
+        .output();
+    match output {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        output => Some(output.unwrap()),
+    }
+}
+
+/// The JSON values that a script without errors printed.
+fn printed(output: &Output) -> Vec<Value> {
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let values = serde_json::Deserializer::from_slice(&output.stdout).into_iter();
+    values.map(|value| value.expect("JSON")).collect()
+}
+
+/// PowerShell 7 makes a date of a note that looks like one, unless told not to.
+#[test]
+fn if_unchanged_accepts_an_unchanged_mark_from_the_powershell_examples() {
+    use std::io::Write;
+    let shells: &[&str] = if cfg!(windows) {
+        &["powershell", "pwsh"]
+    } else {
+        &["pwsh"]
+    };
+    for shell in shells {
+        let version = "$PSVersionTable.PSVersion.ToString()";
+        let version = powershell(shell, &temp_dir("version"), version);
+        // Straight to stderr: the test harness hides what eprintln! prints in a passing test.
+        let log = match &version {
+            Some(version) => format!(
+                "the PowerShell examples run in {shell} {}\n",
+                String::from_utf8_lossy(&version.stdout).trim()
+            ),
+            None => format!("SKIPPED the PowerShell examples in {shell}: not installed\n"),
+        };
+        std::io::stderr().write_all(log.as_bytes()).unwrap();
+        if version.is_none() {
+            assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "{log}");
+            continue;
+        }
+        for (document, target) in [
+            (include_str!("../../../README.md"), "owner/repo#12"),
+            (
+                include_str!("../../../skills/contrib-scout/SKILL.md"),
+                "o/r#12",
+            ),
+        ] {
+            let example = powershell_example(document);
+            let (write, read) = example.split_last().unwrap();
+            let dir = temp_dir("powershell");
+            let db = dir.join("state.db");
+            let saved = || run(&db, &["marks", target]).1["marks"][0].clone();
+
+            // A missing mark stops the example.
+            let stopped = powershell(shell, &dir, &example.join("\n")).unwrap();
+            let error = String::from_utf8_lossy(&stopped.stderr);
+            assert!(error.contains("No mark to compare."), "{stopped:?}");
+            assert_eq!(saved(), Value::Null);
+
+            // No time zone has this offset. The tags hold what a pipe could change.
+            let note = "2026-12-24T02:00:00+03:17";
+            let mark = ["--agent", "a", "mark", target, "--status", "info"];
+            let details = ["--note", note, "--tag", "待测试", "--tag", "\"it's\""];
+            assert_eq!(run(&db, &[&mark[..], &details].concat()).0, Some(0));
+            let before = saved();
+            let printed_values = printed(&powershell(shell, &dir, &example.join("\n")).unwrap());
+            let updated = printed_values.last().unwrap();
+            assert_eq!(updated["replaced"], json!([before]), "{updated}");
+            let after = saved();
+            assert_eq!(after["status"], "wip");
+            assert_eq!(after["note"], note);
+            assert_eq!(after["tags"], before["tags"]);
+            // The skill also shows the mark to review, and keeps it in a file.
+            if target == "o/r#12" {
+                assert_eq!(printed_values[0], before);
+                assert!(dir.join("agent-7.json").exists());
+            }
+
+            // The same moment written another way is another note.
+            let edit = format!(
+                "$null = contrib-scout mark {target} --status wip --note '2026-12-23T22:43:00Z'"
+            );
+            let script = format!("{}\n{edit}\n{write}", read.join("\n"));
+            let values = printed(&powershell(shell, &dir, &script).unwrap());
+            let conflict = values.last().unwrap();
+            assert_eq!(conflict["code"], "mark_conflict", "{conflict}");
+            assert_eq!(conflict["current"]["note"], "2026-12-23T22:43:00Z");
+            assert_eq!(conflict["current"], saved());
+        }
+    }
 }
 
 #[test]
