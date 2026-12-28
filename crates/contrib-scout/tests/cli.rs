@@ -760,7 +760,6 @@ fn powershell(shell: &str, dir: &Path, script: &str) -> Option<Output> {
         .current_dir(dir)
         .env("PATH", std::env::join_paths(path).unwrap())
         .env("CONTRIB_SCOUT_DB", dir.join("state.db"))
-        .env("CONTRIB_SCOUT_GH", stand_in_gh(dir))
         .env("CONTRIB_SCOUT_AGENT", "b")
         .output();
     match output {
@@ -801,59 +800,41 @@ fn if_unchanged_accepts_an_unchanged_mark_from_the_powershell_examples() {
             assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "{log}");
             continue;
         }
-        for (document, repo) in [
-            (include_str!("../../../README.md"), "owner/repo"),
+        for (document, target) in [
+            (include_str!("../../../README.md"), "owner/repo#12"),
             (
                 include_str!("../../../skills/contrib-scout/SKILL.md"),
-                "o/r",
+                "o/r#12",
             ),
         ] {
             let example = powershell_example(document);
             let (write, read) = example.split_last().unwrap();
-            let target = format!("{repo}#12");
             let dir = temp_dir("powershell");
             let db = dir.join("state.db");
-            let saved = |target: &str| run(&db, &["marks", target]).1["marks"][0].clone();
-            let mut issues = json!([
-                {"repository": {"nameWithOwner": repo}, "number": 12, "title": "marked"},
-                {"repository": {"nameWithOwner": repo}, "number": 13, "title": "没有标记",
-                    "updatedAt": "2026-12-24T02:00:00+03:17", "labels": [{"name": "bug"}]},
-            ]);
-            std::fs::write(dir.join("out.json"), issues.to_string()).unwrap();
+            let saved = || run(&db, &["marks", target]).1["marks"][0].clone();
 
-            // A failed search or a missing mark stops the example.
-            let stops_with = |message: &str| {
-                let stopped = powershell(shell, &dir, &example.join("\n")).unwrap();
-                let error = String::from_utf8_lossy(&stopped.stderr);
-                assert!(error.contains(message), "{stopped:?}");
-                assert_eq!(saved(&target), Value::Null);
-            };
-            if repo == "o/r" {
-                std::fs::write(dir.join("fail.txt"), "search failed").unwrap();
-                stops_with("search failed");
-                std::fs::remove_file(dir.join("fail.txt")).unwrap();
-            }
-            stops_with("No mark to compare.");
+            // A missing mark stops the example.
+            let stopped = powershell(shell, &dir, &example.join("\n")).unwrap();
+            let error = String::from_utf8_lossy(&stopped.stderr);
+            assert!(error.contains("No mark to compare."), "{stopped:?}");
+            assert_eq!(saved(), Value::Null);
 
             // No time zone has this offset. The tags hold what a pipe could change.
             let note = "2026-12-24T02:00:00+03:17";
-            for target in [repo, &target] {
-                let mark = ["--agent", "a", "mark", target, "--status", "info"];
-                let details = ["--note", note, "--tag", "待测试", "--tag", "\"it's\""];
-                assert_eq!(run(&db, &[&mark[..], &details].concat()).0, Some(0));
-            }
-            let before = saved(&target);
+            let mark = ["--agent", "a", "mark", target, "--status", "info"];
+            let details = ["--note", note, "--tag", "待测试", "--tag", "\"it's\""];
+            assert_eq!(run(&db, &[&mark[..], &details].concat()).0, Some(0));
+            let before = saved();
             let printed_values = printed(&powershell(shell, &dir, &example.join("\n")).unwrap());
             let updated = printed_values.last().unwrap();
             assert_eq!(updated["replaced"], json!([before]), "{updated}");
-            let after = saved(&target);
+            let after = saved();
             assert_eq!(after["status"], "wip");
             assert_eq!(after["note"], note);
             assert_eq!(after["tags"], before["tags"]);
-            if repo == "o/r" {
-                issues[1]["mark"] = Value::Null;
-                issues[1]["repo_mark"] = saved(repo);
-                assert_eq!(printed_values[..2], [json!([issues[1]]), before]);
+            // The skill also shows the mark to review, and keeps it in a file.
+            if target == "o/r#12" {
+                assert_eq!(printed_values[0], before);
                 assert!(dir.join("agent-7.json").exists());
             }
 
@@ -866,7 +847,7 @@ fn if_unchanged_accepts_an_unchanged_mark_from_the_powershell_examples() {
             let conflict = values.last().unwrap();
             assert_eq!(conflict["code"], "mark_conflict", "{conflict}");
             assert_eq!(conflict["current"]["note"], "2026-12-23T22:43:00Z");
-            assert_eq!(conflict["current"], saved(&target));
+            assert_eq!(conflict["current"], saved());
         }
     }
 }

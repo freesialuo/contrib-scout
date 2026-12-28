@@ -97,11 +97,6 @@ contrib-scout --agent agent-7 mark --file marks.json
 [Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)
 $asText = if ($PSVersionTable.PSVersion.Major -gt 5) { @{ DateKind = 'String' } } else { @{} }
 
-# Issues with no mark of their own, without jq
-$found = contrib-scout search issues --repo O/R --state open --hide-marked --limit 100 | ConvertFrom-Json @asText
-if (!$?) { throw $found.error }
-ConvertTo-Json -Compress -Depth 5 @($found | Where-Object { !$_.mark })
-
 # Read a mark, and replace it only if it is still the same after your review
 $read = contrib-scout marks O/R#12 | ConvertFrom-Json @asText
 if (!$read.marks) { throw "No mark to compare. $($read.error)" }
@@ -110,7 +105,7 @@ $read.marks[0] | ConvertTo-Json -Compress | Set-Content -PassThru -Encoding utf8
 Get-Content -Encoding utf8 ~/agent-7.json | contrib-scout --agent agent-7 mark O/R#12 --status wip --keep-details --if-unchanged -
 ```
 
-Put a new note that holds quotes in a UTF-8 file for `mark --file`, which cannot be combined with `--if-unchanged`. Why it looks like this: [README](https://github.com/freesialuo/contrib-scout#check-a-mark-before-replacing-it).
+Put a new note that holds quotes in a UTF-8 file for `mark --file`, with the saved mark as `if_unchanged` in its entry. Why it looks like this: [README](https://github.com/freesialuo/contrib-scout#check-a-mark-before-replacing-it).
 
 ## Before a pull request
 
