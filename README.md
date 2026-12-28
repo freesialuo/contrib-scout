@@ -139,6 +139,8 @@ contrib-scout tags                            # tags in use, to reuse rather tha
 
 Each entry needs `target` and `status`. A one-line `note` is required for `info` and `skip`. Omitted notes and tags default to `""` and `[]`. Use `--file` on its own after `mark`. An invalid entry or a repeated target (even under a different spelling) fails the whole batch. Entries are numbered from 1. The answer lists the targets in `marked`, the writer in `agent` and the previous marks in `replaced`, in input order.
 
+An entry can also have `if_unchanged`, the complete mark you read for its target from `marks` or `search`. If one of these marks changed or was removed, nothing in the file is written, and the error names the entry. Entries without the field are written over any mark. `null` is an error, so leave the field out for a target that had no mark.
+
 ### Check a mark before replacing it
 
 For one target, pass the complete JSON mark you read from `marks` or `search` to `mark --if-unchanged`. For example, in Bash with `jq`, save the mark before you start reviewing the issue.
@@ -149,7 +151,17 @@ before=$(contrib-scout marks owner/repo#12 | jq -ec '.marks[0]')
 contrib-scout mark owner/repo#12 --status wip --keep-details --if-unchanged "$before"
 ```
 
-Use `--if-unchanged -` to read the object from standard input. The check works with `--keep-details` or new details. It cannot be combined with `--file`. A target without a mark cannot be checked.
+Use `--if-unchanged -` to read the object from standard input. The check works with `--keep-details` or new details. It cannot be combined with `--file`, whose entries have their own `if_unchanged`.
+
+`unmark` takes the same option for one target, so that cleaning up does not remove what someone else wrote in the meantime. Save your mark right after you write it, and check that its `agent` is you.
+
+```sh
+mine=$(contrib-scout marks owner/repo#12 | jq -ec '.marks[0]')
+# When you stop working on the issue
+contrib-scout unmark owner/repo#12 --if-unchanged "$mine"
+```
+
+If the target had no mark when you read it, `contrib-scout mark owner/repo#12 --status wip --if-unmarked` writes yours only if there is still none. A mark on the repository does not count as one on its issue. The option is for one target, without `--if-unchanged` or `--file`.
 
 PowerShell 5.1 takes the quotes out of a JSON argument, and its pipes change non-ASCII text unless both encodings are UTF-8. Set them, then pipe the mark in:
 
@@ -159,7 +171,7 @@ $before = (contrib-scout marks owner/repo#12 | ConvertFrom-Json).marks[0] | Conv
 $before | contrib-scout mark owner/repo#12 --status wip --keep-details --if-unchanged -
 ```
 
-The write transaction compares every field, so even a note edited in the same second counts as a change. A match gives the usual answer. If the mark changed or was removed, the command writes nothing and exits 1. The JSON error includes `"code":"mark_conflict"` and `current`, the mark at the time of the check or `null` if it was removed. Without the option, writes remain unconditional.
+All these checks run in the write transaction and compare every field, so even a note edited in the same second counts as a change. A match gives the usual answer. Otherwise the command changes nothing and exits 1. The JSON error includes `"code":"mark_conflict"` and `current`, the mark at the time of the check or `null` if it was removed. Without a check, writes and removals remain unconditional.
 
 ### Where the marks are
 

@@ -5,7 +5,7 @@
 //! written by column name, its cache tables and its `user_version` are left
 //! alone, so those versions can go on using it.
 
-use crate::mark::Change;
+use crate::mark::{Change, Expected};
 use crate::model::{Repo, Status, Target};
 use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::{params, Connection, ErrorCode, TransactionBehavior};
@@ -45,12 +45,13 @@ pub struct Store {
 
 #[derive(Debug)]
 pub struct MarkConflict {
+    message: String,
     pub current: Option<Mark>,
 }
 
 impl std::fmt::Display for MarkConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("--if-unchanged: the mark changed or was removed")
+        f.write_str(&self.message)
     }
 }
 
@@ -165,12 +166,11 @@ impl Store {
     }
 
     /// Writes all the marks in one transaction and returns the marks they replaced.
-    /// For a single target, `expected` can require the mark the caller read.
+    /// If one target is not as its change expects, nothing is written.
     pub fn set_marks<'a>(
         &mut self,
         entries: impl IntoIterator<Item = (&'a Target, &'a Change)>,
         agent: &str,
-        expected: Option<&Mark>,
     ) -> Result<Vec<Mark>> {
         // The write lock is taken first, so a busy file is waited for
         // instead of failing halfway.
@@ -182,12 +182,10 @@ impl Store {
         let mut replaced = Vec::new();
         for (i, (target, change)) in entries.into_iter().enumerate() {
             let context = || format!("entry {} ({target})", i + 1);
+            let expected = change.expected.as_ref();
             let strict_tags = change.details.is_none() || expected.is_some();
             let previous = read_target(&tx, target, strict_tags).with_context(context)?;
-            // Two changes can have the same writer, status and second.
-            if expected.is_some() && previous.as_ref() != expected {
-                bail!(MarkConflict { current: previous });
-            }
+            check(expected, &previous)?;
             let (note, tags) = match &change.details {
                 Some(details) => (details.note.as_str(), details.tags.as_slice()),
                 None => {
@@ -217,14 +215,17 @@ impl Store {
         Ok(replaced)
     }
 
-    /// Removes the marks on `targets` and returns them.
-    pub fn unmark(&mut self, targets: &[Target]) -> Result<Vec<Mark>> {
+    /// Removes the marks on `targets` and returns them. For a single target,
+    /// `expected` can require the mark the caller read.
+    pub fn unmark(&mut self, targets: &[Target], expected: Option<&Expected>) -> Result<Vec<Mark>> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut removed = Vec::new();
         for target in targets {
-            removed.extend(mark_in(&tx, target)?);
+            let current = read_target(&tx, target, expected.is_some())?;
+            check(expected, &current)?;
+            removed.extend(current);
             let (repo, number) = columns(target);
             tx.execute(
                 "DELETE FROM marks WHERE repo = ?1 AND number = ?2",
@@ -242,7 +243,7 @@ impl Store {
     }
 
     pub fn mark(&self, target: &Target) -> Result<Option<Mark>> {
-        mark_in(&self.conn, target)
+        read_target(&self.conn, target, false)
     }
 
     /// Every mark, optionally limited to one repository (its own mark and
@@ -265,8 +266,15 @@ impl Store {
     }
 }
 
-fn mark_in(conn: &Connection, target: &Target) -> Result<Option<Mark>> {
-    read_target(conn, target, false)
+fn check(expected: Option<&Expected>, current: &Option<Mark>) -> Result<()> {
+    match expected {
+        // Every field counts: two changes can have the same writer, status and second.
+        Some(expected) if expected.mark != *current => bail!(MarkConflict {
+            message: expected.conflict.clone(),
+            current: current.clone(),
+        }),
+        _ => Ok(()),
+    }
 }
 
 fn read_target(conn: &Connection, target: &Target, strict_tags: bool) -> Result<Option<Mark>> {
@@ -403,7 +411,7 @@ mod tests {
         let both = [repo.clone(), issue.clone()];
         let wip = Change::new(Status::Wip, "", &["ai:banned".into()]).unwrap();
         let first = store
-            .set_marks(both.iter().map(|t| (t, &wip)), "x", None)
+            .set_marks(both.iter().map(|t| (t, &wip)), "x")
             .unwrap();
         assert!(first.is_empty());
         let mark = store.mark(&repo).unwrap().unwrap();
@@ -416,14 +424,14 @@ mod tests {
         for (agent, status) in [("y", Status::Skip), ("y", Status::Wip), ("z", Status::Info)] {
             let before = store.mark(&issue).unwrap().unwrap();
             let change = Change::new(status, "note", &[]).unwrap();
-            let replaced = store.set_marks([(&issue, &change)], agent, None).unwrap();
+            let replaced = store.set_marks([(&issue, &change)], agent).unwrap();
             assert_eq!(replaced, [before]);
             let now = store.mark(&issue).unwrap().unwrap();
             assert_eq!((now.status, now.agent.as_str()), (status, agent));
         }
         // And removes any mark; a target without one is not an error.
         let free: Target = "a/b#8".parse().unwrap();
-        let removed = store.unmark(&[issue.clone(), free]).unwrap();
+        let removed = store.unmark(&[issue.clone(), free], None).unwrap();
         assert_eq!(removed.len(), 1);
         assert_eq!(
             (removed[0].agent.as_str(), removed[0].note.as_str()),
@@ -442,7 +450,7 @@ mod tests {
             .collect();
         let change = Change::new(Status::Shortlist, "", &[]).unwrap();
         store
-            .set_marks(targets.iter().map(|t| (t, &change)), "x", None)
+            .set_marks(targets.iter().map(|t| (t, &change)), "x")
             .unwrap();
         store
             .conn
@@ -515,9 +523,9 @@ mod tests {
         assert_eq!(mark.marked_at, "2026-01-02T03:04:05Z");
         assert_eq!(store.marks(None).unwrap().len(), 2);
         let change = Change::new(Status::Wip, "", &[]).unwrap();
-        let replaced = store.set_marks([(&issue, &change)], "b", None).unwrap();
+        let replaced = store.set_marks([(&issue, &change)], "b").unwrap();
         assert_eq!(replaced, [mark]);
-        store.unmark(&["o/r".parse().unwrap()]).unwrap();
+        store.unmark(&["o/r".parse().unwrap()], None).unwrap();
         // Nothing but the marks changed.
         assert_eq!(user_version(&store.conn), 10);
         assert_eq!(tables(&store.conn), ["cache", "marks"]);
@@ -557,8 +565,9 @@ mod tests {
         let keep = Change {
             status: Status::Info,
             details: None,
+            expected: None,
         };
-        let replaced = store.set_marks([(&issue, &keep)], "worker", None).unwrap();
+        let replaced = store.set_marks([(&issue, &keep)], "worker").unwrap();
         assert_eq!(replaced, std::slice::from_ref(&before));
         let after = store.mark(&issue).unwrap().unwrap();
         assert_eq!(after.tags, ["École:x", "école:x"]);
@@ -574,15 +583,14 @@ mod tests {
         let keep = Change {
             status: Status::Wip,
             details: None,
+            expected: None,
         };
         for tags in [r#"["bad tag"]"#, "broken JSON"] {
             store
                 .conn
                 .execute("UPDATE marks SET tags = ?1 WHERE number = 4", [tags])
                 .unwrap();
-            let error = store
-                .set_marks([(&issue, &keep)], "worker", None)
-                .unwrap_err();
+            let error = store.set_marks([(&issue, &keep)], "worker").unwrap_err();
             let message = format!("{error:#}");
             assert!(
                 message.contains("o/r#4") && message.contains("tag"),
@@ -601,9 +609,7 @@ mod tests {
         // Ordinary reads and replacements still tolerate the malformed tag list.
         assert!(store.mark(&issue).unwrap().unwrap().tags.is_empty());
         let replace = Change::new(Status::Wip, "", &[]).unwrap();
-        assert!(store
-            .set_marks([(&issue, &replace)], "worker", None)
-            .is_ok());
+        assert!(store.set_marks([(&issue, &replace)], "worker").is_ok());
     }
 
     #[test]
@@ -619,7 +625,7 @@ mod tests {
             .as_secs() as i64;
         let change = Change::new(Status::Wip, "", &[]).unwrap();
         store
-            .set_marks(targets.iter().map(|t| (t, &change)), "x", None)
+            .set_marks(targets.iter().map(|t| (t, &change)), "x")
             .unwrap();
         let mut statement = store.conn.prepare("SELECT marked_at FROM marks").unwrap();
         let written: Vec<i64> = statement

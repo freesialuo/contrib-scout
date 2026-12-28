@@ -79,7 +79,8 @@ enum Command {
         targets: Vec<Target>,
         #[arg(long, value_enum, required_unless_present = "file")]
         status: Option<Status>,
-        /// Instead, read a UTF-8 JSON array of marks (target, status, optional note and tags).
+        /// Instead, read a UTF-8 JSON array of marks (target, status, optional
+        /// note, tags and if_unchanged).
         #[arg(long, conflicts_with_all = ["targets", "status", "note", "tags"])]
         file: Option<PathBuf>,
         /// Change status but keep each target's own note and tags (empty if unmarked).
@@ -89,6 +90,9 @@ enum Command {
         /// object from marks or search. Use - to read the object from stdin.
         #[arg(long, value_name = "MARK", conflicts_with = "file")]
         if_unchanged: Option<String>,
+        /// Mark one target only if it has no mark.
+        #[arg(long, conflicts_with_all = ["file", "if_unchanged"])]
+        if_unmarked: bool,
         /// What you found and where, in one line of your own words (required
         /// for skip and info).
         #[arg(long, default_value = "")]
@@ -102,6 +106,10 @@ enum Command {
     Unmark {
         #[arg(required = true)]
         targets: Vec<Target>,
+        /// Remove the mark on one target only if it still matches this complete
+        /// JSON object from marks or search. Use - to read the object from stdin.
+        #[arg(long, value_name = "MARK")]
+        if_unchanged: Option<String>,
     },
     /// List marks, newest first.
     Marks {
@@ -300,6 +308,7 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
             file,
             keep_details,
             if_unchanged,
+            if_unmarked,
             note,
             tags,
         } => {
@@ -311,28 +320,27 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
             }
             if let Some(path) = file {
                 let entries = mark::read_file(&path)?;
-                let replaced = store.set_marks(entries.iter().map(|(t, c)| (t, c)), agent, None)?;
+                let replaced = store.set_marks(entries.iter().map(|(t, c)| (t, c)), agent)?;
                 let marked: Vec<_> = entries.iter().map(|(t, _)| t.to_string()).collect();
                 json!({ "marked": marked, "agent": agent, "replaced": replaced })
             } else {
                 let status = status.expect("clap requires --status without --file");
-                let change = if keep_details {
+                let mut change = if keep_details {
                     mark::Change {
                         status,
                         details: None,
+                        expected: None,
                     }
                 } else {
                     mark::Change::new(status, &note, &tags)?
                 };
-                let expected = if_unchanged
-                    .map(|input| mark::read_expected(input, &targets))
-                    .transpose()?;
+                if if_unmarked {
+                    change.expected = Some(mark::if_unmarked(&targets)?);
+                } else if let Some(input) = if_unchanged {
+                    change.expected = Some(mark::if_unchanged(input, &targets)?);
+                }
                 let targets = unique(targets);
-                let replaced = store.set_marks(
-                    targets.iter().map(|t| (t, &change)),
-                    agent,
-                    expected.as_ref(),
-                )?;
+                let replaced = store.set_marks(targets.iter().map(|t| (t, &change)), agent)?;
                 let marked: Vec<String> = targets.iter().map(Target::to_string).collect();
                 let mut out = json!({
                     "marked": marked,
@@ -348,7 +356,15 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
                 out
             }
         }
-        Command::Unmark { targets } => json!({ "removed": store.unmark(&unique(targets))? }),
+        Command::Unmark {
+            targets,
+            if_unchanged,
+        } => {
+            let expected = if_unchanged
+                .map(|input| mark::if_unchanged(input, &targets))
+                .transpose()?;
+            json!({ "removed": store.unmark(&unique(targets), expected.as_ref())? })
+        }
         Command::Marks {
             targets,
             with_repo,
