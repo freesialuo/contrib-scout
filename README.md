@@ -103,6 +103,7 @@ contrib-scout unmark owner/repo#151
 contrib-scout marks --repo owner/repo         # a repository and its issues, newest 100 (`--limit 0`: all)
 contrib-scout marks o/a o/b o/c               # batch lookup; `unmarked` lists those without a mark
 contrib-scout marks o/a#12 o/a#14 --with-repo # include the mark on o/a once
+contrib-scout marks --status shortlist --with-repo --limit 0 # the shortlist, with the marks on its repositories
 contrib-scout marks --tag ai:banned
 contrib-scout tags                            # tags in use, to reuse rather than invent synonyms
 ```
@@ -118,7 +119,7 @@ contrib-scout tags                            # tags in use, to reuse rather tha
 - For PowerShell 5.1, write `'--'`, lists such as `'title,assignees'` and words such as `'-label:bug'` or `'>10'` in quotes, as above: it drops a bare `--` on the way to the npm launcher, splits `a,b` in two and breaks `-label:bug` apart. In a `--note`, write your own words without quotes of either kind: a quote or an apostrophe can end the text early, and the shell would run the rest. The quoted forms work in Git Bash and PowerShell alike.
 - GitHub allows 30 search requests a minute for an account, shared by all its agents. Every 100 results take one, so `--limit 300` can take three. An error from `gh` is reported as `gh` words it.
 
-`marks --with-repo` needs issues named on the command line. It adds a `repo_marks` object for the issues you name, even those without a mark. Each lowercase `owner/repo` appears once, with its mark or `null`. Filters and `--limit` do not affect this object, and the extra marks do not count toward `total`.
+`marks --with-repo` adds a `repo_marks` object with the marks on the repositories of the issues in `marks`. Each lowercase `owner/repo` appears once, with its mark or `null`. A repository's mark need not match the filters, and `repo_marks` does not change `total`. If you name targets, the object covers every issue you name, even one without a mark or left out by a filter or `--limit`.
 
 `mark`, `unmark`, `marks` and `tags` print a JSON object. An error prints `{"error": ...}` and exits 1, or 2 when the command line itself could not be read. `--agent` and `--db` (or `CONTRIB_SCOUT_AGENT` and `CONTRIB_SCOUT_DB`) go before the command.
 

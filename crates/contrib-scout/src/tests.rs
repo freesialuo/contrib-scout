@@ -1003,15 +1003,64 @@ fn with_repo_keeps_parent_marks_separate_from_the_requested_targets() {
         assert_eq!(out, plain, "{filters:?}");
     }
 
-    // Only explicitly named issues contribute parents.
+    // A repository contributes no parent.
     let out = call(&path, &["marks", "o/a", "--with-repo"]).unwrap();
     assert_eq!(out["repo_marks"], json!({}));
-    // A listing names no issue: an error, not an empty answer.
-    let error = call(&path, &["marks", "--status", "skip", "--with-repo"]).unwrap_err();
-    assert!(
-        error.to_string().starts_with("--with-repo needs"),
-        "{error}"
-    );
+}
+
+#[test]
+fn with_repo_adds_the_parents_of_the_issues_a_listing_returns() {
+    let path = db_path("listed-repo-marks");
+    let mark = ["mark", "--status"];
+    // Another agent's mark on the repository, which no filter below matches.
+    let db = path.to_str().unwrap();
+    let rules = [
+        "cs", "--db", db, "--agent", "b", "mark", "O/A", "--status", "info", "--note", "one PR",
+    ];
+    run(parse(&rules).unwrap()).unwrap();
+    for rest in [
+        &["skip", "--note", "no PRs", "o/c", "o/d"][..],
+        &["shortlist", "--tag", "ready", "O/A#1", "o/a#2", "o/b#3"],
+    ] {
+        call(&path, &[&mark, rest].concat()).unwrap();
+    }
+    let rules = &call(&path, &["marks", "o/a"]).unwrap()["marks"][0];
+    assert_eq!(rules["agent"], "b");
+
+    let both = json!({"o/a": rules, "o/b": null});
+    for (filters, total, rows, expected) in [
+        (&["--status", "shortlist", "--limit", "0"][..], 3, 3, &both),
+        (&["--tag", "ready"], 3, 3, &both),
+        (&["--by", "a"], 5, 5, &both),
+        (&[], 6, 6, &both),
+        // Only the rows that are left count: here o/a#1, then o/b#3.
+        (
+            &["--status", "shortlist", "--limit", "1"],
+            3,
+            1,
+            &json!({"o/a": rules}),
+        ),
+        (
+            &["--tag", "ready", "--repo", "O/B"],
+            1,
+            1,
+            &json!({"o/b": null}),
+        ),
+        // Repositories only, and nothing at all.
+        (&["--status", "skip"], 2, 2, &json!({})),
+        (&["--status", "wip"], 0, 0, &json!({})),
+    ] {
+        let mut args = [&["marks"], filters].concat();
+        let plain = call(&path, &args).unwrap();
+        assert_eq!(plain["total"], total, "{filters:?}");
+        assert_eq!(plain["marks"].as_array().unwrap().len(), rows);
+        assert_eq!(plain.get("repo_marks"), None);
+        args.push("--with-repo");
+        let mut out = call(&path, &args).unwrap();
+        let repo_marks = out.as_object_mut().unwrap().remove("repo_marks").unwrap();
+        assert_eq!(&repo_marks, expected, "{filters:?}");
+        assert_eq!(out, plain, "{filters:?}");
+    }
 }
 
 #[test]
@@ -1023,6 +1072,17 @@ fn with_repo_reads_the_parent_in_the_same_snapshot() {
     let out = lookup();
     assert_eq!(out["unmarked"], json!(["o/r#1"]));
     assert_eq!(out["repo_marks"]["o/r"]["note"], "old");
+    assert_eq!(lookup()["repo_marks"], json!({"o/r": null}));
+}
+
+#[test]
+fn with_repo_reads_a_listing_and_its_parents_in_the_same_snapshot() {
+    let path = wal_db("listing-snapshot");
+    call(&path, &["mark", "o/r", "--status", "info", "--note", "old"]).unwrap();
+    call(&path, &["mark", "o/r#1", "--status", "shortlist"]).unwrap();
+    let lookup = || call(&path, &["marks", "--status", "shortlist", "--with-repo"]).unwrap();
+    write_after_first_read(&path, &["unmark", "o/r"]);
+    assert_eq!(lookup()["repo_marks"]["o/r"]["note"], "old");
     assert_eq!(lookup()["repo_marks"], json!({"o/r": null}));
 }
 
