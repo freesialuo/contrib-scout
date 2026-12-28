@@ -602,11 +602,12 @@ fn a_changed_mark_stops_the_whole_file() {
         {"target":"o/r#2","status":"info","note":"done","if_unchanged":second}
     ]);
     std::fs::write(&file, entries.to_string()).unwrap();
-    // All in the second of the mark that was read.
+    // The first three in the second of the mark that was read, the fourth with only another time.
     for sql in [
         "UPDATE marks SET note = 'new' WHERE number = 2",
         r#"UPDATE marks SET note = 'check tests', tags = '["new"]' WHERE number = 2"#,
         r#"UPDATE marks SET status = 'wip', agent = 'b', tags = '["offline"]' WHERE number = 2"#,
+        "UPDATE marks SET status = 'shortlist', agent = 'a', marked_at = marked_at - 1 WHERE number = 2",
         "DELETE FROM marks WHERE number = 2",
     ] {
         assert_eq!(other.execute(sql, []).unwrap(), 1);
