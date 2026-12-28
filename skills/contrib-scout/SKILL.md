@@ -54,7 +54,7 @@ gh api repos/O/R/issues/N/timeline --paginate --jq '.[].source.issue | select(.p
 # What was said in an issue
 gh issue view URL --json 'title,body,comments'
 # The same for a pull request, and comments on its lines
-gh pr view URL --comments
+gh pr view URL --json 'title,body,comments,reviews'
 gh api repos/O/R/pulls/N/comments --paginate --jq '.[].body'
 # Who closed a pull request
 gh api repos/O/R/issues/N --jq '.closed_by.login'

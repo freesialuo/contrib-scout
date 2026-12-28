@@ -60,7 +60,7 @@ jobs:
           $toolchain = $match.Matches[0].Groups[1].Value
           rustup toolchain install $toolchain --profile minimal --no-self-update
           "RUST_TOOLCHAIN=$toolchain" >> $env:GITHUB_ENV
-      # Tests run against a fake GitHub API; nothing here reaches the network.
+      # Tests run a stand-in for gh; none of them reaches GitHub.
       - name: Run fixture-based tests
         if: ${{ !inputs.release }}
         run: cargo "+$env:RUST_TOOLCHAIN" test --locked --workspace

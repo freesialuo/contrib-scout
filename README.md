@@ -117,7 +117,7 @@ contrib-scout tags                            # tags in use, to reuse rather tha
 - `--jq` and `--template` run inside `gh`, before the marks are added: for other filters on marks, pipe the output instead. In PowerShell 5.1, put the part before the filter in parentheses, or it sees all results as one: `(contrib-scout search ... | ConvertFrom-Json) | Where-Object { ... }`. With `--jq` or `--template` the output must still be a list of results, or the command fails.
 - `--web` is an error: contrib-scout cannot open a browser, `gh search ... --web` can.
 - Query qualifiers are separate words, as for `gh`: `"repo:o/r is:open"` in one pair of quotes fails. Put negative words after `--`.
-- For PowerShell 5.1, write `'--'`, lists such as `'title,assignees'` and words such as `'-label:bug'` or `'>10'` in quotes, as above: it drops a bare `--` on the way to the npm launcher, splits `a,b` in two and breaks `-label:bug` apart. In a `--note`, write your own words without quotes of either kind: a quote or an apostrophe can end the text early, and the shell would run the rest. The quoted forms work in Git Bash and PowerShell alike.
+- For PowerShell 5.1, write `'--'`, lists such as `'title,assignees'` and words such as `'-label:bug'` or `'>10'` in quotes, as above: it drops a bare `--` on the way to the npm launcher, turns `a,b` into `a b` and breaks `-label:bug` apart. In a `--note`, write your own words without quotes of either kind: a quote or an apostrophe can end the text early, and the shell would run the rest. The quoted forms work in Git Bash and PowerShell alike.
 - GitHub allows 30 search requests a minute for an account, shared by all its agents. Every 100 results take one, so `--limit 300` can take three. An error from `gh` is reported as `gh` words it.
 
 `marks --with-repo` adds a `repo_marks` object with the marks on the repositories of the issues in `marks`. Each lowercase `owner/repo` appears once, with its mark or `null`. A repository's mark need not match the filters, and `repo_marks` does not change `total`. If you name targets, the object covers every issue you name, even one without a mark or left out by a filter or `--limit`.
@@ -232,7 +232,7 @@ Removed commands, and what to run instead (`O/R` is the repository, `N` the issu
 | `issues O/R` | `contrib-scout search issues --repo O/R --state open` |
 | `issue O/R#N` | `gh issue view URL --json title,body,comments` |
 | linked and earlier PRs of an issue | the second command below. It also lists pull requests in forks: a URL in another repository, usually a fork, fixes nothing here |
-| what was said in a PR, and who closed it | `gh pr view URL --comments`, `gh api repos/O/R/pulls/N/comments --paginate --jq '.[].body'` for comments on lines, `gh api repos/O/R/issues/N --jq '.closed_by.login'` |
+| what was said in a PR, and who closed it | `gh pr view URL --json title,body,comments,reviews`, `gh api repos/O/R/pulls/N/comments --paginate --jq '.[].body'` for comments on lines, `gh api repos/O/R/issues/N --jq '.closed_by.login'` |
 | `maintainers O/R` | `gh pr list --repo O/R --state merged --limit 30 --json number,author,mergedBy`, and `gh api repos/O/R/contents/.github/CODEOWNERS -H 'Accept: application/vnd.github.raw'` |
 
 ```sh
