@@ -102,8 +102,9 @@ enum Command {
     Marks {
         /// Only these targets (owner/repo or owner/repo#123).
         targets: Vec<Target>,
-        /// Include `repo_marks` for explicitly named issues, keyed by owner/repo
-        /// (null if unmarked). Filters and --limit do not apply to these marks.
+        /// Add `repo_marks`: the marks on the repositories of the issues listed,
+        /// keyed by owner/repo (null if unmarked). With targets, of every issue
+        /// named, even one left out by a filter or --limit.
         #[arg(long)]
         with_repo: bool,
         /// Only this repository and its issues.
@@ -346,30 +347,12 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
             tag,
             limit,
         } => {
-            if with_repo && targets.is_empty() {
-                bail!("--with-repo needs the issues by name: contrib-scout marks owner/repo#12 --with-repo");
-            }
             let tag = tag.map(|t| model::normalize_tag(&t)).transpose()?;
             let targets = unique(targets);
             let wanted: Vec<String> = targets.iter().map(Target::to_string).collect();
             let snapshot = store.read_snapshot()?;
-            let marks = store.marks(repo.as_ref())?;
-            // Missing targets and parent marks depend only on the targets named.
-            let mut unmarked = Vec::new();
-            let mut repo_marks = BTreeMap::new();
-            for target in &targets {
-                if store.mark(target)?.is_none() {
-                    unmarked.push(target.to_string());
-                }
-                if let (true, Target::Issue(repo, _)) = (with_repo, target) {
-                    if let Entry::Vacant(parent) = repo_marks.entry(repo.key()) {
-                        parent.insert(store.mark(&Target::Repo(repo.clone()))?);
-                    }
-                }
-            }
-            snapshot.commit()?;
-
-            let mut marks: Vec<Mark> = marks
+            let mut marks: Vec<Mark> = store
+                .marks(repo.as_ref())?
                 .into_iter()
                 .filter(|m| wanted.is_empty() || wanted.contains(&m.target))
                 .filter(|m| by.as_ref().is_none_or(|b| &m.agent == b))
@@ -382,11 +365,34 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
             }
             let mut out = json!({ "total": total, "marks": marks });
             if !targets.is_empty() {
+                // Depends only on the targets, not on the filters.
+                let mut unmarked = Vec::new();
+                for target in &targets {
+                    if store.mark(target)?.is_none() {
+                        unmarked.push(target.to_string());
+                    }
+                }
                 out["unmarked"] = json!(unmarked);
             }
             if with_repo {
+                // The issues named, marked or not; without targets, those listed.
+                let issues: Vec<Target> = if targets.is_empty() {
+                    let listed = marks.iter().map(|m| m.target.parse());
+                    listed.collect::<Result<_>>()?
+                } else {
+                    targets
+                };
+                let mut repo_marks = BTreeMap::new();
+                for target in issues {
+                    if let Target::Issue(repo, _) = target {
+                        if let Entry::Vacant(parent) = repo_marks.entry(repo.key()) {
+                            parent.insert(store.mark(&Target::Repo(repo))?);
+                        }
+                    }
+                }
                 out["repo_marks"] = json!(repo_marks);
             }
+            snapshot.commit()?;
             out
         }
         Command::Tags => {

@@ -262,6 +262,16 @@ fn invalid_issue_numbers_leave_the_board_unchanged() {
     }
 }
 
+#[test]
+fn a_listing_with_repository_marks_never_asks_gh() {
+    let db = temp_dir("local").join("state.db");
+    mark_repo_and_last_issue(&db);
+    // `run` names a gh that does not exist.
+    let (code, answer) = run(&db, &["marks", "--limit", "0", "--with-repo"]);
+    assert_eq!(code, Some(0), "{answer}");
+    assert_eq!(answer["repo_marks"]["o/r"]["target"], "o/r");
+}
+
 /// A stand-in for `gh` in `dir`. It records its arguments on one line in
 /// `args.txt` and the environment this tool sets in `env.txt`, then prints
 /// `out.json`; or, when `fail.txt` exists, prints that to stderr and fails.

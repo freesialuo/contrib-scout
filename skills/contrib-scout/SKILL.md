@@ -18,9 +18,9 @@ If the command is missing: `npm install -g @freesialuo/contrib-scout`.
 contrib-scout marks O/R
 # Include the repository and all its marked issues
 contrib-scout marks --repo O/R --limit 0
-# See the whole shortlist across repositories
-contrib-scout marks --status shortlist --limit 0
-# Issues by name, with the mark on their repository (rules, limits) in `repo_marks`
+# See the whole shortlist, with the marks on its repositories (rules, limits) in `repo_marks`
+contrib-scout marks --status shortlist --with-repo --limit 0
+# The same for issues by name, marked or not
 contrib-scout marks O/R#12 O/R#14 --with-repo
 ```
 
