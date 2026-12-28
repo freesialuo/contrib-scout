@@ -662,7 +662,7 @@ fn if_unchanged_accepts_an_unchanged_mark_from_the_powershell_examples() {
                 stops_with("search failed");
                 std::fs::remove_file(dir.join("fail.txt")).unwrap();
             }
-            stops_with("No mark was read.");
+            stops_with("No mark to compare.");
 
             // No time zone has this offset. The tags hold what a pipe could change.
             let note = "2026-12-24T02:00:00+03:17";

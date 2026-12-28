@@ -155,7 +155,7 @@ In PowerShell, pipe the mark in. Version 5.1 takes the quotes out of a JSON argu
 [Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)
 $asText = if ($PSVersionTable.PSVersion.Major -gt 5) { @{ DateKind = 'String' } } else { @{} }
 $read = contrib-scout marks owner/repo#12 | ConvertFrom-Json @asText
-if (!$read.marks) { throw "No mark was read. $($read.error)" }
+if (!$read.marks) { throw "No mark to compare. $($read.error)" }
 $before = $read.marks[0] | ConvertTo-Json -Compress
 # After reviewing the issue
 $before | contrib-scout mark owner/repo#12 --status wip --keep-details --if-unchanged -

@@ -103,7 +103,7 @@ ConvertTo-Json -Compress -Depth 5 @($found | Where-Object { !$_.mark })
 
 # Read a mark, and replace it only if it is still the same after your review
 $read = contrib-scout marks O/R#12 | ConvertFrom-Json @asText
-if (!$read.marks) { throw "No mark was read. $($read.error)" }
+if (!$read.marks) { throw "No mark to compare. $($read.error)" }
 $read.marks[0] | ConvertTo-Json -Compress | Set-Content -PassThru -Encoding utf8 before.json
 # After the review
 Get-Content -Encoding utf8 before.json | contrib-scout --agent agent-7 mark O/R#12 --status wip --keep-details --if-unchanged -
