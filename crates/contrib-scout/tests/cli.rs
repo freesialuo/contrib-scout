@@ -584,8 +584,10 @@ fn powershell(shell: &str, dir: &Path, script: &str) -> Option<Output> {
     let program = Path::new(env!("CARGO_BIN_EXE_contrib-scout"));
     let mut path = vec![program.parent().unwrap().to_owned()];
     path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    // An example may write below ~, which is not the home of whoever runs the test.
+    let script = format!("(Get-PSProvider FileSystem).Home = \"$PWD\"\n{script}");
     let output = Command::new(shell)
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .current_dir(dir)
         .env("PATH", std::env::join_paths(path).unwrap())
         .env("CONTRIB_SCOUT_DB", dir.join("state.db"))
@@ -683,6 +685,7 @@ fn if_unchanged_accepts_an_unchanged_mark_from_the_powershell_examples() {
                 issues[1]["mark"] = Value::Null;
                 issues[1]["repo_mark"] = saved(repo);
                 assert_eq!(printed_values[..2], [json!([issues[1]]), before]);
+                assert!(dir.join("agent-7.json").exists());
             }
 
             // The same moment written another way is another note.

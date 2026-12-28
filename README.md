@@ -151,7 +151,7 @@ Use `--if-unchanged -` to read the object from standard input. The check works w
 
 In PowerShell, pipe the mark in. Version 5.1 takes the quotes out of a JSON argument, and the pipes can change non-ASCII text unless both encodings are UTF-8. PowerShell 7 also turns a note that looks like a date, such as `2026-12-24T02:00:00+03:00`, into one and writes it back in another form, which is then a false conflict. `-DateKind String` prevents that from 7.5 on. PowerShell 5.1 leaves the note alone. In 7.0 to 7.4, which lack the option, the example stops with an error: update, or use 5.1 or Bash.
 
-The example needs one shell from reading to writing. Otherwise keep `$before` in a UTF-8 file, as the [skill](skills/contrib-scout/SKILL.md#in-powershell) does.
+The example needs one shell from reading to writing. Otherwise keep `$before` in a UTF-8 file outside the checkout you work in, as the [skill](skills/contrib-scout/SKILL.md#in-powershell) does.
 
 ```powershell
 [Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)
