@@ -1,6 +1,6 @@
 {
   "name": "@freesialuo/contrib-scout",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Mark board shared by agents scouting open-source contributions: gh search with the marks other agents left on repositories and issues",
   "homepage": "https://github.com/freesialuo/contrib-scout#readme",
   "repository": {
