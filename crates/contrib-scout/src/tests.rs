@@ -502,12 +502,42 @@ fn mark_file_writes_each_entry_and_reports_what_it_replaced() {
 }
 
 #[test]
+fn mark_file_writes_entries_whose_expected_marks_are_still_there() {
+    let path = db_path("file-unchanged");
+    let file = path.with_file_name("marks.json");
+    let old = ["mark", "o/r#1", "o/r#2", "--status", "shortlist"];
+    call(&path, &old).unwrap();
+    let before = call(&path, &["marks"]).unwrap()["marks"].clone();
+    // One entry has nothing to expect, and is written as before.
+    let entries = json!([
+        {"target":"O/R#2","status":"info","note":"taken","tags":["x"],"if_unchanged":before[1]},
+        {"target":"o/r","status":"wip"},
+        {"target":"o/r#1","status":"wip","if_unchanged":before[0]}
+    ]);
+    std::fs::write(&file, entries.to_string()).unwrap();
+    let out = call(&path, &["mark", "--file", file.to_str().unwrap()]).unwrap();
+    assert_eq!(
+        out,
+        json!({
+            "marked": ["o/r#2", "o/r", "o/r#1"], "agent": "a",
+            "replaced": [before[1], before[0]]
+        })
+    );
+    let after = call(&path, &["marks", "o/r#2"]).unwrap()["marks"][0].clone();
+    assert_eq!(
+        (&after["status"], &after["note"], &after["tags"]),
+        (&json!("info"), &json!("taken"), &json!(["x"]))
+    );
+}
+
+#[test]
 fn mark_file_names_the_bad_entry_and_leaves_the_board_alone() {
     let path = db_path("bad-entry");
     let file = path.with_file_name("marks.json");
     call(&path, &["mark", "o/r#2", "--status", "wip"]).unwrap();
     let before = call(&path, &["marks"]).unwrap();
     let args = ["mark", "--file", file.to_str().unwrap()];
+    let expecting = |mark: Value| json!({"target":"o/r","status":"wip","if_unchanged":mark});
     for (bad, reason) in [
         (json!({"target":"o/r","status":"info"}), "note"),
         (json!({"target":"o/r","status":"skip","note":"  "}), "note"),
@@ -530,6 +560,18 @@ fn mark_file_names_the_bad_entry_and_leaves_the_board_alone() {
         (json!({"status":"wip"}), "target"),
         (json!({"target":"o/r","status":"wip","tag":["x"]}), "tag"),
         (json!(["o/r", "wip", "", []]), "object"),
+        // What `.marks[0]` gives for an unmarked target is not a missing field.
+        (expecting(Value::Null), "if_unchanged expects a JSON mark"),
+        (expecting(json!([])), "if_unchanged expects a JSON mark"),
+        (expecting(json!({"target":"o/r"})), "invalid if_unchanged"),
+        (
+            expecting(before["marks"][0].clone()),
+            "if_unchanged expects the mark for o/r",
+        ),
+        (
+            json!({"target":"o/r","status":"wip","if_unchaged":before["marks"][0]}),
+            "unknown field",
+        ),
     ] {
         let entries = json!([{"target":"o/r#2","status":"shortlist"}, bad]);
         std::fs::write(&file, entries.to_string()).unwrap();
@@ -593,6 +635,7 @@ fn mark_file_is_an_alternative_to_positional_marks() {
     for extra in [
         &["o/r"][..],
         &["--if-unchanged", "{}"],
+        &["--if-unmarked"],
         &["--status", "wip"],
         &["--note", ""],
         &["--tag", "x"],
@@ -740,19 +783,51 @@ fn if_unchanged_requires_one_target_and_its_complete_mark() {
     call(&path, &["mark", "o/r", "--status", "shortlist"]).unwrap();
     let before = call(&path, &["marks"]).unwrap();
     let saved = before["marks"][0].to_string();
-    for (targets, expected) in [
-        (&["o/r", "o/r#1"][..], saved.as_str()),
-        (&["o/r#1"], &saved),
-        (&["o/r"], "null"),
-        (&["o/r"], r#"{"target":"o/r","note":"partial"}"#),
-        (&["o/r"], "[]"),
+    for (targets, expected, reason) in [
+        (
+            &["o/r", "o/r#1"][..],
+            saved.as_str(),
+            "--if-unchanged requires exactly one target",
+        ),
+        (
+            &["o/r#1"],
+            &saved,
+            "--if-unchanged expects the mark for o/r#1",
+        ),
+        (
+            &["o/r"],
+            "null",
+            "--if-unchanged expects a JSON mark object",
+        ),
+        (
+            &["o/r"],
+            r#"{"target":"o/r","note":"partial"}"#,
+            "invalid --if-unchanged mark",
+        ),
+        (&["o/r"], "[]", "--if-unchanged expects a JSON mark object"),
     ] {
-        let mut args = vec!["mark", "--status", "wip", "--if-unchanged", expected];
-        args.extend(targets);
-        let error = call(&path, &args).unwrap_err();
-        assert!(error.to_string().contains("--if-unchanged"), "{error}");
-        assert_eq!(call(&path, &["marks"]).unwrap(), before);
+        for command in [&["mark", "--status", "wip"][..], &["unmark"]] {
+            let args = [command, targets, &["--if-unchanged", expected]].concat();
+            let error = call(&path, &args).unwrap_err();
+            assert_eq!(error.to_string(), reason);
+            assert_eq!(call(&path, &["marks"]).unwrap(), before);
+        }
     }
+}
+
+#[test]
+fn if_unmarked_is_for_one_target_and_no_other_check() {
+    let path = db_path("if-unmarked");
+    let args = ["mark", "o/r#1", "o/r#2", "--status", "wip", "--if-unmarked"];
+    let error = call(&path, &args).unwrap_err().to_string();
+    assert_eq!(error, "--if-unmarked requires exactly one target");
+    assert_eq!(call(&path, &["marks"]).unwrap()["total"], 0);
+    let mut args = vec!["cs", "mark", "o/r", "--status", "wip", "--if-unmarked"];
+    args.extend(["--if-unchanged", "{}"]);
+    assert_eq!(
+        parse(&args).err().unwrap().kind(),
+        ErrorKind::ArgumentConflict
+    );
 }
 
 #[test]
@@ -764,13 +839,21 @@ fn if_unchanged_does_not_treat_unreadable_tags_as_empty() {
     other
         .execute("UPDATE marks SET tags = 'broken'", [])
         .unwrap();
-    let args = ["mark", "o/r", "--status", "wip", "--if-unchanged", &saved];
-    let error = call(&path, &args).unwrap_err();
-    assert!(format!("{error:#}").contains("invalid tags"), "{error:#}");
-    let tags: String = other
-        .query_row("SELECT tags FROM marks", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(tags, "broken");
+    let file = path.with_file_name("marks.json");
+    let entry = format!(r#"[{{"target":"o/r","status":"wip","if_unchanged":{saved}}}]"#);
+    std::fs::write(&file, entry).unwrap();
+    for args in [
+        &["mark", "o/r", "--status", "wip", "--if-unchanged", &saved][..],
+        &["mark", "--file", file.to_str().unwrap()],
+        &["unmark", "o/r", "--if-unchanged", &saved],
+    ] {
+        let error = call(&path, args).unwrap_err();
+        assert!(format!("{error:#}").contains("invalid tags"), "{error:#}");
+        let tags: String = other
+            .query_row("SELECT tags FROM marks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(tags, "broken");
+    }
 }
 
 #[test]

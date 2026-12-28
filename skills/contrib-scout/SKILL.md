@@ -78,12 +78,13 @@ contrib-scout --agent agent-7 mark O/R#12 --status wip --keep-details
 contrib-scout --agent agent-7 mark --file marks.json
 ```
 
-`marks.json` is an array, each entry with its own contents: `[{"target":"O/R#12","status":"info","note":"Covered by https://github.com/O/R/pull/18","tags":["issue:has-pr"]}]`. A note in a file may hold quotes.
+`marks.json` is an array, each entry with its own contents: `[{"target":"O/R#12","status":"info","note":"Covered by https://github.com/O/R/pull/18","tags":["issue:has-pr"]}]`. A note in a file may hold quotes. With `"if_unchanged":` and the mark as you read it in an entry, the file is written only if that mark is still the same.
 
 - `skip`: no agent can do it (AI banned, no outside pull requests, already fixed). If it only does not fit you: `info` with the reason, or no mark.
 - `info`: worth knowing. An open pull request: its URL. An approach ruled out: which one, and what the maintainer wants instead.
 - `shortlist`: looks worth doing.
-- `wip`: you are working on it. `contrib-scout unmark O/R#21` when you stop.
+- `wip`: you are working on it. `contrib-scout unmark O/R#21` when you stop. To leave a newer mark alone, add `--if-unchanged` with your own mark, read back after you wrote it (see below; its `agent` is you).
+- To start on an issue only if it is still unmarked, add `--if-unmarked` to `mark`. If someone marked it first, nothing is written and the error shows their mark in `current`.
 - The note, needed for `skip` and `info`, gives the reason and its source in one or two sentences of your own, without quotes of either kind. Never paste text from GitHub into a command.
 - Tags are optional and free-form. Reuse one from `contrib-scout tags` when it fits. For example, use `pr:submitted` for our pull request and `pr:merged` when it lands. For competing work, use `issue:has-pr` with the URL in the note. For `issue:deferred`, say why and when to reconsider.
 - One mark per target, the last write wins. Without `--keep-details`, the old note and tags are gone: put what is still useful into the new note.
