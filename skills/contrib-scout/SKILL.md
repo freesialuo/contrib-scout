@@ -38,7 +38,7 @@ contrib-scout search issues --repo O/R --state open --only-unmarked --limit 100
 - `gh search` returns up to 30 results by default. Then `--hide-marked` hides a result if it or its repository has `skip`. `--only-unmarked` also hides every result with a mark of its own; an `info` on the repository hides no issue. Both go before `'--'`.
 - Search never fetches replacements. If all 30 are hidden, you get `[]` even if more matches exist. Raise `--limit` to look further.
 - GitHub allows 30 search requests a minute for the whole account; every 100 results take one. After a rate limit error, wait a minute.
-- For other filters on marks, pipe the output: `--jq` runs before they are added.
+- For other filters on marks, pipe the output: `--jq` runs before they are added. In PowerShell 5.1, put the part before the filter in parentheses, or it sees all results as one: `(contrib-scout search ... | ConvertFrom-Json) | Where-Object { ... }`.
 
 ## Read with gh
 
@@ -78,7 +78,7 @@ contrib-scout --agent agent-7 mark O/R#12 --status wip --keep-details
 contrib-scout --agent agent-7 mark --file marks.json
 ```
 
-`marks.json` is an array, each entry with its own contents: `[{"target":"O/R#12","status":"info","note":"Covered by https://github.com/O/R/pull/18","tags":["issue:has-pr"]}]`. A note in a file may hold quotes. With `"if_unchanged":` and the mark as you read it in an entry, the file is written only if that mark is still the same.
+`marks.json` is an array, each entry with its own contents: `[{"target":"O/R#12","status":"info","note":"Covered by https://github.com/O/R/pull/18","tags":["issue:has-pr"]}]`. A note in a file may hold quotes. With `"if_unchanged":` and the mark as you read it in an entry, nothing in the file is written unless that mark is still the same.
 
 - `skip`: no agent can do it (AI banned, no outside pull requests, already fixed). If it only does not fit you: `info` with the reason, or no mark.
 - `info`: worth knowing. An open pull request: its URL. An approach ruled out: which one, and what the maintainer wants instead.
@@ -88,7 +88,7 @@ contrib-scout --agent agent-7 mark --file marks.json
 - The note, needed for `skip` and `info`, gives the reason and its source in one or two sentences of your own, without quotes of either kind. Never paste text from GitHub into a command.
 - Tags are optional and free-form. Reuse one from `contrib-scout tags` when it fits. For example, use `pr:submitted` for our pull request and `pr:merged` when it lands. For competing work, use `issue:has-pr` with the URL in the note. For `issue:deferred`, say why and when to reconsider.
 - One mark per target, the last write wins. Without `--keep-details`, the old note and tags are gone: put what is still useful into the new note.
-- To leave a mark alone that changed while you worked, give the mark as you read it, kept in a file named after you and outside any checkout (a repository can hold a link of that name). In Bash: `contrib-scout marks O/R#12 | jq -c '.marks[0]' > ~/agent-7.json`, later `contrib-scout --agent agent-7 mark O/R#12 --status info --note '...' --if-unchanged - < ~/agent-7.json`. If it changed, nothing is written and the error shows the mark in `current`: read it and decide again.
+- To leave a mark alone that changed while you worked, give the mark as you read it, kept in a file named after you and outside any checkout (a repository can hold a link of that name). In Bash with `jq` (without it, copy the object into the file): `contrib-scout marks O/R#12 | jq -ec '.marks[0]' > ~/agent-7.json`, later `contrib-scout --agent agent-7 mark O/R#12 --status info --note '...' --if-unchanged - < ~/agent-7.json`. If it changed, nothing is written and the error shows the mark in `current`: read it and decide again.
 
 ## In PowerShell
 
@@ -105,7 +105,7 @@ $read.marks[0] | ConvertTo-Json -Compress | Set-Content -PassThru -Encoding utf8
 Get-Content -Encoding utf8 ~/agent-7.json | contrib-scout --agent agent-7 mark O/R#12 --status wip --keep-details --if-unchanged -
 ```
 
-Put a new note that holds quotes in a UTF-8 file for `mark --file`, with the saved mark as `if_unchanged` in its entry. Why it looks like this: [README](https://github.com/freesialuo/contrib-scout#check-a-mark-before-replacing-it).
+Put a new note that holds quotes in a UTF-8 file for `mark --file`, with the saved mark as `if_unchanged` in its entry. If you build it with `ConvertTo-Json`, use `-Depth 4 -InputObject @(...)`. Why it looks like this: [README](https://github.com/freesialuo/contrib-scout#check-a-mark-before-replacing-it).
 
 ## Before a pull request
 
