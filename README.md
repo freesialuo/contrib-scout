@@ -149,13 +149,19 @@ contrib-scout mark owner/repo#12 --status wip --keep-details --if-unchanged "$be
 
 Use `--if-unchanged -` to read the object from standard input. The check works with `--keep-details` or new details. It cannot be combined with `--file`. A target without a mark cannot be checked.
 
-PowerShell 5.1 takes the quotes out of a JSON argument, and its pipes change non-ASCII text unless both encodings are UTF-8. Set them, then pipe the mark in:
+In PowerShell, pipe the mark in. Version 5.1 takes the quotes out of a JSON argument, and the pipes can change non-ASCII text unless both encodings are UTF-8. PowerShell 7 also turns a note that looks like a date, such as `2026-12-24T02:00:00+03:00`, into one and writes it back in another form, which is then a false conflict. `-DateKind String` prevents that. PowerShell 5.1 has no such option and leaves the note alone.
 
 ```powershell
 [Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)
-$before = (contrib-scout marks owner/repo#12 | ConvertFrom-Json).marks[0] | ConvertTo-Json -Compress
+$asText = if ($PSVersionTable.PSVersion.Major -gt 5) { @{ DateKind = 'String' } } else { @{} }
+$read = contrib-scout marks owner/repo#12 | ConvertFrom-Json @asText
+if (!$read.marks) { throw "No mark was read. $($read.error)" }
+$before = $read.marks[0] | ConvertTo-Json -Compress
+# After reviewing the issue
 $before | contrib-scout mark owner/repo#12 --status wip --keep-details --if-unchanged -
 ```
+
+This works in 5.1 and from 7.5 on. PowerShell 7.0 to 7.4 has no `-DateKind` and stops with an error: update it, or use 5.1 or Bash. A new shell no longer has `$before`: to review in between, keep it in a UTF-8 file, as the [skill](skills/contrib-scout/SKILL.md#in-powershell) does.
 
 The write transaction compares every field, so even a note edited in the same second counts as a change. A match gives the usual answer. If the mark changed or was removed, the command writes nothing and exits 1. The JSON error includes `"code":"mark_conflict"` and `current`, the mark at the time of the check or `null` if it was removed. Without the option, writes remain unconditional.
 
