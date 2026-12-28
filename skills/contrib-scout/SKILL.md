@@ -29,16 +29,16 @@ contrib-scout marks O/R#12 O/R#14 --with-repo
 ```sh
 contrib-scout search issues --repo O/R --state open --no-assignee
 contrib-scout search repos --limit 50 --json 'stargazersCount,pushedAt' '--' language:rust 'stars:>3000' '-topic:game'
-# With jq, keep issues with no mark of their own
-contrib-scout search issues --repo O/R --state open --hide-marked --limit 100 | jq 'map(select(.mark == null))'
+# Only issues with no mark of their own
+contrib-scout search issues --repo O/R --state open --only-unmarked --limit 100
 ```
 
 - Quote `'--'`, lists (`'a,b'`) and words with `-` in front or `>` inside.
 - Qualifiers are separate words: `"repo:O/R is:open"` fails.
-- `gh search` returns up to 30 results by default. Then `--hide-marked` (before `'--'`) hides a result if it or its repository has `skip`. Neither `info` nor `wip` hides a result.
+- `gh search` returns up to 30 results by default. Then `--hide-marked` hides a result if it or its repository has `skip`. `--only-unmarked` also hides every result with a mark of its own; an `info` on the repository hides no issue. Both go before `'--'`.
 - Search never fetches replacements. If all 30 are hidden, you get `[]` even if more matches exist. Raise `--limit` to look further.
 - GitHub allows 30 search requests a minute for the whole account; every 100 results take one. After a rate limit error, wait a minute.
-- To filter on marks, pipe the output: `--jq` runs before they are added.
+- For other filters on marks, pipe the output: `--jq` runs before they are added.
 
 ## Read with gh
 

@@ -407,6 +407,25 @@ fn a_search_is_gh_search_with_the_marks_added() {
         "contrib-scout: --hide-marked left out 1 of 2 results"
     );
 
+    // --only-unmarked too. With both, it is the one that applied.
+    let mark = ["--agent", "a", "mark", "o/r#3", "--status", "wip"];
+    assert_eq!(run(&db, &mark).0, Some(0));
+    for args in [
+        &["search", "issues", "q", "--only-unmarked"][..],
+        &["search", "issues", "q", "--only-unmarked", "--hide-marked"],
+    ] {
+        let output = search(args);
+        assert_eq!(answer(&output), (Some(0), json!([])));
+        assert_eq!(
+            recorded(&dir, "args.txt"),
+            "search issues --json repository,number,state,title,labels,updatedAt,url q"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).trim(),
+            "contrib-scout: --only-unmarked left out 2 of 2 results"
+        );
+    }
+
     // An error is reported as gh words it.
     std::fs::write(
         dir.join("fail.txt"),
