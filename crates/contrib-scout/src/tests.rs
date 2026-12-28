@@ -173,6 +173,26 @@ fn hide_marked_is_ours_wherever_it_stands_before_a_double_dash() {
 }
 
 #[test]
+fn only_unmarked_is_ours_too_with_or_without_hide_marked() {
+    for argv in [
+        &["cs", "search", "repos", "--only-unmarked", "q", "-L", "5"][..],
+        &["cs", "search", "repos", "q", "-L", "5", "--only-unmarked"],
+        &[
+            "cs",
+            "search",
+            "repos",
+            "--hide-marked",
+            "q",
+            "--only-unmarked",
+            "-L",
+            "5",
+        ],
+    ] {
+        assert_eq!(sent(argv)[4..], ["q", "-L", "5"], "{argv:?}");
+    }
+}
+
+#[test]
 fn the_agents_double_dash_reaches_gh() {
     let fields = "repository,number,state,title,labels,updatedAt,url";
     // First, in the middle, and with negative words behind it.
@@ -233,6 +253,7 @@ fn search_help_is_our_own_and_opens_nothing() {
     ] {
         let help = run(parse(argv).unwrap()).unwrap();
         assert!(help.contains("--hide-marked"), "{help}");
+        assert!(help.contains("--only-unmarked"), "{help}");
         assert!(help.contains("gh search"), "{help}");
     }
     assert!(run(parse(&["cs", "--db", dir, "tags"]).unwrap()).is_err());
@@ -376,6 +397,72 @@ fn hide_marked_leaves_out_skip_and_nothing_else() {
 }
 
 #[test]
+fn only_unmarked_leaves_out_every_result_with_a_mark_of_its_own() {
+    let path = db_path("only-unmarked");
+    // Each status on a repository with an unmarked issue, #5, and on an issue
+    // of o/none, which has no mark.
+    let statuses = ["skip", "info", "shortlist", "wip"];
+    for (n, status) in (1..).zip(statuses) {
+        let (repo, issue) = (format!("o/{status}"), format!("o/none#{n}"));
+        let mark = ["mark", &repo, &issue, "--status", status, "--note", status];
+        call(&path, &mark).unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    let find = |kind, printed: &[u8], flags: &[&str]| {
+        let mut args = q();
+        args.extend(flags.iter().map(|flag| (*flag).to_owned()));
+        search(&store, kind, &args, |_| Ok(printed.to_vec())).unwrap()
+    };
+
+    let printed = issues(&[
+        ("o/wip", 5),
+        ("o/none", 1),
+        ("o/skip", 5),
+        ("o/none", 2),
+        ("o/none", 5),
+        ("o/info", 5),
+        ("o/none", 3),
+        ("o/none", 4),
+        ("o/shortlist", 5),
+    ]);
+    let (results, hidden) = find(Kind::Issues, &printed, &["--only-unmarked"]);
+    let kept: Vec<_> = results
+        .iter()
+        .map(|r| (&r["repository"]["nameWithOwner"], &r["repo_mark"]["note"]))
+        .collect();
+    // In the order of gh, and with the mark of the repository.
+    assert_eq!(
+        json!(kept),
+        json!([
+            ["o/wip", "wip"],
+            ["o/none", null],
+            ["o/info", "info"],
+            ["o/shortlist", "shortlist"]
+        ])
+    );
+    assert_eq!(hidden, 5);
+    // The same as filtering what --hide-marked leaves, which it includes.
+    let (mut piped, _) = find(Kind::Issues, &printed, &["--hide-marked"]);
+    piped.retain(|result| result["mark"].is_null());
+    assert_eq!(results, piped);
+    let both = find(
+        Kind::Issues,
+        &printed,
+        &["--only-unmarked", "--hide-marked"],
+    );
+    assert_eq!(both, (results, hidden));
+
+    let printed = br#"[{"fullName":"o/wip"},{"fullName":"o/none"},{"fullName":"o/info"},
+        {"fullName":"o/new"},{"fullName":"o/shortlist"},{"fullName":"o/skip"}]"#;
+    let (results, hidden) = find(Kind::Repos, printed, &["--only-unmarked"]);
+    assert_eq!(
+        json!(results),
+        json!([{"fullName": "o/none", "mark": null}, {"fullName": "o/new", "mark": null}])
+    );
+    assert_eq!(hidden, 4);
+}
+
+#[test]
 fn output_that_is_not_a_list_of_results_is_an_error() {
     let store = Store::open(&db_path("reshaped")).unwrap();
     for (kind, printed) in [
@@ -418,6 +505,10 @@ fn output_that_is_not_a_list_of_results_is_an_error() {
             &["q", "--", "--hide-marked"][..],
             "--hide-marked goes before `--`",
         ),
+        (
+            &["q", "--", "--only-unmarked"],
+            "--only-unmarked goes before `--`",
+        ),
         (&["q", "--web"], "gh search repos ... --web"),
         (&["-w", "q"], "gh search repos ... --web"),
     ] {
@@ -429,7 +520,11 @@ fn output_that_is_not_a_list_of_results_is_an_error() {
     let args = ["--".to_owned(), "--web".to_owned()];
     assert!(search(&store, Kind::Repos, &args, |_| Ok(b"[]".to_vec())).is_ok());
     // A search for nothing is refused as gh refuses it, and not sent.
-    for args in [&[][..], &["--hide-marked".to_owned()]] {
+    for args in [
+        &[][..],
+        &["--hide-marked".to_owned()],
+        &["--only-unmarked".to_owned()],
+    ] {
         let error = search(&store, Kind::Repos, args, |_| panic!("sent")).unwrap_err();
         assert_eq!(error.to_string(), "specify search keywords or flags");
     }

@@ -49,14 +49,19 @@ enum Command {
     /// With --json they are the ones you ask for, and those that name the
     /// result (`fullName`, or `repository` and `number`).
     ///
-    /// --hide-marked is the one flag `gh` does not have: it leaves out the
-    /// results whose mark, or whose repository's mark, is `skip`, and says on
-    /// stderr how many. --agent and --db go before `search`.
+    /// Two flags are not from `gh`, and say on stderr how many of the results
+    /// they left out. --hide-marked leaves out those whose mark, or whose
+    /// repository's mark, is `skip`. --only-unmarked does the same, and leaves
+    /// out every other result with a mark of its own: an unmarked issue stays
+    /// even if its repository has `info`, `shortlist` or `wip`. With both,
+    /// --only-unmarked applies.
     ///
-    /// --jq and --template run inside `gh`, before the marks are added: to
-    /// filter on marks, pipe the output of this command instead.
+    /// --agent and --db go before `search`.
+    ///
+    /// --jq and --template run inside `gh`, before the marks are added: for
+    /// other filters on marks, pipe the output of this command instead.
     #[command(
-        override_usage = "contrib-scout search <repos|issues> [--hide-marked] [FLAGS AND WORDS OF gh search]"
+        override_usage = "contrib-scout search <repos|issues> [--hide-marked] [--only-unmarked] [FLAGS AND WORDS OF gh search]"
     )]
     Search {
         kind: Kind,
@@ -275,8 +280,14 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
             let program = std::env::var_os("CONTRIB_SCOUT_GH").unwrap_or_else(|| "gh".into());
             let (results, hidden) = search(&store, kind, &args, |args| gh::run(&program, args))?;
             if hidden > 0 {
+                // With both flags, the one that leaves out more.
+                let filter = if flags(&args).iter().any(|arg| arg == "--only-unmarked") {
+                    "--only-unmarked"
+                } else {
+                    "--hide-marked"
+                };
                 eprintln!(
-                    "contrib-scout: --hide-marked left out {hidden} of {} results",
+                    "contrib-scout: {filter} left out {hidden} of {} results",
                     hidden + results.len()
                 );
             }
@@ -422,10 +433,13 @@ fn unique(mut targets: Vec<Target>) -> Vec<Target> {
     targets
 }
 
-/// `gh search` with the agent's arguments as given, except that
-/// `--hide-marked` is ours and the fields that name a result are added.
-/// Returns the results `gh` printed, in its order, each with its marks, and
-/// how many `--hide-marked` left out.
+/// The flags of `search` that `gh` does not have.
+const FILTERS: [&str; 2] = ["--hide-marked", "--only-unmarked"];
+
+/// `gh search` with the agent's arguments as given, except that `FILTERS`
+/// are ours and the fields that name a result are added. Returns the results
+/// `gh` printed, in its order, each with its marks, and how many the filter
+/// left out.
 fn search(
     store: &Store,
     kind: Kind,
@@ -441,10 +455,12 @@ fn search(
             kind.as_str()
         );
     }
-    if words.iter().any(|arg| arg == "--hide-marked") {
-        bail!("--hide-marked goes before `--`: behind it, gh would search for it as a word");
+    let ours = |arg: &&String| FILTERS.contains(&arg.as_str());
+    if let Some(filter) = words.iter().find(ours) {
+        bail!("{filter} goes before `--`: behind it, gh would search for it as a word");
     }
-    let hide = flags.iter().any(|arg| arg == "--hide-marked");
+    let hide = flags.iter().any(|arg| ours(&arg));
+    let only_unmarked = flags.iter().any(|arg| arg == "--only-unmarked");
     let fields = if flags
         .iter()
         .any(|arg| arg == "--json" || arg.starts_with("--json="))
@@ -456,7 +472,7 @@ fn search(
     let mut sent: Vec<String> = ["search", kind.as_str(), "--json", fields]
         .map(String::from)
         .to_vec();
-    sent.extend(flags.iter().filter(|arg| *arg != "--hide-marked").cloned());
+    sent.extend(flags.iter().filter(|arg| !ours(arg)).cloned());
     sent.extend_from_slice(words);
     if sent.len() == 4 {
         // gh refuses a search for nothing, but would take our --json for a flag.
@@ -497,7 +513,8 @@ fn search(
             Some(number) => store.mark(&Target::Issue(repo, number))?,
             None => None,
         };
-        if hide && (skipped(&repo_mark) || skipped(&mark)) {
+        let own = if number.is_some() { &mark } else { &repo_mark };
+        if hide && (skipped(&repo_mark) || skipped(&mark)) || only_unmarked && own.is_some() {
             hidden += 1;
             continue;
         }
