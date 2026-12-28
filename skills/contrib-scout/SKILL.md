@@ -88,7 +88,29 @@ contrib-scout --agent agent-7 mark --file marks.json
 - The note, needed for `skip` and `info`, gives the reason and its source in one or two sentences of your own, without quotes of either kind. Never paste text from GitHub into a command.
 - Tags are optional and free-form. Reuse one from `contrib-scout tags` when it fits. For example, use `pr:submitted` for our pull request and `pr:merged` when it lands. For competing work, use `issue:has-pr` with the URL in the note. For `issue:deferred`, say why and when to reconsider.
 - One mark per target, the last write wins. Without `--keep-details`, the old note and tags are gone: put what is still useful into the new note.
-- To leave a mark alone that changed while you worked, give the mark as you read it. In Bash: `before=$(contrib-scout marks O/R#12 | jq -c '.marks[0]')`, later `mark O/R#12 --status info --note '...' --if-unchanged "$before"`. If it changed, nothing is written and the error shows the mark in `current`: read it and decide again. In PowerShell 5.1, see the README.
+- To leave a mark alone that changed while you worked, give the mark as you read it, kept in a file named after you and outside any checkout (a repository can hold a link of that name). In Bash: `contrib-scout marks O/R#12 | jq -c '.marks[0]' > ~/agent-7.json`, later `contrib-scout --agent agent-7 mark O/R#12 --status info --note '...' --if-unchanged - < ~/agent-7.json`. If it changed, nothing is written and the error shows the mark in `current`: read it and decide again.
+
+## In PowerShell
+
+```powershell
+# First in every new shell: UTF-8 pipes, and notes that look like dates stay text (5.1, 7.5 or later)
+[Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)
+$asText = if ($PSVersionTable.PSVersion.Major -gt 5) { @{ DateKind = 'String' } } else { @{} }
+
+# Issues with no mark of their own, without jq
+$found = contrib-scout search issues --repo O/R --state open --hide-marked --limit 100 | ConvertFrom-Json @asText
+if (!$?) { throw $found.error }
+ConvertTo-Json -Compress -Depth 5 @($found | Where-Object { !$_.mark })
+
+# Read a mark, and replace it only if it is still the same after your review
+$read = contrib-scout marks O/R#12 | ConvertFrom-Json @asText
+if (!$read.marks) { throw "No mark to compare. $($read.error)" }
+$read.marks[0] | ConvertTo-Json -Compress | Set-Content -PassThru -Encoding utf8 ~/agent-7.json
+# After the review
+Get-Content -Encoding utf8 ~/agent-7.json | contrib-scout --agent agent-7 mark O/R#12 --status wip --keep-details --if-unchanged -
+```
+
+Put a new note that holds quotes in a UTF-8 file for `mark --file`, which cannot be combined with `--if-unchanged`. Why it looks like this: [README](https://github.com/freesialuo/contrib-scout#check-a-mark-before-replacing-it).
 
 ## Before a pull request
 

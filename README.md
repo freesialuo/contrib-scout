@@ -163,11 +163,17 @@ contrib-scout unmark owner/repo#12 --if-unchanged "$mine"
 
 If the target had no mark when you read it, `contrib-scout mark owner/repo#12 --status wip --if-unmarked` writes yours only if there is still none. A mark on the repository does not count as one on its issue. The option is for one target, without `--if-unchanged` or `--file`.
 
-PowerShell 5.1 takes the quotes out of a JSON argument, and its pipes change non-ASCII text unless both encodings are UTF-8. Set them, then pipe the mark in:
+In PowerShell, pipe the mark in. Version 5.1 takes the quotes out of a JSON argument, and the pipes can change non-ASCII text unless both encodings are UTF-8. PowerShell 7 also turns a note that looks like a date, such as `2026-12-24T02:00:00+03:00`, into one and writes it back in another form, which is then a false conflict. `-DateKind String` prevents that from 7.5 on. PowerShell 5.1 leaves the note alone. In 7.0 to 7.4, which lack the option, the example stops with an error: update, or use 5.1 or Bash.
+
+The example needs one shell from reading to writing. Otherwise keep `$before` in a UTF-8 file outside the checkout you work in, as the [skill](skills/contrib-scout/SKILL.md#in-powershell) does.
 
 ```powershell
 [Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)
-$before = (contrib-scout marks owner/repo#12 | ConvertFrom-Json).marks[0] | ConvertTo-Json -Compress
+$asText = if ($PSVersionTable.PSVersion.Major -gt 5) { @{ DateKind = 'String' } } else { @{} }
+$read = contrib-scout marks owner/repo#12 | ConvertFrom-Json @asText
+if (!$read.marks) { throw "No mark to compare. $($read.error)" }
+$before = $read.marks[0] | ConvertTo-Json -Compress
+# After reviewing the issue
 $before | contrib-scout mark owner/repo#12 --status wip --keep-details --if-unchanged -
 ```
 
