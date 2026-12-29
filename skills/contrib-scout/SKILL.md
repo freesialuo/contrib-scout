@@ -74,6 +74,8 @@ contrib-scout --agent agent-7 mark O/R --status info --tag ai:disclose --note 'C
 contrib-scout --agent agent-7 mark O/R#12 --status skip --note 'fixed on main by https://github.com/O/R/pull/40, issue not closed yet'
 # A new status, the same note and tags
 contrib-scout --agent agent-7 mark O/R#12 --status wip --keep-details
+# After the PR lands, keep the existing note and unrelated tags
+contrib-scout --agent agent-7 mark O/R#12 --status info --keep-details --remove-tag pr:submitted --add-tag pr:merged
 # Check previous and proposed details before writing the batch
 contrib-scout --agent agent-7 mark --file marks.json --dry-run
 # After review, write all or none, checking the conditions again

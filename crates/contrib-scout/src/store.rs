@@ -5,7 +5,7 @@
 //! written by column name, its cache tables and its `user_version` are left
 //! alone, so those versions can go on using it.
 
-use crate::mark::{Change, Expected, Location};
+use crate::mark::{Change, Details, Expected, Location};
 use crate::model::{Repo, Status, Target};
 use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, TransactionBehavior};
@@ -166,7 +166,7 @@ fn location(target: &Target, change: &Change) -> Location {
 fn previous(conn: Option<&Connection>, target: &Target, change: &Change) -> Result<Option<Mark>> {
     let context = || location(target, change);
     let expected = change.expected.as_ref();
-    let strict_tags = change.details.is_none() || expected.is_some();
+    let strict_tags = !matches!(change.details, Details::Replace { .. }) || expected.is_some();
     let old = match conn {
         Some(conn) => read_target(conn, target, strict_tags).with_context(context)?,
         None => None,
@@ -178,24 +178,6 @@ fn previous(conn: Option<&Connection>, target: &Target, change: &Change) -> Resu
         checked?;
     }
     Ok(old)
-}
-
-fn details<'a>(
-    target: &Target,
-    change: &'a Change,
-    old: Option<&'a Mark>,
-) -> Result<(&'a str, &'a [String])> {
-    if let Some(details) = &change.details {
-        return Ok((&details.note, &details.tags));
-    }
-    let (note, tags) = match old {
-        Some(old) => (old.note.as_str(), old.tags.as_slice()),
-        None => ("", &[][..]),
-    };
-    change
-        .check_kept(note, tags)
-        .with_context(|| location(target, change))?;
-    Ok((note, tags))
 }
 
 // Compare option names and values as SQLite sees them, without decoding the
@@ -285,7 +267,9 @@ pub fn preview(
     let mut preview = Vec::new();
     for (target, change) in entries {
         let old = previous(board, target, change)?;
-        let (note, tags) = details(target, change, old.as_ref())?;
+        let (note, tags) = change
+            .resolve(old.as_ref())
+            .with_context(|| location(target, change))?;
         preview.push(serde_json::json!({
             "entry": change.entry, "target": target.to_string(), "previous": old,
             "proposed": {"status": change.status, "note": note, "tags": tags, "agent": agent}
@@ -341,8 +325,10 @@ impl Store {
         let mut replaced = Vec::new();
         for (target, change) in entries.clone() {
             let old = previous(Some(&tx), target, change)?;
-            let (note, tags) = details(target, change, old.as_ref())?;
-            let tags = serde_json::to_string(tags)?;
+            let (note, tags) = change
+                .resolve(old.as_ref())
+                .with_context(|| location(target, change))?;
+            let tags = serde_json::to_string(&tags)?;
             let (repo, number) = columns(target);
             // REPLACE writes a new row. In a file 0.6 also uses, that clears
             // its `seen_at` column: 0.6 would date this mark by the copy the
@@ -736,19 +722,22 @@ mod tests {
         let mut store = Store::open(&older_file("invalid-tags")).unwrap();
         let issue: Target = "o/r#4".parse().unwrap();
         let keep = Change::keep(Status::Wip);
+        let edit = Change::edit_tags(Status::Wip, &["new".into()], &[]).unwrap();
         for tags in [r#"["bad tag"]"#, "broken JSON"] {
             store
                 .conn
                 .execute("UPDATE marks SET tags = ?1 WHERE number = 4", [tags])
                 .unwrap();
-            let error = store
-                .set_marks([(&issue, &keep)], "worker", false)
-                .unwrap_err();
-            let message = format!("{error:#}");
-            assert!(
-                message.contains("o/r#4") && message.contains("tag"),
-                "{message}"
-            );
+            for change in [&keep, &edit] {
+                let error = store
+                    .set_marks([(&issue, change)], "worker", false)
+                    .unwrap_err();
+                let message = format!("{error:#}");
+                assert!(
+                    message.contains("o/r#4") && message.contains("tag"),
+                    "{message}"
+                );
+            }
             let row: (String, String) = store
                 .conn
                 .query_row(
