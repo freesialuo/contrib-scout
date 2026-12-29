@@ -144,7 +144,7 @@ contrib-scout marks --status shortlist --round-robin-repos --limit 10
 
 `contrib-scout mark owner/repo#12 owner/repo#14 --status wip --keep-details` changes the status, writer and time while keeping each target's own note and tags. An unmarked target starts with empty details. If any target lacks a usable note for `info` or `skip`, nothing is written. Use `--keep-details` with positional targets and leave out `--note` and `--tag`. Without it, omitted details are cleared as usual.
 
-`contrib-scout mark --file marks.json` reads a nonempty UTF-8 JSON array. To pipe the same array in, use `contrib-scout mark --stdin`. (`--file -` reads a file named `-`.) Use either option on its own after `mark`. The whole batch has one writer (`--agent` or `CONTRIB_SCOUT_AGENT`) and one timestamp.
+`contrib-scout mark --file marks.json` reads a nonempty UTF-8 JSON array. To pipe the same array in, use `contrib-scout mark --stdin`. (`--file -` reads a file named `-`.) Give the targets and their details in the array. The whole batch has one writer (`--agent` or `CONTRIB_SCOUT_AGENT`) and one timestamp.
 
 ```json
 [
@@ -161,22 +161,29 @@ Each entry needs `target` and `status`. The example replaces the details on #12,
 
 An invalid entry, a repeated target (even under a different spelling) or a failed check leaves the whole batch unwritten. Errors include the entry number in `entry` (starting at 1) and the normalized `target` when known. On success, the answer lists the targets in `marked`, the writer in `agent` and the previous marks in `replaced`, in input order.
 
+To see what would change, run `contrib-scout mark --file marks.json --dry-run` or pipe the array to `contrib-scout mark --stdin --dry-run`. Each item in `preview` shows the entry number, normalized target, `previous` mark (or `null`) and `proposed` status, note, tags and agent. Check for notes and tags you would clear. The preview reads one snapshot and leaves the marks and schema unchanged. It gives no new timestamp or mark to use for cleanup. Run again without `--dry-run` to write. The checks run again because another agent may have changed a mark.
+
+With a plain path like `--db state.db`, the preview treats a missing file as an empty board without creating it. With a SQLite URI like `--db 'file:state.db?mode=rwc'`, the preview opens the board read-only and reports an error if the file is missing. For boards in write-ahead logging (WAL) mode, SQLite may create `-wal` and `-shm` files even when reading.
+
+Add `--with-written` to any `mark` write to get the complete marks it committed, including `marked_at`, in `written`. There is one per target in `marked` order, even for batches over 100. Use an element as `if_unchanged` in a later batch or as shown below, or save the whole array for `unmark --file`. You cannot combine `--with-written` with `--dry-run`.
+
 ### Check a mark before replacing it
 
 For one target, pass the complete JSON mark you read from `marks` or `search` to `mark --if-unchanged`. For example, in Bash with `jq`, save the mark before you start reviewing the issue.
 
 ```sh
 before=$(contrib-scout marks owner/repo#12 | jq -ec '.marks[0]')
-# After reviewing the issue
-contrib-scout mark owner/repo#12 --status wip --keep-details --if-unchanged "$before"
+# After reviewing the issue, update mine only if both mark and jq succeed. Otherwise print the answer
+result=$(contrib-scout mark owner/repo#12 --status wip --keep-details --if-unchanged "$before" --with-written) &&
+  written=$(printf '%s\n' "$result" | jq -ec '.written[0]') &&
+  mine=$written || { printf '%s\n' "$result"; false; }
 ```
 
 Use `--if-unchanged -` to read the object from standard input. The check works with `--keep-details` or new details. With `--file` or `--stdin`, put the check in the entry instead.
 
-`unmark` takes the same option for one target, so that cleaning up does not remove what someone else wrote in the meantime. Save your mark right after you write it, and check that its `agent` is you.
+`unmark` takes the same option for one target, so that cleaning up does not remove what someone else wrote in the meantime. Use the mark saved in `mine` from the successful write above. A separate lookup could already show another agent's mark.
 
 ```sh
-mine=$(contrib-scout marks owner/repo#12 | jq -ec '.marks[0]')
 # When you stop working on the issue
 contrib-scout unmark owner/repo#12 --if-unchanged "$mine"
 ```

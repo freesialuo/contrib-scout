@@ -76,7 +76,7 @@ enum Command {
     /// Mark repositories or issues for every agent, over any mark that is
     /// there: the answer lists the marks it replaced. A mark stops no one.
     #[command(
-        override_usage = "contrib-scout mark [OPTIONS] --status <STATUS> <TARGETS>...\n       contrib-scout mark --file <FILE>\n       contrib-scout mark --stdin"
+        override_usage = "contrib-scout mark [OPTIONS] --status <STATUS> <TARGETS>...\n       contrib-scout mark --file <FILE> [--dry-run|--with-written]\n       contrib-scout mark --stdin [--dry-run|--with-written]"
     )]
     Mark {
         /// owner/repo or owner/repo#123 (several allowed).
@@ -86,16 +86,22 @@ enum Command {
         status: Option<Status>,
         /// Instead, read a UTF-8 JSON array of marks (target, status, optional
         /// note, tags, keep_details, if_unchanged and if_unmarked).
-        #[arg(long, conflicts_with_all = ["targets", "status", "note", "tags"])]
+        #[arg(long, group = "batch", conflicts_with_all = ["targets", "status", "note", "tags"])]
         file: Option<PathBuf>,
         /// Read the same UTF-8 JSON array as --file from standard input.
-        #[arg(long, conflicts_with_all = ["file", "targets", "status", "note", "tags"])]
+        #[arg(long, group = "batch", conflicts_with_all = ["file", "targets", "status", "note", "tags"])]
         stdin: bool,
+        /// Preview a batch from --file or --stdin without writing it.
+        #[arg(long, requires = "batch", conflicts_with_all = ["targets", "status", "with_written"])]
+        dry_run: bool,
+        /// Include the complete marks just committed in written, in target order.
+        #[arg(long)]
+        with_written: bool,
         /// Change status but keep each target's own note and tags (empty if unmarked).
         #[arg(long, conflicts_with_all = ["file", "stdin", "note", "tags"])]
         keep_details: bool,
         /// Replace one target only if its mark still matches this complete JSON
-        /// object from marks or search. Use - to read the object from stdin.
+        /// object from marks, search or written. Use - to read it from stdin.
         #[arg(long, value_name = "MARK", conflicts_with_all = ["file", "stdin"])]
         if_unchanged: Option<String>,
         /// Mark one target only if it has no mark.
@@ -122,7 +128,7 @@ enum Command {
         #[arg(long, conflicts_with_all = ["targets", "if_unchanged"])]
         file: Option<PathBuf>,
         /// Remove the mark on one target only if it still matches this complete
-        /// JSON object from marks or search. Use - to read the object from stdin.
+        /// JSON object from marks, search or written. Use - to read it from stdin.
         #[arg(long, value_name = "MARK")]
         if_unchanged: Option<String>,
     },
@@ -297,21 +303,36 @@ fn run(cli: Cli) -> Result<String> {
     let agent = cli.agent.as_deref();
     let explain = |error| store::explain(&path, error);
     match &cli.command {
-        Command::Mark { file, stdin, .. } if file.is_some() || *stdin => {
+        Command::Mark {
+            file,
+            stdin,
+            dry_run,
+            with_written,
+            ..
+        } if file.is_some() || *stdin => {
             // Even initializing a new board takes a write lock. Finish reading first.
             let agent = writer(agent)?;
             let entries = mark::read_batch(file.as_deref())?;
-            let mut store = Store::open(&path)?;
-            let write = store
-                .set_marks(entries.iter().map(|(t, c)| (t, c)), agent)
-                .map_err(explain);
-            let replaced = if *stdin {
-                write.context("stdin")?
+            let result = if *dry_run {
+                store::preview(&path, &entries, agent).map(|preview| {
+                    let mut out = json!({});
+                    out["preview"] = Value::Array(preview);
+                    out
+                })
             } else {
-                write?
+                Store::open(&path)?
+                    .set_marks(entries.iter().map(|(t, c)| (t, c)), agent, *with_written)
+                    .map(|result| {
+                        let marked: Vec<_> = entries.iter().map(|(t, _)| t.to_string()).collect();
+                        result.output(marked, agent)
+                    })
+            }
+            .map_err(explain);
+            let out = if *stdin {
+                result.context("stdin")?
+            } else {
+                result?
             };
-            let marked: Vec<_> = entries.iter().map(|(t, _)| t.to_string()).collect();
-            let out = json!({ "marked": marked, "agent": agent, "replaced": replaced });
             Ok(serde_json::to_string_pretty(&out)?)
         }
         Command::Unmark {
@@ -325,6 +346,16 @@ fn run(cli: Cli) -> Result<String> {
             Ok(serde_json::to_string_pretty(&out)?)
         }
         _ => execute(Store::open(&path)?, cli.command, agent).map_err(explain),
+    }
+}
+
+impl store::Write {
+    fn output(self, marked: Vec<String>, agent: &str) -> Value {
+        let mut out = json!({ "marked": marked, "agent": agent, "replaced": self.replaced });
+        if let Some(written) = self.written {
+            out["written"] = json!(written);
+        }
+        out
     }
 }
 
@@ -365,6 +396,7 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
         Command::Mark {
             targets,
             status,
+            with_written,
             keep_details,
             if_unchanged,
             if_unmarked,
@@ -385,14 +417,11 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
                 change.expected = Some(mark::if_unchanged(input, &targets)?);
             }
             let targets = unique(targets);
-            let replaced = store.set_marks(targets.iter().map(|t| (t, &change)), agent)?;
+            let result =
+                store.set_marks(targets.iter().map(|t| (t, &change)), agent, with_written)?;
             let marked: Vec<String> = targets.iter().map(Target::to_string).collect();
-            let mut out = json!({
-                "marked": marked,
-                "status": status,
-                "agent": agent,
-                "replaced": replaced,
-            });
+            let mut out = result.output(marked, agent);
+            out["status"] = json!(status);
             // Only the ordinary positional form has a shared note and tags.
             if let Some(details) = change.details {
                 out["note"] = json!(details.note);
