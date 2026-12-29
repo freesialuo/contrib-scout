@@ -460,6 +460,58 @@ fn search_checks_issue_numbers_before_looking_up_marks() {
 }
 
 #[test]
+fn search_keeps_label_values_and_checks_flags_before_calling_gh() {
+    let dir = temp_dir("search-args");
+    let db = dir.join("state.db");
+    let gh = stand_in_gh(&dir);
+    let search = |args: &[&str]| {
+        command(&db)
+            .env("CONTRIB_SCOUT_GH", &gh)
+            .args(["search", "issues"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    std::fs::write(dir.join("out.json"), "[]").unwrap();
+    for args in [
+        &["--web=true", "q"][..],
+        &["-w=1", "q"],
+        &["-wL5", "q"],
+        &["--milestone", "--label", "--web", "q"],
+        &["--label", "--", "--web=True", "q"],
+        &["--"],
+        &["--only-unmarked", "--"],
+    ] {
+        let (code, answer) = answer(&search(args));
+        assert_eq!(code, Some(1), "{args:?}: {answer}");
+        assert!(!dir.join("args.txt").exists());
+    }
+    for args in [
+        &["--label", "--help"][..],
+        &["--label=--help"],
+        &["--milestone", "--help"],
+        &["-t", "--web"],
+        &["--new-flag=--only-unmarked"],
+        &["--label", "--web"],
+        &["--label", "--only-unmarked", "q"],
+        &["--label", "--json"],
+        &["--label", "--", "q"],
+        &["--web=false", "-w=0", "q"],
+        &["--", "--web=true"],
+        &["--", "--"],
+    ] {
+        assert_eq!(answer(&search(args)), (Some(0), json!([])), "{args:?}");
+        assert_eq!(
+            recorded(&dir, "args.txt"),
+            format!(
+                "search issues --json repository,number,state,title,labels,updatedAt,url {}",
+                args.join(" ")
+            )
+        );
+    }
+}
+
+#[test]
 fn a_search_is_gh_search_with_the_marks_added() {
     let dir = temp_dir("search");
     let db = dir.join("state.db");
@@ -529,6 +581,19 @@ fn a_search_is_gh_search_with_the_marks_added() {
     );
     assert_eq!(results.as_array().unwrap().len(), 1);
     assert_eq!(results[0]["number"], 3);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        "contrib-scout: --hide-marked left out 1 of 2 results"
+    );
+
+    let output = search(&[
+        "search",
+        "issues",
+        "--label",
+        "--only-unmarked",
+        "--hide-marked",
+    ]);
+    assert_eq!(answer(&output).1, results);
     assert_eq!(
         String::from_utf8_lossy(&output.stderr).trim(),
         "contrib-scout: --hide-marked left out 1 of 2 results"
