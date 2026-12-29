@@ -132,6 +132,10 @@ jobs:
           & $command unknown-command 2>$null
           if ($LASTEXITCODE -ne 2) { throw "Expected CLI usage exit 2, got $LASTEXITCODE" }
           exit 0
+      - name: Cancel a search through the installed launcher
+        if: runner.os == 'Linux'
+        shell: bash
+        run: node scripts/test-search-cancellation.mjs "$RUNNER_TEMP/npm-install/bin/contrib-scout"
       - name: Upload verified native binary
         if: ${{ inputs.release }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
