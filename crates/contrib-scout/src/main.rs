@@ -640,21 +640,18 @@ fn issue_identity(row: &Fields, repo: Option<&Repo>) -> Result<(Repo, IssueNumbe
         .and_then(|n| serde_json::from_str(n.get()).ok())
         .and_then(IssueNumber::new)
         .context("expected a positive integer issue number")?;
-    let repo = match row.get("repository") {
-        Some(repository) => {
-            let repository = fields(repository)?;
-            let name: String = repository
-                .get("nameWithOwner")
-                .and_then(|name| serde_json::from_str(name.get()).ok())
-                .context("expected repository.nameWithOwner")?;
+    let repository = row
+        .get("repository")
+        .map(|value| fields(value))
+        .transpose()?
+        .unwrap_or_default();
+    let repo = match repository.get("nameWithOwner") {
+        Some(value) => {
+            let name: String =
+                serde_json::from_str(value.get()).context("expected repository.nameWithOwner")?;
             let named = issue_repo(&name)?;
             if repo.is_some_and(|r| *r != named) {
                 bail!("repository.nameWithOwner {name:?} conflicts with --repo");
-            }
-            if let Some(url) = repository.get("url") {
-                if checked_url(url)?.parse::<Repo>()? != named {
-                    bail!("repository.url does not match {named}");
-                }
             }
             named
         }
@@ -662,6 +659,11 @@ fn issue_identity(row: &Fields, repo: Option<&Repo>) -> Result<(Repo, IssueNumbe
             .context("missing repository.nameWithOwner or --repo")?
             .clone(),
     };
+    if let Some(url) = repository.get("url") {
+        if checked_url(url)?.parse::<Repo>()? != repo {
+            bail!("repository.url does not match {repo}");
+        }
+    }
     if let Some(url) = row.get("url") {
         if checked_url(url)?.parse::<Target>()? != Target::Issue(repo.clone(), number) {
             bail!("url does not match {repo}#{}", number.get());

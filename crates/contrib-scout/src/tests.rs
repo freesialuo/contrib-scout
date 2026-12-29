@@ -353,6 +353,22 @@ fn annotate_refreshes_repeated_issues_from_one_snapshot() {
 }
 
 #[test]
+fn annotate_uses_the_command_repository_when_only_metadata_is_present() {
+    let path = db_path("annotate-metadata");
+    call(&path, &["mark", "o/r#1", "--status", "wip"]).unwrap();
+    let store = Store::open(&path).unwrap();
+    let repo = "o/r".parse().unwrap();
+    let metadata = json!({"url": "https://github.com/O/R", "description": "project"});
+    let input = json!([{"number": 1, "repository": metadata}]).to_string();
+    let rows = annotate_issues(&store, &input, Some(&repo)).unwrap();
+    let rows = serde_json::to_value(rows).unwrap();
+    assert_eq!(rows[0]["mark"]["target"], "o/r#1");
+    assert_eq!(rows[0]["repository"], metadata);
+    let error = annotate_issues(&store, &input, None).unwrap_err();
+    assert_eq!(error.to_string(), "row 1");
+}
+
+#[test]
 fn annotate_checks_every_identity_even_with_a_repository() {
     let store = Store::open(&db_path("annotate-invalid")).unwrap();
     let repo = "o/r".parse().unwrap();
@@ -366,6 +382,9 @@ fn annotate_checks_every_identity_even_with_a_repository() {
         json!({"number": -1}),
         json!({"number": i64::MAX as u64 + 1}),
         json!({"number": 1, "repository": null}),
+        json!({"number": 1, "repository": {"nameWithOwner": null}}),
+        json!({"number": 1, "repository": {"url": "https://github.com/x/y"}}),
+        json!({"number": 1, "repository": {"url": "https://ghe.example/o/r"}}),
         json!({"number": 1, "repository": {"nameWithOwner": "bad"}}),
         json!({"number": 1, "repository": {"nameWithOwner": "x/y"}}),
         json!({"number": 1, "repository": {"nameWithOwner": "https://o/r"}}),
