@@ -129,7 +129,7 @@ contrib-scout marks --note-contains '暂缓' --oldest-first --limit 5
 contrib-scout marks --status shortlist --round-robin-repos --limit 10
 ```
 
-- Combine `--kind repo` or `--kind issue` with `--repo`, `--by` and `--status`. `--note-contains` looks for literal, case-sensitive text in the mark's own note.
+- Combine `--kind repo` or `--kind issue` with `--repo`, `--by` and `--status`. `--note-contains` looks for literal, case-sensitive text in the mark's own note. In Git Bash on Windows, leave out a leading `/` (write `pull/18`): the shell turns it into a path.
 - A mark must have every `--tag` and none of the `--without-tag` values. Tags are lowercased. `--repo-tag` selects only issues whose repository has a mark with that tag. The other filters apply to the issue itself.
 - `--oldest-first` starts with the earliest `marked_at`. Ties in either direction go by repository, then issue number, with the repository itself first. `--round-robin-repos` takes one match per repository in turn, in the order repositories first appear, before applying `--limit`.
 
