@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use store::{Mark, Store};
 
@@ -409,7 +409,8 @@ fn run(cli: Cli) -> Result<String> {
                     out
                 })
             } else {
-                Store::open(&path)?
+                let requires_mark = entries.iter().any(|(_, change)| change.requires_mark());
+                Store::open_for_write(&path, requires_mark)?
                     .set_marks(entries.iter().map(|(t, c)| (t, c)), agent, *with_written)
                     .map(|result| {
                         let marked: Vec<_> = entries.iter().map(|(t, _)| t.to_string()).collect();
@@ -428,13 +429,13 @@ fn run(cli: Cli) -> Result<String> {
             file: Some(file), ..
         } => {
             let entries = mark::read_removals(file)?;
-            let removed = Store::open(&path)?
+            let removed = Store::open_for_write(&path, true)?
                 .unmark_batch(&entries)
                 .map_err(explain)?;
             let out = json!({ "removed": removed });
             Ok(serde_json::to_string_pretty(&out)?)
         }
-        _ => execute(Store::open(&path)?, cli.command, agent).map_err(explain),
+        _ => execute(&path, cli.command, agent).map_err(explain),
     }
 }
 
@@ -456,15 +457,17 @@ fn writer(agent: Option<&str>) -> Result<&str> {
     Ok(agent)
 }
 
-fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<String> {
+fn execute(path: &Path, command: Command, agent: Option<&str>) -> Result<String> {
     let out = match command {
         Command::Annotate(Annotation::Issues { repo }) => {
+            let store = Store::open(path)?;
             let input =
                 std::io::read_to_string(std::io::stdin()).context("reading issues from stdin")?;
             let results = annotate_issues(&store, &input, repo.as_ref())?;
             return Ok(serde_json::to_string(&results)?);
         }
         Command::Search { kind, args } => {
+            let store = Store::open(path)?;
             let program = std::env::var_os("CONTRIB_SCOUT_GH").unwrap_or_else(|| "gh".into());
             let (results, hidden) = search(&store, kind, &args, |args| gh::run(&program, args))?;
             if hidden > 0 {
@@ -511,6 +514,7 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
                 change.expected = Some(mark::if_unchanged(input, &targets)?);
             }
             let targets = unique(targets);
+            let mut store = Store::open_for_write(path, change.requires_mark())?;
             let result =
                 store.set_marks(targets.iter().map(|t| (t, &change)), agent, with_written)?;
             let marked: Vec<String> = targets.iter().map(Target::to_string).collect();
@@ -531,10 +535,12 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
             let expected = if_unchanged
                 .map(|input| mark::if_unchanged(input, &targets))
                 .transpose()?;
+            let mut store = Store::open_for_write(path, expected.is_some())?;
             json!({ "removed": store.unmark(&unique(targets), expected.as_ref())? })
         }
-        Command::Marks(listing) => listing.run(&store)?,
+        Command::Marks(listing) => listing.run(&Store::open(path)?)?,
         Command::Tags => {
+            let store = Store::open(path)?;
             let mut counts: BTreeMap<String, usize> = BTreeMap::new();
             let snapshot = store.read_snapshot()?;
             for mark in store.marks(None)? {
