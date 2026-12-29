@@ -892,6 +892,41 @@ fn stdin_accepts_one_guarded_entry_with_or_without_a_bom() {
 }
 
 #[test]
+fn sqlite_uri_directories_are_left_to_sqlite() {
+    let dir = temp_dir("uri-directories");
+    let db = dir.join("boards/state.db");
+    let mark = ["--agent", "a", "mark", "o/r", "--status", "wip"];
+    // Plain paths still create their parents.
+    assert_eq!(run(&db, &mark).0, Some(0));
+    let invoke = |uri: &str, args: &[&str]| {
+        answer(
+            &command(Path::new(uri))
+                .current_dir(&dir)
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    let relative = "file:./boards/state.db?mode=rw";
+    let (code, out) = invoke(relative, &["marks"]);
+    assert_eq!(code, Some(0), "{out}");
+    assert_eq!(out["marks"][0]["target"], "o/r");
+
+    let path = db.to_str().unwrap().replace('\\', "/");
+    let absolute = format!("file:/{}?mode=rw", path.trim_start_matches('/'));
+    let (code, out) = invoke(&absolute, &["unmark", "o/r"]);
+    assert_eq!(code, Some(0), "{out}");
+    assert_eq!(out["removed"][0]["target"], "o/r");
+    assert_eq!(run(&db, &["marks"]).1["total"], 0);
+
+    let (code, out) = invoke("file:boards/missing.db?mode=rw", &["marks"]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out["error"].as_str().unwrap().contains("opening"));
+    assert!(!dir.join("boards/missing.db").exists());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+}
+
+#[test]
 fn dry_run_reads_the_same_sqlite_uri_as_a_write() {
     let (db, old) = shortlist("preview-uri", "o/r#1");
     let file = db.with_file_name("batch.json");
