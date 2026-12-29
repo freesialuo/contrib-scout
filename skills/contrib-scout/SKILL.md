@@ -31,6 +31,8 @@ contrib-scout search issues --repo O/R --state open --no-assignee
 contrib-scout search repos --limit 50 --json 'stargazersCount,pushedAt' '--' language:rust 'stars:>3000' '-topic:game'
 # Only issues with no mark of their own
 contrib-scout search issues --repo O/R --state open --only-unmarked --limit 100
+# Add the marks to a list of issues you already have
+gh issue list --repo O/R --state open --json 'number,title,url' | contrib-scout annotate issues --repo O/R
 ```
 
 - Quote `'--'`, lists (`'a,b'`) and words with `-` in front or `>` inside.
