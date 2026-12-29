@@ -145,7 +145,9 @@ Each entry needs `target` and `status`. The example replaces the details on #12,
 
 An invalid entry, a repeated target (even under a different spelling) or a failed check leaves the whole batch unwritten. Errors include the entry number in `entry` (starting at 1) and the normalized `target` when known. On success, the answer lists the targets in `marked`, the writer in `agent` and the previous marks in `replaced`, in input order.
 
-To see what would change, run `contrib-scout mark --file marks.json --dry-run` or pipe the array to `contrib-scout mark --stdin --dry-run`. Each item in `preview` shows the entry number, normalized target, `previous` mark (or `null`) and `proposed` status, note, tags and agent. Check for notes and tags you would clear. The preview reads one snapshot and writes nothing. It gives no new timestamp or mark to use for cleanup. Run again without `--dry-run` to write. The checks run again because another agent may have changed a mark.
+To see what would change, run `contrib-scout mark --file marks.json --dry-run` or pipe the array to `contrib-scout mark --stdin --dry-run`. Each item in `preview` shows the entry number, normalized target, `previous` mark (or `null`) and `proposed` status, note, tags and agent. Check for notes and tags you would clear. The preview reads one snapshot and leaves the marks and schema unchanged. It gives no new timestamp or mark to use for cleanup. Run again without `--dry-run` to write. The checks run again because another agent may have changed a mark.
+
+With a plain path like `--db state.db`, the preview treats a missing file as an empty board without creating it. With a SQLite URI like `--db 'file:state.db?mode=rwc'`, the preview opens the board read-only and reports an error if the file is missing. For boards in write-ahead logging (WAL) mode, SQLite may create `-wal` and `-shm` files even when reading.
 
 Add `--with-written` to any `mark` write to get the complete marks it committed, including `marked_at`, in `written`. There is one per target in `marked` order, even for batches over 100. Use an element as `if_unchanged` in a later batch or as shown below. You cannot combine `--with-written` with `--dry-run`.
 
@@ -155,8 +157,10 @@ For one target, pass the complete JSON mark you read from `marks` or `search` to
 
 ```sh
 before=$(contrib-scout marks owner/repo#12 | jq -ec '.marks[0]')
-# After reviewing the issue
-mine=$(contrib-scout mark owner/repo#12 --status wip --keep-details --if-unchanged "$before" --with-written | jq -ec '.written[0]')
+# After reviewing the issue, update mine only if both mark and jq succeed
+result=$(contrib-scout mark owner/repo#12 --status wip --keep-details --if-unchanged "$before" --with-written) &&
+  written=$(printf '%s\n' "$result" | jq -ec '.written[0]') &&
+  mine=$written
 ```
 
 Use `--if-unchanged -` to read the object from standard input. The check works with `--keep-details` or new details. With `--file` or `--stdin`, put the check in the entry instead.

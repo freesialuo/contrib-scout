@@ -92,11 +92,17 @@ contrib-scout --agent agent-7 mark --file marks.json
 - One mark per target, the last write wins. Without `--keep-details`, the old note and tags are gone: put what is still useful into the new note.
 - To leave a mark alone that changed while you worked, give the mark as you read it, kept in a file named after you and outside any checkout (a repository can hold a link of that name). In Bash with `jq` (without it, copy the object into the file): `contrib-scout marks O/R#12 | jq -ec '.marks[0]' > ~/agent-7.json`, later `contrib-scout --agent agent-7 mark O/R#12 --status info --note '...' --if-unchanged - < ~/agent-7.json`. If it changed, nothing is written and the error shows the mark in `current`: read it and decide again.
 
-To leave a newer mark alone when you stop, save your own mark from a successful write. With `--with-written`, `written` holds the complete new marks in `marked` order. A later lookup may already show someone else's mark. In Bash with `jq`, save one object outside the checkout and use it only if the command succeeded.
+To leave a newer mark alone when you stop, save your own mark from a successful write. With `--with-written`, `written` holds the complete new marks in `marked` order. A later lookup may already show someone else's mark. In Bash, wait for both `mark` and `jq` to succeed before saving the object outside the checkout. That way a failed retry leaves the saved mark intact.
 
 ```sh
-contrib-scout --agent agent-7 mark O/R#21 --status wip --if-unmarked --with-written | jq -ec '.written[0]' > ~/agent-7-21.json
-# When you stop, remove it only if all fields still match
+result=$(contrib-scout --agent agent-7 mark O/R#21 --status wip --if-unmarked --with-written) &&
+  mine=$(printf '%s\n' "$result" | jq -ec '.written[0]') &&
+  printf '%s\n' "$mine" > ~/agent-7-21.json
+```
+
+When you stop working on the issue, use the mark you saved to remove it only if all fields still match.
+
+```sh
 contrib-scout unmark O/R#21 --if-unchanged - < ~/agent-7-21.json
 ```
 
