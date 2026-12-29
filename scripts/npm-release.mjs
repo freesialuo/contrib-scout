@@ -1,13 +1,12 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { appendFileSync, createReadStream, readFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
 import { basename } from 'node:path';
-import { assertNotDiverged, distTag, parseRelease, publishOnce } from './npm-release-decisions.mjs';
+import { checkTarball, publishedState, registry, tarballIntegrity } from './npm-registry.mjs';
+import { distTag, parseRelease, publishOnce } from './npm-release-decisions.mjs';
 
 const root = new URL('../', import.meta.url);
 const manifest = JSON.parse(readFileSync(new URL('npm/package.json', root), 'utf8'));
 const targets = JSON.parse(readFileSync(new URL('npm/targets.json', root), 'utf8'));
-const registry = 'https://registry.npmjs.org';
 const command = 'contrib-scout';
 const launcher = `bin/${command}.cjs`;
 
@@ -58,24 +57,7 @@ async function verifyPackage(archive, { version, tarball }) {
     throw new Error(`Packed repository URL must match ${repository} for npm provenance`);
   }
 
-  const hash = createHash('sha512');
-  for await (const chunk of createReadStream(archive)) hash.update(chunk);
-  return `sha512-${hash.digest('base64')}`;
-}
-
-async function publishedState(version) {
-  const registryName = manifest.name.replace('/', '%2f');
-  const response = await fetch(`${registry}/${registryName}`, {
-    headers: { 'Cache-Control': 'no-cache' }, signal: AbortSignal.timeout(15_000),
-  });
-  if (response.status === 404) return { integrity: null, latest: null };
-  if (!response.ok) throw new Error(`npm registry returned HTTP ${response.status} loading ${manifest.name}@${version}`);
-
-  const { versions, 'dist-tags': tags } = await response.json();
-  if (!tags || typeof tags !== 'object' || Array.isArray(tags)) throw new Error(`Missing npm dist-tags for ${manifest.name}`);
-  const published = versions[version];
-  if (published && !published.dist?.integrity) throw new Error(`Missing npm integrity for published ${manifest.name}@${version}`);
-  return { integrity: published?.dist.integrity ?? null, latest: tags.latest ?? null };
+  return tarballIntegrity(archive);
 }
 
 async function publish(archive, release, integrity) {
@@ -83,7 +65,7 @@ async function publish(archive, release, integrity) {
   const result = await publishOnce({
     packageVersion,
     integrity,
-    lookup: () => publishedState(release.version),
+    lookup: () => publishedState(manifest.name, release.version),
     publish: latest => {
       const tag = distTag(release, latest);
       console.log(`Publishing ${packageVersion} with npm dist-tag ${tag}.`);
@@ -109,10 +91,7 @@ if (operation === 'validate') {
   output({ integrity });
 } else if (operation === 'check' && archive) {
   // `archive` holds the expected integrity here: check TAG INTEGRITY.
-  const state = await assertNotDiverged({
-    packageVersion: `${manifest.name}@${release.version}`, integrity: archive,
-    lookup: async () => (await publishedState(release.version)).integrity,
-  });
+  const state = await checkTarball(manifest, archive);
   console.log(`${manifest.name}@${release.version} is ${state} on npm.`);
 } else if (operation === 'publish' && archive && expectedIntegrity) {
   if (!process.env.GITHUB_REPOSITORY) throw new Error('Publishing requires the GitHub repository context');

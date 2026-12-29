@@ -8,6 +8,7 @@ import { basename, join, resolve } from 'node:path';
 import {
   archiveName, checksumsName, expectedAssetNames, formatChecksums, makeLatest, planRelease, sameAssets,
 } from './github-release-decisions.mjs';
+import { checkTarball, tarballIntegrity } from './npm-registry.mjs';
 import { parseRelease } from './npm-release-decisions.mjs';
 
 const root = new URL('../', import.meta.url);
@@ -124,6 +125,11 @@ async function publish(tag, version, directory) {
   if (plan.action !== 'none') throw new Error(`GitHub Release ${tag} must hold the tested assets before publishing`);
 
   if (plan.draft) {
+    // A retry can reuse a successful npm job even after the version has been withdrawn.
+    const integrity = await tarballIntegrity(join(directory, tarball));
+    if (await checkTarball(manifest, integrity) === 'unpublished') {
+      throw new Error(`${manifest.name}@${manifest.version} is not published on npm`);
+    }
     const latest = makeLatest(version, latestReleaseTag());
     console.log(`Publishing ${tag} with --latest=${latest}.`);
     gh(['release', 'edit', tag, '--tag', tag, '--verify-tag', '--draft=false', `--prerelease=${prerelease}`, `--latest=${latest}`], { stdio: 'inherit' });

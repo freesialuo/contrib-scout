@@ -35,11 +35,17 @@ export function distTag({ version, prerelease }, latest) {
   return 'latest';
 }
 
-// Before staging GitHub assets: an npm version that already holds other bytes can never match them.
+function differentTarball(packageVersion) {
+  return new Error(
+    `${packageVersion} already exists with a different tarball. ` +
+    'Follow manual recovery in docs/releasing.md with the original SHA256SUMS or its digest, or release a new patch version.',
+  );
+}
+
 export async function assertNotDiverged({ packageVersion, integrity, lookup }) {
   const existing = await lookup();
   if (existing !== null && existing !== integrity) {
-    throw new Error(`${packageVersion} already exists with a different tarball; re-run only the failed jobs of the original release run`);
+    throw differentTarball(packageVersion);
   }
   return existing === null ? 'unpublished' : 'already-published';
 }
@@ -58,6 +64,6 @@ export async function publishOnce({ packageVersion, integrity, lookup, publish }
     }
   }
 
-  if (existing !== integrity) throw new Error(`${packageVersion} already exists with a different tarball`);
+  if (existing !== integrity) throw differentTarball(packageVersion);
   return 'already-published';
 }
