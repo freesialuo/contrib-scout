@@ -315,6 +315,97 @@ fn recorded(dir: &Path, file: &str) -> String {
 }
 
 #[test]
+fn annotate_preserves_numbers_outside_the_issue_identity() {
+    let dir = temp_dir("annotate-numbers");
+    let input = dir.join("issues.json");
+    std::fs::write(
+        &input,
+        r#"[{"number":1,"external_id":18446744073709551617,"extra":[0.1234567890123456789]}]"#,
+    )
+    .unwrap();
+    let output = command(&dir.join("state.db"))
+        .args(["annotate", "issues", "--repo", "o/r"])
+        .stdin(std::fs::File::open(input).unwrap())
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("18446744073709551617"), "{text}");
+    assert!(text.contains("0.1234567890123456789"), "{text}");
+}
+
+#[test]
+fn annotate_is_an_offline_search_over_the_given_issues() {
+    let dir = temp_dir("annotate");
+    let db = dir.join("state.db");
+    mark_repo_and_last_issue(&db);
+    let before = run(&db, &["marks"]);
+    let input = dir.join("out.json");
+    // Only search gets a working gh.
+    let annotate = |text: &str, args: &[&str]| {
+        std::fs::write(&input, text).unwrap();
+        let output = command(&db)
+            .args(["annotate", "issues"])
+            .args(args)
+            .stdin(std::fs::File::open(&input).unwrap())
+            .output()
+            .unwrap();
+        assert!(output.stderr.is_empty(), "{output:?}");
+        answer(&output)
+    };
+    assert_eq!(annotate("[]", &[]), (Some(0), json!([])));
+    let issue = json!({"number": i64::MAX, "repository": {"nameWithOwner": "O/R"}, "title": "one"});
+    let other = json!({"number": 2, "repository": {"nameWithOwner": "x/y"},
+        "mark": {"status": "skip"}, "repo_mark": "old", "extra": [1, 2]});
+    let rows = json!([issue, other, issue]);
+    let (code, results) = annotate(&rows.to_string(), &[]);
+    assert_eq!(code, Some(0), "{results}");
+    let search = command(&db)
+        .env("CONTRIB_SCOUT_GH", stand_in_gh(&dir))
+        .args(["search", "issues", "q"])
+        .output()
+        .unwrap();
+    assert_eq!(answer(&search), (Some(0), results.clone()));
+    assert_eq!(results[0]["mark"]["target"], LAST_ISSUE);
+    assert_eq!(results[0]["repo_mark"]["target"], "o/r");
+    assert_eq!(results[0], results[2]);
+    assert_eq!(
+        results[1],
+        json!({"number": 2, "repository": {"nameWithOwner": "x/y"},
+        "mark": null, "repo_mark": null, "extra": [1, 2]})
+    );
+
+    let (code, rows) = annotate(
+        r#"[{"number":1,"url":"https://github.com/O/R/issues/1"}]"#,
+        &["--repo", "o/r"],
+    );
+    assert_eq!(code, Some(0), "{rows}");
+    assert_eq!(rows[0]["repo_mark"]["target"], "o/r");
+    assert!(rows[0].get("repository").is_none());
+    for input in ["", "{}", "[1", r#"[{"number":1}]"#] {
+        let (code, error) = annotate(input, &[]);
+        assert_eq!(code, Some(1), "{error}");
+        assert!(error["error"].is_string());
+    }
+    for bad in [
+        r#"{"number":0}"#,
+        r#"{"number":1e400}"#,
+        r#"{"number":2,"number":1}"#,
+        r#"{"number":1,"repository":{"nameWithOwner":"x/y","nameWithOwner":"o/r"}}"#,
+        r#"{"number":1,"url":"https://github.com/o/r/issues/2","url":"https://github.com/o/r/issues/1"}"#,
+    ] {
+        let input = format!(r#"[{{"number":1}},{bad}]"#);
+        let (code, error) = annotate(&input, &["--repo", "o/r"]);
+        assert_eq!(code, Some(1), "{input}: {error}");
+        assert!(
+            error["error"].as_str().unwrap().contains("row 2"),
+            "{input}: {error}"
+        );
+    }
+    assert_eq!(run(&db, &["marks"]), before);
+}
+
+#[test]
 fn search_checks_issue_numbers_before_looking_up_marks() {
     let dir = temp_dir("search-range");
     let db = dir.join("state.db");

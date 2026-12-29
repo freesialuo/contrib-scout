@@ -22,6 +22,7 @@ contrib-scout 是一台机器上所有 agent 共用的标记板。找开源贡�
 | 命令 | 作用 |
 | --- | --- |
 | `search repos`、`search issues` | 把参数原样交给 `gh search`，给每条结果附上标记 |
+| `annotate issues` | 给标准输入里已有的 issue 列表附上标记，不调用 `gh` |
 | `mark`、`unmark` | 写标记、删标记 |
 | `marks`、`tags` | 列出标记和用过的标签 |
 
