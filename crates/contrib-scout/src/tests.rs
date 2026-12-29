@@ -471,6 +471,12 @@ fn annotate_checks_the_issue_url_path_independently_of_its_fragment() {
     input[1]["url"] = json!("https://github.com/o/r#12");
     let error = annotate_issues(&store, &input.to_string(), Some(&repo)).unwrap_err();
     assert_eq!(format!("{error:#}"), "row 2: url does not match o/r#12");
+
+    for suffix in ["?source=https://github.com/", "#https://github.com/"] {
+        input[1]["url"] = json!(format!("o/r/issues/12{suffix}"));
+        let error = annotate_issues(&store, &input.to_string(), Some(&repo)).unwrap_err();
+        assert_eq!(format!("{error:#}"), "row 2: expected a github.com URL");
+    }
 }
 
 #[test]

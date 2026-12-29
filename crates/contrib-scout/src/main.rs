@@ -690,7 +690,7 @@ fn lookup_marks(
 }
 
 fn github_url(text: &str) -> bool {
-    let text = text.trim();
+    let text = text.trim().split(['?', '#']).next().unwrap();
     let path = text.split_once("://").map_or(text, |(_, path)| path);
     path.split_once('/').is_some_and(|(host, _)| {
         host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("www.github.com")
