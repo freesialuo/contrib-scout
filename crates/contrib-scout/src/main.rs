@@ -738,6 +738,37 @@ fn fields(input: &RawValue) -> Result<Fields> {
     Ok(serde_json::Deserializer::from_str(input.get()).deserialize_map(Object)?)
 }
 
+/// A row can carry gh and REST names together. All supplied names describe the same mark key.
+fn check_repository_names(repository: &Fields, repo: &Repo) -> Result<()> {
+    let full_name = repo.key();
+    for (field, expected) in [
+        ("name", &repo.name),
+        ("owner", &repo.owner),
+        ("fullName", &full_name),
+        ("full_name", &full_name),
+    ] {
+        let Some(value) = repository.get(field) else {
+            continue;
+        };
+        let name: String = if field == "owner" && value.get().starts_with('{') {
+            #[derive(serde::Deserialize)]
+            struct Owner {
+                login: String,
+            }
+            serde_json::from_str::<Owner>(value.get())
+                .context("expected repository.owner.login")?
+                .login
+        } else {
+            serde_json::from_str(value.get())
+                .with_context(|| format!("expected a name in repository.{field}"))?
+        };
+        if !name.eq_ignore_ascii_case(expected) {
+            bail!("repository.{field} does not match {repo}");
+        }
+    }
+    Ok(())
+}
+
 fn issue_identity(row: &Fields, repo: Option<&Repo>) -> Result<(Repo, IssueNumber)> {
     let number = row
         .get("number")
@@ -757,6 +788,7 @@ fn issue_identity(row: &Fields, repo: Option<&Repo>) -> Result<(Repo, IssueNumbe
             if repo.is_some_and(|r| *r != named) {
                 bail!("repository.nameWithOwner {name:?} conflicts with --repo");
             }
+            check_repository_names(&repository, &named)?;
             named
         }
         None => {
@@ -769,9 +801,11 @@ fn issue_identity(row: &Fields, repo: Option<&Repo>) -> Result<(Repo, IssueNumbe
                 .clone()
         }
     };
-    if let Some(url) = repository.get("url") {
-        if checked_url(url)?.parse::<Repo>()? != repo {
-            bail!("repository.url does not match {repo}");
+    for field in ["url", "html_url"] {
+        if let Some(url) = repository.get(field) {
+            if checked_url(url)?.parse::<Repo>()? != repo {
+                bail!("repository.{field} does not match {repo}");
+            }
         }
     }
     if let Some(url) = row.get("url") {
