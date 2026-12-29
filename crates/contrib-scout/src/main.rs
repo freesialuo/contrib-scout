@@ -45,8 +45,10 @@ enum Command {
     Annotate(Annotation),
     /// `gh search repos` or `gh search issues`, with the marks on each result.
     ///
-    /// Everything after `repos` or `issues` goes to `gh search` unchanged, so
-    /// all its flags and query words work: see `gh search issues --help`.
+    /// Use the flags and query words of `gh search`: see `gh search issues --help`.
+    /// Before --, this command handles --help, -h, --json, --web, -w and the
+    /// two filters below. Use --flag=value for values like these when passing
+    /// a new gh flag. Both --label=--help and --label --help work.
     /// The answer is the JSON array `gh` prints. A repository gets `mark`; an
     /// issue gets `mark` and `repo_mark`; they are null when there is none.
     ///
@@ -309,16 +311,75 @@ fn default_db() -> Result<PathBuf> {
     Ok(dirs.data_dir().join("state.db"))
 }
 
-/// The arguments of a search that are flags: those before a `--`.
-fn flags(args: &[String]) -> &[String] {
-    let end = args.iter().position(|arg| arg == "--");
-    &args[..end.unwrap_or(args.len())]
+/// gh search issues and repos flags that take the next word as a value.
+/// Unknown flags still go to gh. For those, use --flag=value when the
+/// value would otherwise be a flag of ours.
+const VALUE_FLAGS: &[&str] = &[
+    "-L",
+    "-R",
+    "-q",
+    "-t",
+    "--app",
+    "--assignee",
+    "--author",
+    "--closed",
+    "--commenter",
+    "--comments",
+    "--created",
+    "--followers",
+    "--forks",
+    "--good-first-issues",
+    "--help-wanted-issues",
+    "--include-forks",
+    "--interactions",
+    "--involves",
+    "--jq",
+    "--json",
+    "--label",
+    "--language",
+    "--license",
+    "--limit",
+    "--match",
+    "--mentions",
+    "--milestone",
+    "--number-topics",
+    "--order",
+    "--owner",
+    "--project",
+    "--reactions",
+    "--repo",
+    "--search-type",
+    "--size",
+    "--sort",
+    "--stars",
+    "--state",
+    "--team-mentions",
+    "--template",
+    "--topic",
+    "--updated",
+    "--visibility",
+];
+
+/// Keep each flag with its value and `--` with all the words after it.
+/// Only the first argument of each group can be a flag of ours.
+fn search_groups(mut args: &[String]) -> impl Iterator<Item = (&str, &[String])> {
+    std::iter::from_fn(move || {
+        let arg = args.first()?.as_str();
+        let len = match arg {
+            "--" => args.len(),
+            _ if args.len() > 1 && VALUE_FLAGS.contains(&arg) => 2,
+            _ => 1,
+        };
+        let (group, rest) = args.split_at(len);
+        args = rest;
+        Some((arg, group))
+    })
 }
 
 /// Runs the command and returns what to print.
 fn run(cli: Cli) -> Result<String> {
     if let Command::Search { args, .. } = &cli.command {
-        if flags(args).iter().any(|arg| arg == "--help" || arg == "-h") {
+        if search_groups(args).any(|(arg, _)| matches!(arg, "--help" | "-h")) {
             let mut command = Cli::command();
             let search = command.find_subcommand_mut("search");
             return Ok(search.expect("search").render_long_help().to_string());
@@ -408,7 +469,7 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
             let (results, hidden) = search(&store, kind, &args, |args| gh::run(&program, args))?;
             if hidden > 0 {
                 // With both flags, the one that leaves out more.
-                let filter = if flags(&args).iter().any(|arg| arg == "--only-unmarked") {
+                let filter = if search_groups(&args).any(|(arg, _)| arg == "--only-unmarked") {
                     "--only-unmarked"
                 } else {
                     "--hide-marked"
@@ -502,10 +563,18 @@ fn unique(mut targets: Vec<Target>) -> Vec<Target> {
     targets
 }
 
-/// The flags of `search` that `gh` does not have.
-const FILTERS: [&str; 2] = ["--hide-marked", "--only-unmarked"];
+/// The true spellings accepted by gh's boolean flags (Go's strconv.ParseBool).
+fn opens_browser(arg: &str) -> bool {
+    // A short boolean flag may start a group, as in -wL5.
+    arg == "--web"
+        || (arg.starts_with("-w") && !arg.starts_with("-w="))
+        || matches!(
+            arg.split_once('='),
+            Some(("--web" | "-w", "1" | "t" | "T" | "true" | "True" | "TRUE"))
+        )
+}
 
-/// `gh search` with the agent's arguments as given, except that `FILTERS`
+/// `gh search` with the agent's arguments as given, except that the two filters
 /// are ours and the fields that name a result are added. Returns the results
 /// `gh` printed, in its order, each with its marks, and how many the filter
 /// left out.
@@ -515,33 +584,38 @@ fn search(
     args: &[String],
     gh: impl FnOnce(&[String]) -> Result<Vec<u8>>,
 ) -> Result<(Vec<Value>, usize)> {
-    let flags = flags(args);
-    let words = &args[flags.len()..];
-    // What cannot work says what to do instead, before gh is asked.
-    if flags.iter().any(|arg| arg == "--web" || arg == "-w") {
-        bail!(
-            "contrib-scout cannot open a browser: run `gh search {} ... --web` instead",
-            kind.as_str()
-        );
-    }
-    let ours = |arg: &&String| FILTERS.contains(&arg.as_str());
-    if let Some(filter) = words.iter().find(ours) {
-        bail!("{filter} goes before `--`: behind it, gh would search for it as a word");
-    }
-    let fields = if flags
-        .iter()
-        .any(|arg| arg == "--json" || arg.starts_with("--json="))
-    {
-        kind.naming_fields()
-    } else {
-        kind.default_fields()
-    };
-    let mut sent: Vec<String> = ["search", kind.as_str(), "--json", fields]
+    let mut sent = ["search", kind.as_str(), "--json", kind.default_fields()]
         .map(String::from)
         .to_vec();
-    sent.extend(flags.iter().filter(|arg| !ours(arg)).cloned());
-    sent.extend_from_slice(words);
-    if sent.len() == 4 {
+    let mut hide = false;
+    let mut only_unmarked = false;
+    for (arg, group) in search_groups(args) {
+        match arg {
+            "--" => {
+                if let Some(filter) = group
+                    .iter()
+                    .find(|word| matches!(word.as_str(), "--hide-marked" | "--only-unmarked"))
+                {
+                    bail!("{filter} goes before `--`: behind it, gh would search for it as a word");
+                }
+            }
+            "--hide-marked" | "--only-unmarked" => {
+                hide = true;
+                only_unmarked |= arg == "--only-unmarked";
+                continue;
+            }
+            _ if opens_browser(arg) => bail!(
+                "contrib-scout cannot open a browser: run `gh search {} ... --web` instead",
+                kind.as_str()
+            ),
+            _ if arg == "--json" || arg.starts_with("--json=") => {
+                sent[3] = kind.naming_fields().to_owned();
+            }
+            _ => {}
+        }
+        sent.extend_from_slice(group);
+    }
+    if sent.len() == 4 || sent[4..] == ["--"] {
         // gh refuses a search for nothing, but would take our --json for a flag.
         bail!("specify search keywords or flags");
     }
@@ -553,8 +627,6 @@ fn search(
     let Ok(Value::Array(results)) = serde_json::from_slice(&printed) else {
         return Err(not_results());
     };
-    let hide = flags.iter().any(|arg| ours(&arg));
-    let only_unmarked = flags.iter().any(|arg| arg == "--only-unmarked");
     let skipped = |mark: &Option<Mark>| mark.as_ref().is_some_and(|m| m.status == Status::Skip);
     let mut shown = Vec::new();
     let mut hidden = 0;
