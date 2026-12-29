@@ -626,6 +626,72 @@ fn mark_file_writes_entries_whose_expected_marks_are_still_there() {
 }
 
 #[test]
+fn mark_file_can_keep_replace_and_start_marks_together() {
+    let path = db_path("file-keep");
+    let file = path.with_file_name("marks.json");
+    let args = ["mark", "--file", file.to_str().unwrap()];
+    let initial = json!([
+        {"target":"o/r#1","status":"shortlist","note":"看 \"tests\"","tags":["offline","rust"]},
+        {"target":"o/r#2","status":"wip","note":"review","tags":["docs"]},
+        {"target":"o/r#3","status":"shortlist","note":"old","tags":["old"]}
+    ]);
+    std::fs::write(&file, initial.to_string()).unwrap();
+    call(&path, &args).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE marks SET agent = 'scout', marked_at = 1000", [])
+        .unwrap();
+    let before = call(&path, &["marks"]).unwrap();
+    let entries = json!([
+        {"target":"o/r#1","status":"info","keep_details":true,"if_unchanged":before["marks"][0],"if_unmarked":false},
+        {"target":"o/r#2","status":"shortlist","keep_details":true},
+        {"target":"o/r#3","status":"skip","keep_details":false,"note":"taken","if_unmarked":false},
+        {"target":"o/r#4","status":"wip","keep_details":true,"if_unmarked":true},
+        {"target":"o/r#5","status":"shortlist","keep_details":true,"if_unmarked":true}
+    ]);
+    std::fs::write(&file, entries.to_string()).unwrap();
+    let out = call(&path, &args).unwrap();
+    assert_eq!(out["replaced"], before["marks"]);
+    let after = call(&path, &["marks"]).unwrap();
+    let time = &after["marks"][0]["marked_at"];
+    assert_ne!(time, &before["marks"][0]["marked_at"]);
+    assert_eq!(
+        after["marks"],
+        json!([
+            {"target":"o/r#1","status":"info","note":"看 \"tests\"","tags":["offline","rust"],"agent":"a","marked_at":time},
+            {"target":"o/r#2","status":"shortlist","note":"review","tags":["docs"],"agent":"a","marked_at":time},
+            {"target":"o/r#3","status":"skip","note":"taken","tags":[],"agent":"a","marked_at":time},
+            {"target":"o/r#4","status":"wip","note":"","tags":[],"agent":"a","marked_at":time},
+            {"target":"o/r#5","status":"shortlist","note":"","tags":[],"agent":"a","marked_at":time}
+        ])
+    );
+}
+
+#[test]
+fn mark_file_rolls_back_when_kept_details_need_a_note() {
+    let path = db_path("file-keep-note");
+    let file = path.with_file_name("marks.json");
+    call(&path, &["mark", "o/r#1", "--status", "wip"]).unwrap();
+    let before = call(&path, &["marks"]).unwrap();
+    for target in ["o/r#1", "o/r#2"] {
+        for status in ["skip", "info"] {
+            let entries = json!([
+                {"target":"o/r","status":"shortlist","if_unmarked":true},
+                {"target":target,"status":status,"keep_details":true}
+            ]);
+            std::fs::write(&file, entries.to_string()).unwrap();
+            let error = call(&path, &["mark", "--file", file.to_str().unwrap()]).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                message.contains(&format!("entry 2 ({target})")) && message.contains("note"),
+                "{message}"
+            );
+            assert_eq!(call(&path, &["marks"]).unwrap(), before);
+        }
+    }
+}
+
+#[test]
 fn mark_file_names_the_bad_entry_and_leaves_the_board_alone() {
     let path = db_path("bad-entry");
     let file = path.with_file_name("marks.json");
@@ -633,6 +699,9 @@ fn mark_file_names_the_bad_entry_and_leaves_the_board_alone() {
     let before = call(&path, &["marks"]).unwrap();
     let args = ["mark", "--file", file.to_str().unwrap()];
     let expecting = |mark: Value| json!({"target":"o/r","status":"wip","if_unchanged":mark});
+    let mut contradictory = expecting(before["marks"][0].clone());
+    contradictory["if_unchanged"]["target"] = json!("o/r");
+    contradictory["if_unmarked"] = json!(true);
     for (bad, reason) in [
         (json!({"target":"o/r","status":"info"}), "note"),
         (json!({"target":"o/r","status":"skip","note":"  "}), "note"),
@@ -651,6 +720,36 @@ fn mark_file_names_the_bad_entry_and_leaves_the_board_alone() {
             "bad tag",
         ),
         (json!({"target":"o/r","status":"wip","tags":[42]}), "string"),
+        (json!({"target":"o/r","status":"wip","note":null}), "string"),
+        (
+            json!({"target":"o/r","status":"wip","tags":null}),
+            "sequence",
+        ),
+        (
+            json!({"target":"o/r","status":"wip","keep_details":true,"note":""}),
+            "keep_details",
+        ),
+        (
+            json!({"target":"o/r","status":"wip","keep_details":true,"tags":[]}),
+            "keep_details",
+        ),
+        (
+            json!({"target":"o/r","status":"wip","keep_details":null}),
+            "bool",
+        ),
+        (
+            json!({"target":"o/r","status":"wip","keep_details":"true"}),
+            "bool",
+        ),
+        (
+            json!({"target":"o/r","status":"wip","if_unmarked":null}),
+            "bool",
+        ),
+        (
+            json!({"target":"o/r","status":"wip","if_unmarked":1}),
+            "bool",
+        ),
+        (contradictory, "if_unmarked"),
         (json!({"target":"o/r"}), "status"),
         (json!({"status":"wip"}), "target"),
         (json!({"target":"o/r","status":"wip","tag":["x"]}), "tag"),
@@ -726,21 +825,29 @@ fn mark_file_rolls_back_a_database_error_after_a_replacement() {
 }
 
 #[test]
-fn mark_file_is_an_alternative_to_positional_marks() {
+fn mark_batches_are_an_alternative_to_positional_marks() {
+    let args = ["cs", "mark", "--file", "marks.json", "--stdin"];
+    assert_eq!(
+        parse(&args).err().unwrap().kind(),
+        ErrorKind::ArgumentConflict
+    );
     for extra in [
         &["o/r"][..],
         &["--if-unchanged", "{}"],
+        &["--if-unchanged", "-"],
         &["--if-unmarked"],
+        &["--keep-details"],
         &["--status", "wip"],
         &["--note", ""],
         &["--tag", "x"],
     ] {
-        let mut args = vec!["cs", "mark", "--file", "marks.json"];
-        args.extend(extra);
-        assert_eq!(
-            parse(&args).err().unwrap().kind(),
-            ErrorKind::ArgumentConflict
-        );
+        for source in [&["--file", "marks.json"][..], &["--stdin"]] {
+            let args = [&["cs", "mark"], source, extra].concat();
+            assert_eq!(
+                parse(&args).err().unwrap().kind(),
+                ErrorKind::ArgumentConflict
+            );
+        }
     }
     for args in [
         &["cs", "mark"][..],
@@ -856,7 +963,7 @@ fn keep_details_checks_the_result_before_committing() {
 }
 
 #[test]
-fn keep_details_conflicts_with_explicit_details_and_file() {
+fn keep_details_conflicts_with_explicit_details() {
     for extra in [&["--note", ""][..], &["--note", "more"], &["--tag", "tag"]] {
         let mut args = vec!["cs", "mark", "o/r", "--status", "wip", "--keep-details"];
         args.extend(extra);
@@ -865,11 +972,6 @@ fn keep_details_conflicts_with_explicit_details_and_file() {
             ErrorKind::ArgumentConflict
         );
     }
-    let args = ["cs", "mark", "--file", "marks.json", "--keep-details"];
-    assert_eq!(
-        parse(&args).err().unwrap().kind(),
-        ErrorKind::ArgumentConflict
-    );
 }
 
 #[test]

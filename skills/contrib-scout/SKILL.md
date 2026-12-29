@@ -105,7 +105,12 @@ $read.marks[0] | ConvertTo-Json -Compress | Set-Content -PassThru -Encoding utf8
 Get-Content -Encoding utf8 ~/agent-7.json | contrib-scout --agent agent-7 mark O/R#12 --status wip --keep-details --if-unchanged -
 ```
 
-Put a new note that holds quotes in a UTF-8 file for `mark --file`, with the saved mark as `if_unchanged` in its entry. If you build it with `ConvertTo-Json`, use `-Depth 4 -InputObject @(...)`. Why it looks like this: [README](https://github.com/freesialuo/contrib-scout#check-a-mark-before-replacing-it).
+To send reviewed entries directly, put the saved mark in `if_unchanged`, or use `if_unmarked = $true` for a new target. Use `keep_details = $true` without `note` or `tags` to keep that target's details. With a writer configured, pipe `$entries` as below. `-InputObject` keeps even one entry in an array and `-Depth 4` preserves the saved mark's tags. See the [batch example](https://github.com/freesialuo/contrib-scout#different-marks-in-one-command).
+
+```powershell
+$OutputEncoding = [Text.UTF8Encoding]::new($false)
+ConvertTo-Json -Depth 4 -InputObject @($entries) | contrib-scout mark --stdin
+```
 
 ## Before a pull request
 
