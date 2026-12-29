@@ -42,42 +42,36 @@ fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
         .then(|| &text[prefix.len()..])
 }
 
-/// Strips `https://github.com/` (any case, with or without the scheme or
-/// `www.`), and from such a URL its `?query` and `#fragment`; then a
-/// trailing `/`.
+/// Strip URL syntax once. In a bare key, even `github.com` can be an
+/// owner, and `.git` is part of the repository name.
 fn strip_url(input: &str) -> &str {
     let input = input.trim();
-    let input = strip_prefix_ci(input, "https://")
+    let host = strip_prefix_ci(input, "https://")
         .or_else(|| strip_prefix_ci(input, "http://"))
         .unwrap_or(input);
-    let input = strip_prefix_ci(input, "www.").unwrap_or(input);
-    let input = match strip_prefix_ci(input, "github.com/") {
-        // In a URL, `#` starts a fragment (`#issuecomment-1`, `#readme`),
-        // except the `owner/repo#12` shorthand behind the host.
-        Some(path) => {
-            let (base, rest) = path.split_at(path.find(['?', '#']).unwrap_or(path.len()));
-            let issue = rest
-                .strip_prefix('#')
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                && base.trim_end_matches('/').matches('/').count() == 1;
-            if issue {
-                path
-            } else {
-                base
-            }
-        }
-        None => input,
+    let host = strip_prefix_ci(host, "www.").unwrap_or(host);
+    let Some(path) = strip_prefix_ci(host, "github.com/") else {
+        return input.trim_end_matches('/');
     };
-    input.trim_end_matches('/')
+    let (base, rest) = path.split_at(path.find(['?', '#']).unwrap_or(path.len()));
+    let base = base.trim_end_matches('/');
+    // A numeric fragment on a repository is the owner/repo#12 shorthand.
+    let issue = rest
+        .strip_prefix('#')
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    match base.matches('/').count() {
+        0 => input.trim_end_matches('/'),
+        1 if issue => path,
+        1 => base.strip_suffix(".git").unwrap_or(base),
+        _ => base,
+    }
 }
 
 impl FromStr for Repo {
     type Err = anyhow::Error;
 
     fn from_str(input: &str) -> Result<Self> {
-        let path = strip_url(input);
-        let path = path.strip_suffix(".git").unwrap_or(path);
-        Self::from_path(path, input)
+        Self::from_path(strip_url(input), input)
     }
 }
 
@@ -149,14 +143,17 @@ impl FromStr for Target {
     fn from_str(input: &str) -> Result<Self> {
         let path = strip_url(input);
         if let Some((repo, number)) = path.split_once('#') {
-            return Ok(Self::Issue(repo.parse()?, parse_number(number, input)?));
+            return Ok(Self::Issue(
+                Repo::from_path(repo.trim_end_matches('/'), input)?,
+                parse_number(number, input)?,
+            ));
         }
         let parts: Vec<&str> = path.split('/').collect();
         if parts.len() == 4 && matches!(parts[2], "issues" | "pull") {
-            let repo = format!("{}/{}", parts[0], parts[1]).parse()?;
+            let repo = Repo::from_path(&format!("{}/{}", parts[0], parts[1]), input)?;
             return Ok(Self::Issue(repo, parse_number(parts[3], input)?));
         }
-        Ok(Self::Repo(path.parse()?))
+        Ok(Self::Repo(Repo::from_path(path, input)?))
     }
 }
 
@@ -258,6 +255,32 @@ mod tests {
         }
         let repo: Repo = "https://github.com/O/R#readme".parse().unwrap();
         assert_eq!(repo.key(), "o/r");
+    }
+
+    #[test]
+    fn bare_keys_round_trip_even_when_they_look_like_urls() {
+        for repo in [
+            "o/r.git",
+            "o/r.git.git",
+            "www.o/r",
+            "github.com/r",
+            "www.github.com/r",
+        ] {
+            assert_eq!(repo.parse::<Repo>().unwrap().key(), repo);
+            for key in [repo.to_owned(), format!("{repo}#1")] {
+                let target: Target = key.to_uppercase().parse().unwrap();
+                assert_eq!(target.to_string(), key);
+                assert_eq!(key.parse::<Target>().unwrap(), target);
+            }
+        }
+        for (url, key) in [
+            ("github.com/o/r.git", "o/r"),
+            ("https://github.com/www.o/r.git.git", "www.o/r.git"),
+            ("https://github.com/o/r.git/issues/1", "o/r.git#1"),
+            ("https://github.com/github.com/r/pull/2", "github.com/r#2"),
+        ] {
+            assert_eq!(url.parse::<Target>().unwrap().to_string(), key);
+        }
     }
 
     #[test]
