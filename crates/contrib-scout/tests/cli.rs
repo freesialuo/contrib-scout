@@ -1152,9 +1152,47 @@ fn unmark_file_checks_the_second_mark_under_the_write_lock() {
 }
 
 #[test]
+fn positional_unmark_accepts_the_exact_keys_returned_by_mark() {
+    let db = temp_dir("positional-keys").join("board.db");
+    let (code, written) = run(
+        &db,
+        &[
+            "--agent",
+            "a",
+            "mark",
+            "o/r",
+            "o/r#1",
+            "o/r.GIT",
+            "o/r.GIT#1",
+            "--status",
+            "wip",
+        ],
+    );
+    assert_eq!(code, Some(0), "{written}");
+    let keys = &written["marked"];
+    assert_eq!(keys, &json!(["o/r", "o/r#1", "o/r.git", "o/r.git#1"]));
+    for i in [2, 3] {
+        let (code, out) = run(&db, &["unmark", keys[i].as_str().unwrap()]);
+        assert_eq!(code, Some(0), "{out}");
+        assert_eq!(out["removed"][0]["target"], keys[i]);
+    }
+    let remaining = run(&db, &["marks"]).1;
+    assert_eq!(remaining["total"], 2);
+    assert_eq!(remaining["marks"][0]["target"], "o/r");
+    assert_eq!(remaining["marks"][1]["target"], "o/r#1");
+}
+
+#[test]
 fn unmark_file_uses_stored_keys_even_when_they_look_like_clone_paths() {
     let (db, keep) = shortlist("saved-keys", "o/r#1");
-    let targets = ["o/r.GIT#1", "o/r.git.git#2", "o/r.GIT", "www.www.www.o/r"];
+    let targets = [
+        "o/r.GIT#1",
+        "o/r.git.git#2",
+        "o/r.GIT",
+        "www.www.www.o/r",
+        "o/r.git#2",
+        "www.o/r",
+    ];
     let (code, written) = run(
         &db,
         &[
@@ -1167,7 +1205,14 @@ fn unmark_file_uses_stored_keys_even_when_they_look_like_clone_paths() {
     assert_eq!(code, Some(0), "{written}");
     assert_eq!(
         written["marked"],
-        json!(["o/r.git#1", "o/r.git#2", "o/r.git", "www.o/r"])
+        json!([
+            "o/r.git#1",
+            "o/r.git.git#2",
+            "o/r.git",
+            "www.www.www.o/r",
+            "o/r.git#2",
+            "www.o/r"
+        ])
     );
     let saved = &run(&db, &[&["marks"][..], &targets].concat()).1["marks"];
     assert_eq!(saved.as_array().unwrap().len(), targets.len());
