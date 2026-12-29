@@ -149,7 +149,7 @@ To see what would change, run `contrib-scout mark --file marks.json --dry-run` o
 
 With a plain path like `--db state.db`, the preview treats a missing file as an empty board without creating it. With a SQLite URI like `--db 'file:state.db?mode=rwc'`, the preview opens the board read-only and reports an error if the file is missing. For boards in write-ahead logging (WAL) mode, SQLite may create `-wal` and `-shm` files even when reading.
 
-Add `--with-written` to any `mark` write to get the complete marks it committed, including `marked_at`, in `written`. There is one per target in `marked` order, even for batches over 100. Use an element as `if_unchanged` in a later batch or as shown below. You cannot combine `--with-written` with `--dry-run`.
+Add `--with-written` to any `mark` write to get the complete marks it committed, including `marked_at`, in `written`. There is one per target in `marked` order, even for batches over 100. Use an element as `if_unchanged` in a later batch or as shown below, or save the whole array for `unmark --file`. You cannot combine `--with-written` with `--dry-run`.
 
 ### Check a mark before replacing it
 
@@ -157,10 +157,10 @@ For one target, pass the complete JSON mark you read from `marks` or `search` to
 
 ```sh
 before=$(contrib-scout marks owner/repo#12 | jq -ec '.marks[0]')
-# After reviewing the issue, update mine only if both mark and jq succeed
+# After reviewing the issue, update mine only if both mark and jq succeed. Otherwise print the answer
 result=$(contrib-scout mark owner/repo#12 --status wip --keep-details --if-unchanged "$before" --with-written) &&
   written=$(printf '%s\n' "$result" | jq -ec '.written[0]') &&
-  mine=$written
+  mine=$written || { printf '%s\n' "$result"; false; }
 ```
 
 Use `--if-unchanged -` to read the object from standard input. The check works with `--keep-details` or new details. With `--file` or `--stdin`, put the check in the entry instead.

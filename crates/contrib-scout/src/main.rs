@@ -116,7 +116,7 @@ enum Command {
         #[arg(required = true)]
         targets: Vec<Target>,
         /// Remove the mark on one target only if it still matches this complete
-        /// JSON object from marks or search. Use - to read the object from stdin.
+        /// JSON object from marks, search or written. Use - to read it from stdin.
         #[arg(long, value_name = "MARK")]
         if_unchanged: Option<String>,
     },
