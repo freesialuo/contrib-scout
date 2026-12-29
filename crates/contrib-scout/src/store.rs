@@ -839,7 +839,16 @@ mod tests {
         let path = temp_path("new-file");
         let store = Store::open(&path).unwrap();
         assert_eq!(tables(&store.conn), ["marks"]);
-        assert_eq!(user_version(&store.conn), SCHEMA_VERSION);
+        // v0.7.0 refuses any version above 11 and reads these columns by name.
+        assert_eq!(user_version(&store.conn), 11);
+        store
+            .conn
+            .prepare(
+                "SELECT repo, number, status, note, tags, agent,
+                        strftime('%Y-%m-%dT%H:%M:%SZ', marked_at, 'unixepoch')
+                 FROM marks WHERE repo = ?1 AND number = ?2",
+            )
+            .unwrap();
         let mode: String = store
             .conn
             .pragma_query_value(None, "journal_mode", |row| row.get(0))

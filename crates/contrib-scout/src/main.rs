@@ -82,9 +82,9 @@ enum Command {
     )]
     Mark {
         /// owner/repo or owner/repo#123 (several allowed).
-        #[arg(required_unless_present_any = ["file", "stdin"])]
+        #[arg(required_unless_present_any = ["file", "stdin", "dry_run"])]
         targets: Vec<Target>,
-        #[arg(long, value_enum, required_unless_present_any = ["file", "stdin"])]
+        #[arg(long, value_enum, required_unless_present_any = ["file", "stdin", "dry_run"])]
         status: Option<Status>,
         /// Instead, read a UTF-8 JSON array of marks (target, status, optional
         /// note, tags, keep_details, if_unchanged and if_unmarked).

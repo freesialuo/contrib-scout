@@ -2317,6 +2317,15 @@ fn usage_errors_are_one_json_message() {
     assert!(!unknown.contains("Usage:") && !unknown.contains('\u{1b}'));
     let status = error(&["cs", "mark", "o/r", "--status", "done"]);
     assert!(status.contains("invalid value 'done'"), "{status}");
+    let preview = error(&["cs", "mark", "--dry-run"]);
+    assert!(
+        preview.contains("--file") && preview.contains("--stdin"),
+        "{preview}"
+    );
+    assert!(
+        !preview.contains("--status") && !preview.contains("<TARGETS>"),
+        "{preview}"
+    );
     let target = error(&["cs", "unmark", "nope"]);
     assert!(target.contains("expected owner/repo"), "{target}");
     let kind = error(&["cs", "search", "code", "x"]);
