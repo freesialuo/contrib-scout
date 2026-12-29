@@ -414,6 +414,30 @@ fn annotate_checks_every_identity_even_with_a_repository() {
 }
 
 #[test]
+fn annotate_checks_the_issue_url_path_independently_of_its_fragment() {
+    let path = db_path("annotate-issue-url");
+    call(&path, &["mark", "o/r#12", "--status", "wip"]).unwrap();
+    let store = Store::open(&path).unwrap();
+    let repo = "o/r".parse().unwrap();
+    let mut input = json!([
+        {"number": 12, "url": "https://github.com/O/R/issues/12#issuecomment-123"},
+        {"number": 12, "url": "https://github.com/o/r/pull/12?tab=conversation#top"}
+    ]);
+
+    let rows = annotate_issues(&store, &input.to_string(), Some(&repo)).unwrap();
+    for row in rows {
+        assert_eq!(
+            serde_json::to_value(row).unwrap()["mark"]["target"],
+            "o/r#12"
+        );
+    }
+
+    input[1]["url"] = json!("https://github.com/o/r#12");
+    let error = annotate_issues(&store, &input.to_string(), Some(&repo)).unwrap_err();
+    assert_eq!(format!("{error:#}"), "row 2: url does not match o/r#12");
+}
+
+#[test]
 fn search_uses_one_snapshot_for_repeated_repositories() {
     let path = wal_db("search-snapshot");
     call(&path, &["mark", "o/r", "--status", "info", "--note", "old"]).unwrap();
