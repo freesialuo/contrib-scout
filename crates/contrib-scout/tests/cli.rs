@@ -785,6 +785,113 @@ fn written_marks_guard_the_next_update_and_cleanup() {
 }
 
 #[test]
+fn a_failed_snapshot_guard_leaves_a_missing_board_absent() {
+    let (source, saved) = shortlist("absent-snapshot", "o/r#1");
+    let parent = source.with_file_name("absent");
+    let db = parent.join("board.db");
+    let saved_arg = saved.to_string();
+    let mark = ["--agent", "b", "mark", "o/r#1", "--status", "wip"];
+    for change in [&mark[..], &["unmark", "o/r#1"]] {
+        let args = [change, &["--if-unchanged", &saved_arg]].concat();
+        let (code, error) = run(&db, &args);
+        assert_eq!(code, Some(1), "{error}");
+        assert_eq!(error["code"], "mark_conflict");
+        assert_eq!(error["target"], "o/r#1");
+        assert_eq!(error.get("current"), Some(&Value::Null));
+        assert!(!parent.exists());
+    }
+
+    let guarded = json!({"target":"o/r#1","status":"wip","if_unchanged":saved});
+    let file = source.with_file_name("batch.json");
+    std::fs::write(&file, json!([saved]).to_string()).unwrap();
+    let (code, error) = run(&db, &["unmark", "--file", file.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "{error}");
+    assert_eq!(error["code"], "mark_conflict");
+    assert_eq!(error["entry"], 1);
+    assert!(!parent.exists());
+
+    let batch = |first: Value| {
+        std::fs::write(&file, json!([first, guarded]).to_string()).unwrap();
+        answer(
+            &command(&db)
+                .args(["--agent", "b", "mark", "--stdin"])
+                .stdin(std::fs::File::open(&file).unwrap())
+                .output()
+                .unwrap(),
+        )
+    };
+    let (code, error) = batch(json!({"target":"o/r","status":"wip","if_unmarked":true}));
+    assert_eq!(code, Some(1), "{error}");
+    assert_eq!(error["code"], "mark_conflict");
+    assert_eq!(error["entry"], 2);
+    assert!(!parent.exists());
+
+    // An earlier invalid change still determines the error.
+    let (code, error) = batch(json!({"target":"o/r","status":"info","keep_details":true}));
+    assert_eq!(code, Some(1), "{error}");
+    assert_eq!(error["entry"], 1);
+    assert!(error["error"]
+        .as_str()
+        .unwrap()
+        .contains("--note is required"));
+    assert!(!parent.exists());
+
+    let first = [&mark[..], &["--if-unmarked"]].concat();
+    assert_eq!(run(&db, &first).0, Some(0));
+    assert!(db.is_file());
+}
+
+#[test]
+fn snapshot_guards_do_not_enable_creation_on_sqlite_uris() {
+    let (db, old) = shortlist("guarded-uri", "o/r#1");
+    let mut saved = old;
+    let change = |uri: &str, mark: &Value| {
+        answer(
+            &command(Path::new(uri))
+                .current_dir(db.parent().unwrap())
+                .args([
+                    "--agent",
+                    "b",
+                    "mark",
+                    "o/r#1",
+                    "--status",
+                    "wip",
+                    "--with-written",
+                    "--if-unchanged",
+                    &mark.to_string(),
+                ])
+                .output()
+                .unwrap(),
+        )
+    };
+    for uri in ["file:state.db?mode=rw", "file:st%61te.db?%6dode=rwc"] {
+        let (code, result) = change(uri, &saved);
+        assert_eq!(code, Some(0), "{result}");
+        saved = result["written"][0].clone();
+    }
+    for uri in [
+        "file:state.db?mode=ro",
+        "file:missing.db?mode=rwc",
+        "file:missing.db?mode=rw",
+        "file:missing.db?mode=memory&mode=rwc",
+    ] {
+        let (code, error) = change(uri, &saved);
+        assert_eq!(code, Some(1), "{uri}: {error}");
+        assert!(!db.with_file_name("missing.db").exists());
+    }
+    let (code, error) = change("file:missing.db?mode=memory", &saved);
+    assert_eq!(code, Some(1), "{error}");
+    assert_eq!(error["code"], "mark_conflict");
+    assert!(!db.with_file_name("missing.db").exists());
+
+    // An existing zero-byte file likewise stays uninitialized.
+    let blank = db.with_file_name("blank.db");
+    std::fs::File::create(&blank).unwrap();
+    assert_eq!(change("file:blank.db", &saved).1["code"], "mark_conflict");
+    assert_eq!(std::fs::metadata(blank).unwrap().len(), 0);
+}
+
+#[test]
 fn if_unchanged_compares_details_even_in_the_same_second() {
     let (db, expected) = shortlist("same-second", "o/r#1");
     let read = || run(&db, &["marks", "o/r#1"]).1["marks"][0].clone();

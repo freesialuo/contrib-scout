@@ -213,7 +213,7 @@ $before = $read.marks[0] | ConvertTo-Json -Compress
 $before | contrib-scout mark owner/repo#12 --status wip --keep-details --if-unchanged -
 ```
 
-All these checks run in the write transaction and compare every field, so even a note edited in the same second counts as a change. A match gives the usual answer. Otherwise the command changes nothing and exits 1. The JSON error includes `"code":"mark_conflict"`, the normalized `target` and `current`, the mark at the time of the check or `null` if it was removed. Only a batch has an `entry` number. Without a check, writes and removals remain unconditional.
+All these checks run in the write transaction and compare every field, so even a note edited in the same second counts as a change. A match gives the usual answer. Otherwise the command changes nothing and exits 1. The JSON error includes `"code":"mark_conflict"`, the normalized `target` and `current`, the mark at the time of the check or `null` if it was removed. Only a batch has an `entry` number. Without a check, writes and removals remain unconditional. A saved-mark check on a missing plain database path returns a conflict without creating the file or its parent directories. For a missing SQLite URI, SQLite reports an open error.
 
 ### Remove a group of marks together
 
