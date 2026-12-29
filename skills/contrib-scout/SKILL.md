@@ -70,7 +70,7 @@ gh api repos/O/R/issues/N --jq '.closed_by.login'
 Take up to 50 public merged PRs, newest **update** first. A new comment can bring an old merge to the top. Both recipes use Bash and Python 3.7+. This one prints one link per repository and its mark (`null` if absent).
 
 ```sh
-gh search prs --author '@me' --merged --visibility public --sort updated --limit 50 --json 'repository,url,updatedAt' |
+GH_HOST=github.com gh search prs --author '@me' --merged --visibility public --sort updated --limit 50 --json 'repository,url,updatedAt' |
 python3 -I -c '
 import json, shutil, subprocess, sys
 links = {}
