@@ -65,6 +65,58 @@ gh api repos/O/R/issues/N --jq '.closed_by.login'
 - Unlinked pull requests: `gh search prs`.
 - A merged pull request in another repository, usually a fork, fixes nothing here.
 
+### Revisit repositories that merged your pull requests
+
+Take up to 50 public merged PRs, newest **update** first. A new comment can bring an old merge to the top. Both recipes use Bash and Python 3.7+. This one prints one link per repository and its mark (`null` if absent).
+
+```sh
+gh search prs --author '@me' --merged --visibility public --sort updated --limit 50 --json 'repository,url,updatedAt' |
+python3 -I -c '
+import json, shutil, subprocess, sys
+links = {}
+for pr in json.load(sys.stdin.buffer):
+    links.setdefault(pr["repository"]["nameWithOwner"].lower(), pr["url"])
+if links:
+    scout = shutil.which("contrib-scout") or "contrib-scout"
+    board = json.loads(subprocess.check_output([scout, "marks", "--", *links]))
+    marks = {m["target"]: m for m in board["marks"]}
+    for repo, url in links.items():
+        print(repo, url, json.dumps(marks.get(repo)))
+'
+```
+
+A merge is a lead. Check the current rules, limits on open PRs and your open PRs before choosing `O/R`. Compare its shortlist with new candidates.
+
+```sh
+contrib-scout marks --repo O/R --status shortlist --limit 0
+contrib-scout search issues --repo O/R --state open --only-unmarked
+```
+
+### Divide one search among sessions
+
+Run once. Assign whole repositories, largest first, to the session with the fewest issues. Break size ties by repository name and load ties by session number. Each line lists one session's targets in first-seen order.
+
+```sh
+contrib-scout search issues --state open --label 'good first issue' --limit 100 |
+python3 -I -c '
+import json, sys
+from collections import Counter
+targets = dict.fromkeys((r["repository"]["nameWithOwner"].lower(), r["number"])
+                        for r in json.load(sys.stdin.buffer))
+size = Counter(repo for repo, number in targets)
+load = [0] * 3  # three sessions
+session = {}
+for repo in sorted(size, key=lambda r: (-size[r], r)):
+    i = load.index(min(load))
+    session[repo] = i
+    load[i] += size[repo]
+for i in range(len(load)):
+    print(i + 1, *(f"{repo}#{n}" for repo, n in targets if session[repo] == i))
+'
+```
+
+One large repository can make the split uneven. Each session reads the rules once per repository and updates only its own repositories. The split reserves nothing. Recheck marks before writing.
+
 ## Leave marks
 
 A mark needs a name of your own, different from other running agents, in place of `agent-7` or in `CONTRIB_SCOUT_AGENT`.
