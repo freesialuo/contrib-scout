@@ -198,6 +198,54 @@ fn details<'a>(
     Ok((note, tags))
 }
 
+// Compare option names and values as SQLite sees them, without decoding the
+// filename or turning escaped delimiters into separators.
+fn uri_token(text: &str) -> Option<String> {
+    let mut bytes = text.bytes();
+    let mut token = String::new();
+    while let Some(byte) = bytes.next() {
+        let byte = if byte == b'%' {
+            let hex = [bytes.next()?, bytes.next()?];
+            u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?
+        } else {
+            byte
+        };
+        token.push(char::from(byte));
+    }
+    Some(token)
+}
+
+// SQLite refuses a writable URI mode on a read-only connection. Narrow only
+// valid requests. Leave the filename, other options and errors to SQLite.
+fn preview_uri(uri: &str) -> Result<String> {
+    let uri = uri.split('#').next().unwrap();
+    let Some((file, query)) = uri.split_once('?') else {
+        return Ok(uri.to_owned());
+    };
+    // SQLite truncates tokens at %00. A second mode after mode=memory
+    // can even re-enable file creation despite SQLITE_OPEN_READ_ONLY.
+    if query.contains("%00") {
+        bail!("cannot preview a database URI with %00 in its options");
+    }
+    let mut seen_mode = false;
+    let mut options = Vec::new();
+    for option in query.split('&') {
+        let (name, value) = option.split_once('=').unwrap_or((option, ""));
+        if uri_token(name).as_deref() == Some("mode") {
+            if seen_mode {
+                bail!("cannot preview a database URI with multiple mode options");
+            }
+            seen_mode = true;
+            if matches!(uri_token(value).as_deref(), Some("rw" | "rwc")) {
+                options.push("mode=ro");
+                continue;
+            }
+        }
+        options.push(option);
+    }
+    Ok(format!("{file}?{}", options.join("&")))
+}
+
 /// Read even the schema in the same snapshot. A missing board is empty,
 /// without creating a file or initializing a table for the preview.
 pub fn preview(
@@ -206,14 +254,20 @@ pub fn preview(
     agent: &str,
 ) -> Result<Vec<serde_json::Value>> {
     // Connection::open interprets file: URIs. Only SQLite knows their actual path.
-    let uri = path.as_os_str().as_encoded_bytes().starts_with(b"file:");
-    let conn = if uri
+    let uri = if path.as_os_str().as_encoded_bytes().starts_with(b"file:") {
+        let text = path.to_str().context("expected a UTF-8 database URI")?;
+        Some(preview_uri(text)?)
+    } else {
+        None
+    };
+    let conn = if uri.is_some()
         || path
             .try_exists()
             .with_context(|| format!("checking {}", path.display()))?
     {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
-        let conn = Connection::open_with_flags(path, flags)
+        let source = uri.as_deref().map(Path::new).unwrap_or(path);
+        let conn = Connection::open_with_flags(source, flags)
             .map_err(|error| database_error(path, "opening", error))?;
         conn.busy_timeout(Duration::from_secs(30))?;
         Some(conn)

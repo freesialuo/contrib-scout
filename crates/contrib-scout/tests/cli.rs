@@ -772,14 +772,40 @@ fn dry_run_reads_the_same_sqlite_uri_as_a_write() {
     let (db, old) = shortlist("preview-uri", "o/r#1");
     let file = db.with_file_name("batch.json");
     std::fs::write(&file, r#"[{"target":"o/r#1","status":"wip"}]"#).unwrap();
-    let output = command(Path::new("file:state.db"))
-        .current_dir(db.parent().unwrap())
-        .args(["--agent", "b", "mark", "--file", "batch.json", "--dry-run"])
-        .output()
-        .unwrap();
-    let (code, out) = answer(&output);
-    assert_eq!(code, Some(0), "{out}");
-    assert_eq!(out["preview"][0]["previous"], old);
+    let preview = |uri: &str| {
+        let output = command(Path::new(uri))
+            .current_dir(db.parent().unwrap())
+            .args(["--agent", "b", "mark", "--file", "batch.json", "--dry-run"])
+            .output()
+            .unwrap();
+        answer(&output)
+    };
+    for uri in [
+        "file:state.db",
+        "file:state.db?mode=ro",
+        "file:state.db?mode=rw&cache=private",
+        "file:state.db?%6dode=r%77c",
+        "file:st%61te.db?cache=private&mode=rwc#fragment",
+    ] {
+        let (code, out) = preview(uri);
+        assert_eq!(code, Some(0), "{uri}: {out}");
+        assert_eq!(out["preview"][0]["previous"], old);
+    }
+    for uri in [
+        "file:state.db?mode=rwx",
+        "file:state.db?mode=rwc&cache=bad",
+        "file:state.db?mode=ro&mode=rw",
+        "file:state.db?%6dode=ro&mode=rw",
+        "file:missing.db?mode=rwc",
+        "file:missing.db?mode=rw&mode=memory&mode=rwc",
+        "file:missing.db?mode=memory&mode=rwc%00",
+    ] {
+        let (code, out) = preview(uri);
+        assert_eq!(code, Some(1), "{uri}: {out}");
+        assert!(out["error"].is_string());
+    }
+    assert!(!db.with_file_name("missing.db").exists());
+    assert_eq!(run(&db, &["marks"]).1["marks"][0], old);
 }
 
 #[test]
