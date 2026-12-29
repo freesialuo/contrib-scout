@@ -180,6 +180,10 @@ jobs:
 
   publish:
     name: Publish tested tarball via npm trusted publishing
+    # Read and update the shared npm dist-tags in one job at a time, across all tags.
+    concurrency:
+      group: release-npm
+      queue: max
     needs: [version, pack, draft]
     if: ${{ vars.NPM_TRUSTED_PUBLISHING_ENABLED == 'true' }}
     runs-on: ubuntu-24.04
@@ -212,6 +216,10 @@ jobs:
 
   release:
     name: Publish the GitHub Release
+    # Queue all tags while reading and updating the GitHub Latest badge.
+    concurrency:
+      group: release-github
+      queue: max
     needs: publish
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -233,5 +241,5 @@ jobs:
         with:
           name: release-assets
           path: ${{ runner.temp }}/release-assets
-      - name: Verify the draft still holds the tested assets, then publish it
+      - name: Verify the draft assets and npm integrity, then publish the draft
         run: node scripts/github-release.mjs publish "$GITHUB_REF_NAME" "$RUNNER_TEMP/release-assets"

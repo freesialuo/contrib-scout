@@ -90,5 +90,5 @@ test('refuses to stage GitHub assets that npm can no longer match', async () => 
   const check = existing => assertNotDiverged({ packageVersion: 'pkg@1.0.0', integrity: 'sha512-a', lookup: async () => existing });
   assert.equal(await check(null), 'unpublished');
   assert.equal(await check('sha512-a'), 'already-published');
-  await assert.rejects(check('sha512-b'), /already exists with a different tarball/);
+  await assert.rejects(check('sha512-b'), /already exists with a different tarball.*manual recovery.*original SHA256SUMS.*patch version/);
 });

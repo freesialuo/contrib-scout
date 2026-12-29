@@ -1,0 +1,93 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { expectedAssetNames, formatChecksums, makeLatest } from './github-release-decisions.mjs';
+import { distTag, publishOnce } from './npm-release-decisions.mjs';
+
+test('queued stable releases keep both latest versions current in either order', async () => {
+  for (const versions of [['0.10.0', '0.9.1'], ['0.9.1', '0.10.0']]) {
+    const tags = { latest: '0.9.0' };
+    const releases = [{ tag: 'v0.9.0', latest: true }];
+    for (const version of versions) {
+      const release = { version, prerelease: false };
+      await publishOnce({
+        packageVersion: `pkg@${version}`, integrity: 'sha512-test',
+        lookup: () => ({ latest: tags.latest, integrity: null }),
+        publish: latest => {
+          tags[distTag(release, latest)] = version;
+          return { status: 0 };
+        },
+      });
+      const previous = releases.find(item => item.latest);
+      const latest = makeLatest(release, previous.tag);
+      if (latest) previous.latest = false;
+      releases.push({ tag: `v${version}`, latest });
+    }
+    assert.equal(tags.latest, '0.10.0');
+    assert.equal(tags['release-0.9'], versions[1] === '0.9.1' ? '0.9.1' : undefined);
+    assert.equal(releases.find(item => item.latest).tag, 'v0.10.0');
+  }
+});
+
+test('rechecks npm against the tested tarball before making a draft public', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'contrib-scout-publish-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const directory = join(dir, 'assets');
+  mkdirSync(directory);
+  const read = file => JSON.parse(readFileSync(new URL(`../npm/${file}`, import.meta.url), 'utf8'));
+  const { name, version } = read('package.json');
+  const tag = `v${version}`;
+  const tarball = `${name.replace(/^@/, '').replace('/', '-')}-${version}.tgz`;
+  const assets = [];
+  for (const name of expectedAssetNames(tag, read('targets.json'), tarball)) {
+    if (name === 'SHA256SUMS') continue;
+    writeFileSync(join(directory, name), name);
+    assets.push({ name, sha256: createHash('sha256').update(name).digest('hex') });
+  }
+  const checksums = formatChecksums(assets);
+  writeFileSync(join(directory, 'SHA256SUMS'), checksums);
+  assets.push({ name: 'SHA256SUMS', sha256: createHash('sha256').update(checksums).digest('hex') });
+  const integrity = `sha512-${createHash('sha512').update(tarball).digest('base64')}`;
+
+  // Run the real publish command with an in-memory release and no external calls.
+  const remote = assets.map(({ name, sha256 }) => ({ name, digest: `sha256:${sha256}` }));
+  const preload = join(dir, 'fake.cjs');
+  writeFileSync(preload, `
+    const release = { draft: process.env.DRAFT === 'true', assets: ${JSON.stringify(remote)} };
+    require('node:child_process').execFileSync = (command, args) => {
+      if (command !== 'gh') throw new Error(command);
+      if (args[1] === '--paginate') return JSON.stringify(release);
+      if (args[1].endsWith('/latest')) return 'v0.0.0';
+      if (args[1] !== 'edit' || !args.includes('--draft=false')) throw new Error(args);
+      console.log('EDIT');
+      release.draft = false;
+    };
+    require('node:module').syncBuiltinESMExports();
+    global.fetch = async () => {
+      console.log('LOOKUP');
+      const integrity = process.env.INTEGRITY;
+      if (integrity === 'error') return new Response(null, { status: 503 });
+      const versions = integrity ? { '${version}': { dist: { integrity } } } : {};
+      return Response.json({ versions, 'dist-tags': {} });
+    };
+  `);
+  const run = (value, draft = true) => spawnSync(process.execPath,
+    ['--require', preload, 'scripts/github-release.mjs', 'publish', tag, directory],
+    { cwd: new URL('../', import.meta.url), encoding: 'utf8', env: { INTEGRITY: value, DRAFT: String(draft) } });
+  for (const [value, message] of [['', /not published/], ['different', /different tarball/], ['error', /HTTP 503/]]) {
+    const result = run(value);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, message);
+    assert.doesNotMatch(result.stdout, /EDIT/);
+  }
+  const matching = run(integrity);
+  assert.equal(matching.status, 0, matching.stderr);
+  assert.match(matching.stdout, /LOOKUP.*EDIT/s);
+  const published = run('', false);
+  assert.equal(published.status, 0, published.stderr);
+  assert.doesNotMatch(published.stdout, /LOOKUP|EDIT/);
+});
