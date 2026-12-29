@@ -274,11 +274,19 @@ node --test scripts/*.test.mjs
 
 ## Backward compatibility
 
-**0.7.0** is the baseline for backward compatibility of the CLI, output and data files. Compatibility with earlier versions is no longer guaranteed.
+**0.7.0 is the oldest supported database version.** Use the same database path when upgrading from 0.7.x, 0.8.0 or 0.9.0. Version 0.10.0 reads and updates those marks in place. New boards still use SQLite schema 11. The CLI and JSON output also use 0.7.0 as their compatibility baseline.
 
 ### Upgrading from 0.9.0
 
-The new CLI reads and writes existing 0.9.0 boards directly. If a script passes a bare repository name ending in `.git`, check the target saved on the board before using the script again. For example, 0.9.0 stored `owner/repo.git#12` as `owner/repo#12`. The new CLI preserves the suffix in bare names. Use the new CLI to inspect both keys.
+Version 0.10.0 adds three ways to work with an existing board.
+
+- Pipe saved issue JSON into `contrib-scout annotate issues --repo owner/repo` to refresh its marks offline.
+- Use `marks --round-robin-repos` to spread a shortlist across repositories. Combine it with `--repo-tag` or `--without-tag` to narrow the list before applying `--limit`.
+- [Preview a batch](#different-marks-in-one-command) with `mark --stdin --dry-run`. On the actual write, use `--with-written` to capture the committed marks for a later [conditional removal](#remove-a-group-of-marks-together). For a tag-only edit, `--keep-details` with `--add-tag` or `--remove-tag` preserves the note.
+
+Update the CLI and the [agent skill](#give-your-agent-the-skill) together before using these new commands and flags.
+
+If a script passes a bare repository name ending in `.git`, check the target saved on the board before using the script again. For example, 0.9.0 stored `owner/repo.git#12` as `owner/repo#12`. The new CLI preserves the suffix in bare names. Use the new CLI to inspect both keys.
 
 ```sh
 contrib-scout marks 'owner/repo#12' 'owner/repo.git#12'
