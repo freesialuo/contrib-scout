@@ -10,7 +10,7 @@ use crate::model::{Repo, Status, Target};
 use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, TransactionBehavior};
 use serde::Serialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// `user_version` of a file this version creates. 0.3 to 0.6 wrote 10 and
@@ -41,6 +41,7 @@ const READ: &str = "repo, number, status, note, tags, agent, strftime('%Y-%m-%dT
 
 pub struct Store {
     conn: Connection,
+    path: PathBuf,
 }
 
 #[derive(Debug)]
@@ -165,6 +166,54 @@ fn has_marks(conn: &Connection, path: &Path) -> Result<bool> {
     has_table(conn, path, "marks")
 }
 
+// A missing marks table alone does not mean this is a new board.
+fn check_empty(conn: &Connection, path: &Path) -> Result<()> {
+    let empty: bool = conn
+        .query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM sqlite_master)
+                AND user_version = 0 AND application_id = 0
+             FROM pragma_user_version, pragma_application_id",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| database_error(path, "checking for an empty schema in", error))?;
+    if !empty {
+        bail!(
+            "{} is not an empty database and has no marks table; check --db or CONTRIB_SCOUT_DB",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+// REPLACE can delete a row for *each* uniqueness conflict. The only unique
+// key on both current and legacy boards is the primary key (repo, number).
+// A REAL column can round two adjacent issue numbers to the same key.
+fn check_key(conn: &Connection, path: &Path) -> Result<()> {
+    let compatible: bool = conn
+        .query_row(
+            "SELECT count(*) = 2 AND count(*) FILTER (
+                 WHERE i.origin = 'pk' AND x.coll = 'BINARY' AND t.[notnull]
+                   AND ((x.seqno = 0 AND x.name = 'repo' AND t.type = 'TEXT')
+                     OR (x.seqno = 1 AND x.name = 'number' AND t.type = 'INTEGER'))
+             ) = 2
+             FROM pragma_index_list('marks') AS i
+             JOIN pragma_index_xinfo(i.name) AS x
+             LEFT JOIN pragma_table_info('marks') AS t ON t.cid = x.cid
+             WHERE i.[unique] AND x.key",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| database_error(path, "checking the marks key in", error))?;
+    if !compatible {
+        bail!(
+            "{} has an incompatible marks table: expected (repo TEXT, number INTEGER) as the only unique key",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 fn location(target: &Target, change: &Change) -> Location {
     Location {
         entry: change.entry,
@@ -271,8 +320,15 @@ pub fn preview(
         .map(Connection::unchecked_transaction)
         .transpose()?;
     let board = match snapshot.as_deref() {
-        Some(conn) if has_marks(conn, path)? => Some(conn),
-        _ => None,
+        Some(conn) if has_marks(conn, path)? => {
+            check_key(conn, path)?;
+            Some(conn)
+        }
+        Some(conn) => {
+            check_empty(conn, path)?;
+            None
+        }
+        None => None,
     };
     let mut preview = Vec::new();
     for (target, change) in entries {
@@ -305,16 +361,36 @@ impl Store {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(failed("starting initialization of"))?;
-            if !has_table(&tx, path, "marks")? {
-                tx.execute_batch(SCHEMA)
-                    .map_err(failed("creating the marks table in"))?;
+            if !has_marks(&tx, path)? {
+                // Preserve SQLite's diagnostic for a name collision, but don't
+                // execute the statement until we know the file is empty.
+                let create = failed("creating the marks table in");
+                let mut statement = tx.prepare(SCHEMA).map_err(create)?;
+                check_empty(&tx, path)?;
+                statement.execute([]).map_err(create)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                     .map_err(failed("writing the schema version to"))?;
             }
             tx.commit()
                 .map_err(failed("committing initialization of"))?;
         }
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            path: path.to_owned(),
+        })
+    }
+
+    fn begin_write(&mut self) -> Result<rusqlite::Transaction<'_>> {
+        // A newer writer could have upgraded the file while we waited for
+        // stdin or for the lock. Check again before reading any snapshots.
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !has_marks(&tx, &self.path)? {
+            bail!("{} no longer has a marks table", self.path.display());
+        }
+        check_key(&tx, &self.path)?;
+        Ok(tx)
     }
 
     /// Return previous marks and, on request, the committed marks in input order.
@@ -327,9 +403,7 @@ impl Store {
     ) -> Result<Write> {
         // The write lock is taken first, so a busy file is waited for
         // instead of failing halfway.
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         // Read once: every target of one write gets the same time.
         let now: i64 = tx.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
         let mut replaced = Vec::new();
@@ -388,9 +462,7 @@ impl Store {
         &mut self,
         entries: impl IntoIterator<Item = (&'a Target, Option<&'a Expected>, Option<usize>)>,
     ) -> Result<Vec<Mark>> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let mut removed = Vec::new();
         for (target, expected, entry) in entries {
             let result = remove_target(&tx, target, expected);
@@ -552,7 +624,6 @@ fn columns(target: &Target) -> (String, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn temp_path(name: &str) -> PathBuf {
         let dir =
@@ -687,6 +758,156 @@ mod tests {
         drop(store);
         // Opening again changes nothing.
         assert!(Store::open(&path).is_ok());
+    }
+
+    #[test]
+    fn initialization_leaves_unrelated_databases_alone() {
+        for (name, sql, version) in [
+            ("inventory", "CREATE TABLE inventory(id INTEGER)", 0),
+            ("versioned", "CREATE TABLE inventory(id INTEGER)", 3),
+            ("view", "CREATE VIEW inventory AS SELECT 1", 0),
+            ("version-only", "", 3),
+            ("app-id", "PRAGMA application_id = 42", 0),
+        ] {
+            let path = temp_path(name);
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", version).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let error = Store::open(&path).err().unwrap().to_string();
+            assert!(error.contains(&path.display().to_string()), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(preview(&path, &[], "a").is_err());
+        }
+    }
+
+    #[test]
+    fn initialization_rechecks_the_version_after_waiting_for_a_writer() {
+        let path = temp_path("initial-upgrade");
+        let other = Connection::open(&path).unwrap();
+        other
+            .execute_batch("BEGIN IMMEDIATE; PRAGMA user_version = 12;")
+            .unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let opened = std::thread::spawn(move || {
+            let result = Store::open(&path);
+            send.send(()).unwrap();
+            result.err().unwrap().to_string()
+        });
+        assert!(receive.recv_timeout(Duration::from_millis(500)).is_err());
+        other.execute_batch("COMMIT").unwrap();
+        assert!(opened.join().unwrap().contains("newer contrib-scout"));
+        assert_eq!(user_version(&other), 12);
+        assert!(tables(&other).is_empty());
+    }
+
+    #[test]
+    fn an_open_store_refuses_writes_after_a_schema_upgrade() {
+        let path = older_file("upgraded");
+        let mut store = Store::open(&path).unwrap();
+        let target = "o/r#4".parse().unwrap();
+        let old = store.mark(&target).unwrap();
+        let mut change = Change::keep(Status::Wip);
+        change.expected = Some(Expected {
+            mark: old.clone(),
+            conflict: "changed".into(),
+        });
+        let other = Connection::open(&path).unwrap();
+        other
+            .execute_batch(
+                "ALTER TABLE marks ADD COLUMN handoff TEXT;
+                 UPDATE marks SET handoff = 'keep';
+                 PRAGMA user_version = 12;",
+            )
+            .unwrap();
+        for error in [
+            store
+                .set_marks([(&target, &change)], "b", false)
+                .unwrap_err(),
+            store
+                .unmark(std::slice::from_ref(&target), change.expected.as_ref())
+                .unwrap_err(),
+        ] {
+            assert!(
+                error.to_string().contains("newer contrib-scout"),
+                "{error:#}"
+            );
+        }
+        assert_eq!(store.mark(&target).unwrap(), old);
+        let kept: i64 = other
+            .query_row(
+                "SELECT count(*) FROM marks WHERE handoff = 'keep'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 2);
+    }
+
+    #[test]
+    fn a_restored_table_must_still_identify_marks_by_repo_and_number() {
+        for (name, sql) in [
+            (
+                "missing-key",
+                "ALTER TABLE marks RENAME TO saved;
+                 CREATE TABLE marks AS SELECT * FROM saved;",
+            ),
+            (
+                "wrong-key",
+                "ALTER TABLE marks RENAME TO saved;
+                 CREATE TABLE marks AS SELECT * FROM saved;
+                 CREATE UNIQUE INDEX restored_repo ON marks(repo);",
+            ),
+            (
+                "extra-key",
+                "CREATE UNIQUE INDEX restored_repo ON marks(repo);",
+            ),
+            (
+                "expression-key",
+                "CREATE UNIQUE INDEX restored_expr ON marks(lower(repo));",
+            ),
+        ] {
+            let path = temp_path(name);
+            let mut store = Store::open(&path).unwrap();
+            let repo = "o/r".parse().unwrap();
+            let issue = "o/r#1".parse().unwrap();
+            let mut change = Change::keep(Status::Wip);
+            store.set_marks([(&repo, &change)], "a", false).unwrap();
+            let before = store.marks(None).unwrap();
+            Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+            change.expected = Some(crate::mark::if_unmarked(std::slice::from_ref(&issue)).unwrap());
+            assert!(store.set_marks([(&issue, &change)], "b", false).is_err());
+            assert!(store.unmark(&[repo], None).is_err());
+            assert_eq!(store.marks(None).unwrap(), before);
+            assert!(preview(&path, &[(issue, change)], "b").is_err());
+        }
+    }
+
+    #[test]
+    fn a_restored_key_must_store_issue_numbers_exactly() {
+        let path = temp_path("rounded-number");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(&SCHEMA.replacen("INTEGER", "REAL", 1))
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO marks VALUES ('o/r', 9007199254740992, 'wip', 'keep', '[]', 'a', 0);",
+        )
+        .unwrap();
+        let mut store = Store::open(&path).unwrap();
+        let target = "o/r#9007199254740993".parse().unwrap();
+        let mut change = Change::keep(Status::Wip);
+        change.expected = Some(crate::mark::if_unmarked(std::slice::from_ref(&target)).unwrap());
+        let error = store
+            .set_marks([(&target, &change)], "b", false)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("incompatible marks table"),
+            "{error:#}"
+        );
+        let note: String = conn
+            .query_row("SELECT note FROM marks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(note, "keep");
     }
 
     /// A file as 0.3 to 0.6 leave it.
