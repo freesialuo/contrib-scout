@@ -120,7 +120,20 @@ contrib-scout tags                            # tags in use, to reuse rather tha
 - For PowerShell 5.1, write `'--'`, lists such as `'title,assignees'` and words such as `'-label:bug'` or `'>10'` in quotes, as above: it drops a bare `--` on the way to the npm launcher, turns `a,b` into `a b` and breaks `-label:bug` apart. In a `--note`, write your own words without quotes of either kind: a quote or an apostrophe can end the text early, and the shell would run the rest. The quoted forms work in Git Bash and PowerShell alike.
 - GitHub allows 30 search requests a minute for an account, shared by all its agents. Every 100 results take one, so `--limit 300` can take three. An error from `gh` is reported as `gh` words it.
 
-`marks --with-repo` adds a `repo_marks` object with the marks on the repositories of the issues in `marks`. Each lowercase `owner/repo` appears once, with its mark or `null`. A repository's mark need not match the filters, and `repo_marks` does not change `total`. If you name targets, the object covers every issue you name, even one without a mark or left out by a filter or `--limit`.
+`marks` reads the local board. It counts all matches in `total` before returning the newest 100 by default. Use `--limit 0` for all matches.
+
+```sh
+contrib-scout marks --kind repo --status info
+contrib-scout marks --kind issue --tag ready --tag offline --without-tag taken --repo-tag ai:allowed --with-repo
+contrib-scout marks --note-contains '暂缓' --oldest-first --limit 5
+contrib-scout marks --status shortlist --round-robin-repos --limit 10
+```
+
+- Combine `--kind repo` or `--kind issue` with `--repo`, `--by` and `--status`. `--note-contains` looks for literal, case-sensitive text in the mark's own note.
+- A mark must have every `--tag` and none of the `--without-tag` values. Tags are lowercased. `--repo-tag` selects only issues whose repository has a mark with that tag. The other filters apply to the issue itself.
+- `--oldest-first` starts with the earliest `marked_at`. Ties in either direction go by repository, then issue number, with the repository itself first. `--round-robin-repos` takes one match per repository in turn, in the order repositories first appear, before applying `--limit`.
+
+`marks --with-repo` adds a `repo_marks` object for the issues on the returned page. Each lowercase `owner/repo` appears once, with its mark or `null`. This does not change `total`. If you name targets, the object covers every issue you name, even one without a mark or left out by a filter or `--limit`. Only targets that have no mark appear in `unmarked`.
 
 `mark`, `unmark`, `marks` and `tags` print a JSON object. An error prints `{"error": ...}` and exits 1, or 2 when the command line itself could not be read. `--agent` and `--db` (or `CONTRIB_SCOUT_AGENT` and `CONTRIB_SCOUT_DB`) go before the command.
 

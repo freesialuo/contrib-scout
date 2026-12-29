@@ -8,6 +8,7 @@
 
 mod gh;
 mod mark;
+mod marks;
 mod model;
 mod store;
 
@@ -16,7 +17,7 @@ use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use model::{IssueNumber, Repo, Status, Target};
 use serde_json::{json, Value};
-use std::collections::{btree_map::Entry, BTreeMap};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
@@ -111,30 +112,8 @@ enum Command {
         #[arg(long, value_name = "MARK")]
         if_unchanged: Option<String>,
     },
-    /// List marks, newest first.
-    Marks {
-        /// Only these targets (owner/repo or owner/repo#123).
-        targets: Vec<Target>,
-        /// Add `repo_marks`: the marks on the repositories of the issues listed,
-        /// keyed by owner/repo (null if unmarked). With targets, of every issue
-        /// named, even one left out by a filter or --limit.
-        #[arg(long)]
-        with_repo: bool,
-        /// Only this repository and its issues.
-        #[arg(long)]
-        repo: Option<Repo>,
-        /// Only marks written by this agent.
-        #[arg(long)]
-        by: Option<String>,
-        #[arg(long, value_enum)]
-        status: Option<Status>,
-        /// Only marks carrying this tag.
-        #[arg(long)]
-        tag: Option<String>,
-        /// Most marks to print (0: all); `total` counts every match.
-        #[arg(long, default_value_t = 100)]
-        limit: usize,
-    },
+    /// List local marks, newest first by default.
+    Marks(marks::Listing),
     /// Tags in use, with counts: reuse these before inventing synonyms.
     Tags,
 }
@@ -365,63 +344,7 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
                 .transpose()?;
             json!({ "removed": store.unmark(&unique(targets), expected.as_ref())? })
         }
-        Command::Marks {
-            targets,
-            with_repo,
-            repo,
-            by,
-            status,
-            tag,
-            limit,
-        } => {
-            let tag = tag.map(|t| model::normalize_tag(&t)).transpose()?;
-            let targets = unique(targets);
-            let wanted: Vec<String> = targets.iter().map(Target::to_string).collect();
-            let snapshot = store.read_snapshot()?;
-            let mut marks: Vec<Mark> = store
-                .marks(repo.as_ref())?
-                .into_iter()
-                .filter(|m| wanted.is_empty() || wanted.contains(&m.target))
-                .filter(|m| by.as_ref().is_none_or(|b| &m.agent == b))
-                .filter(|m| status.is_none_or(|s| m.status == s))
-                .filter(|m| tag.as_ref().is_none_or(|t| m.tags.contains(t)))
-                .collect();
-            let total = marks.len();
-            if limit > 0 {
-                marks.truncate(limit);
-            }
-            let mut out = json!({ "total": total, "marks": marks });
-            if !targets.is_empty() {
-                // Depends only on the targets, not on the filters.
-                let mut unmarked = Vec::new();
-                for target in &targets {
-                    if store.mark(target)?.is_none() {
-                        unmarked.push(target.to_string());
-                    }
-                }
-                out["unmarked"] = json!(unmarked);
-            }
-            if with_repo {
-                // The issues named, marked or not; without targets, those listed.
-                let issues: Vec<Target> = if targets.is_empty() {
-                    let listed = marks.iter().map(|m| m.target.parse());
-                    listed.collect::<Result<_>>()?
-                } else {
-                    targets
-                };
-                let mut repo_marks = BTreeMap::new();
-                for target in issues {
-                    if let Target::Issue(repo, _) = target {
-                        if let Entry::Vacant(parent) = repo_marks.entry(repo.key()) {
-                            parent.insert(store.mark(&Target::Repo(repo))?);
-                        }
-                    }
-                }
-                out["repo_marks"] = json!(repo_marks);
-            }
-            snapshot.commit()?;
-            out
-        }
+        Command::Marks(listing) => listing.run(&store)?,
         Command::Tags => {
             let mut counts: BTreeMap<String, usize> = BTreeMap::new();
             for mark in store.marks(None)? {

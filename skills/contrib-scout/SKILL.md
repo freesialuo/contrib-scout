@@ -11,7 +11,7 @@ If the command is missing: `npm install -g @freesialuo/contrib-scout`.
 
 ## See marks
 
-`contrib-scout marks` lists the 100 newest local matches by default. Newer issue marks can push a repository's policy out of the list. If `total` exceeds the number of entries in `marks`, use `--limit 0` to see them all.
+`contrib-scout marks` lists the 100 newest local matches by default. Use `--kind repo` to see repository policies even when newer issues fill the first page. If `total` exceeds the number of entries in `marks`, use `--limit 0` to see them all.
 
 ```sh
 # Check the repository alone
@@ -22,6 +22,8 @@ contrib-scout marks --repo O/R --limit 0
 contrib-scout marks --status shortlist --with-repo --limit 0
 # The same for issues by name, marked or not
 contrib-scout marks O/R#12 O/R#14 --with-repo
+# Take turns across repositories. Match the issue's own tags and its repository's tag separately
+contrib-scout marks --status shortlist --tag ready --without-tag taken --repo-tag ai:allowed --round-robin-repos --with-repo
 ```
 
 `contrib-scout search repos` and `search issues` take the arguments of `gh search` and print its JSON array, with `mark` (issues: and `repo_mark`) on each result.

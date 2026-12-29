@@ -246,6 +246,16 @@ impl Store {
         read_target(&self.conn, target, false)
     }
 
+    /// A parent by its stored key, without parsing it as user input again.
+    pub fn repo_mark(&self, repo: &str) -> Result<Option<Mark>> {
+        Ok(query_marks(
+            &self.conn,
+            &format!("SELECT {READ} FROM marks WHERE repo = ?1 AND number = 0"),
+            params![repo],
+        )?
+        .pop())
+    }
+
     /// Every mark, optionally limited to one repository (its own mark and
     /// its issues'), newest first.
     pub fn marks(&self, repo: Option<&Repo>) -> Result<Vec<Mark>> {
