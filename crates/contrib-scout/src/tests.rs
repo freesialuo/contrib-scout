@@ -1150,6 +1150,15 @@ fn write_after_first_read(path: &std::path::Path, argv: &'static [&'static str])
     })));
 }
 
+fn listed(out: &Value) -> Vec<&str> {
+    out["marks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["target"].as_str().unwrap())
+        .collect()
+}
+
 #[test]
 fn marks_are_filtered_and_unmarked_targets_named() {
     let path = db_path("filters");
@@ -1168,13 +1177,6 @@ fn marks_are_filtered_and_unmarked_targets_named() {
     )
     .unwrap();
     call(&path, &["mark", "o/b#3", "--status", "shortlist"]).unwrap();
-    let targets = |out: &Value| -> Vec<String> {
-        let marks = out["marks"].as_array().unwrap();
-        marks
-            .iter()
-            .map(|m| m["target"].as_str().unwrap().to_owned())
-            .collect()
-    };
     let all = call(&path, &["marks"]).unwrap();
     assert_eq!(all["total"], 2);
     assert_eq!(all.get("unmarked"), None);
@@ -1186,7 +1188,7 @@ fn marks_are_filtered_and_unmarked_targets_named() {
         (&["marks", "--by", "b"], &[]),
         (&["marks", "o/b#3", "o/c"], &["o/b#3"]),
     ] {
-        assert_eq!(targets(&call(&path, argv).unwrap()), expected, "{argv:?}");
+        assert_eq!(listed(&call(&path, argv).unwrap()), expected, "{argv:?}");
     }
     // `unmarked` is about the targets, not about the filters.
     let out = call(&path, &["marks", "o/a", "o/c#1", "--by", "b"]).unwrap();
@@ -1196,6 +1198,123 @@ fn marks_are_filtered_and_unmarked_targets_named() {
         call(&path, &["tags"]).unwrap()["tags"],
         json!({"pr:not-accepted": 1})
     );
+}
+
+#[test]
+fn marks_match_kind_and_literal_notes_beyond_the_default_page() {
+    let path = db_path("older-policy");
+    let text = "暂缓 [PR_1] 50%";
+    call(
+        &path,
+        &[
+            "mark", "o/r", "--status", "info", "--note", text, "--tag", "policy",
+        ],
+    )
+    .unwrap();
+    let issues: Vec<_> = (1..=101).map(|n| format!("o/r#{n}")).collect();
+    let mut args = vec![
+        "mark",
+        "--status",
+        "info",
+        "--note",
+        "暂缓 P 50",
+        "--tag",
+        "policy",
+    ];
+    args.extend(issues.iter().map(String::as_str));
+    call(&path, &args).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE marks SET marked_at = 1 WHERE number = 0", [])
+        .unwrap();
+
+    let before = call(&path, &["marks", "--limit", "0"]).unwrap();
+    assert_eq!(listed(&before)[101], "o/r");
+    for filter in [["--kind", "repo"], ["--note-contains", "缓 [PR_1] 50%"]] {
+        let args = [
+            &[
+                "marks", "--repo", "O/R", "--status", "info", "--by", "a", "--tag", "policy",
+                "--limit", "1",
+            ][..],
+            &filter,
+        ]
+        .concat();
+        let out = call(&path, &args).unwrap();
+        assert_eq!(out["total"], 1);
+        assert_eq!(out["marks"], json!([before["marks"][101]]));
+        assert_eq!(out["marks"][0]["note"], text);
+    }
+    for needle in ["pr", "policy", "o/r", "a", "[PR_1]  50%"] {
+        assert_eq!(
+            call(&path, &["marks", "--note-contains", needle]).unwrap()["total"],
+            0
+        );
+    }
+    assert_eq!(call(&path, &["marks", "--limit", "0"]).unwrap(), before);
+}
+
+#[test]
+fn marks_require_all_tags_and_exclude_any_on_the_row_itself() {
+    let path = db_path("own-tags");
+    let mark = ["mark", "--status", "shortlist"];
+    let both = ["--tag", "Ready", "--tag", "École"];
+    for rest in [
+        &["o/r#2", "--tag", "has-pr"][..],
+        &["o/r#3", "--tag", "taken"],
+        &["o/r#4"],
+    ] {
+        call(&path, &[&mark[..], &both, rest].concat()).unwrap();
+    }
+    call(
+        &path,
+        &[&mark[..], &["o/r", "o/r#1", "--tag", "ready"]].concat(),
+    )
+    .unwrap();
+    call(&path, &[&mark[..], &["o/r#5"]].concat()).unwrap();
+    let exclude = ["marks", "--without-tag", "HAS-PR", "--without-tag", "taken"];
+    let out = call(&path, &exclude).unwrap();
+    assert_eq!(out["total"], 4);
+    assert!(listed(&out).contains(&"o/r#5"));
+    let require = [
+        "--tag", "ready", "--tag", "READY", "--tag", "école", "--limit", "1",
+    ];
+    let out = call(&path, &[&exclude[..], &require].concat()).unwrap();
+    assert_eq!(out["total"], 1);
+    assert_eq!(listed(&out), ["o/r#4"]);
+    for flag in ["--tag", "--without-tag", "--repo-tag"] {
+        assert!(call(&path, &["marks", flag, "bad tag"])
+            .unwrap_err()
+            .to_string()
+            .contains("bad tag"));
+    }
+    assert!(parse(&["cs", "marks", "--kind", "repos"]).is_err());
+}
+
+#[test]
+fn marks_match_older_tag_spellings_without_changing_them() {
+    let path = db_path("old-tag-spelling");
+    call(&path, &["mark", "o/r", "o/r#1", "--status", "shortlist"]).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    // Older writers lowercased ASCII only. An unrelated invalid tag must not spoil a read.
+    for tags in [json!(["École:x"]), json!(["bad tag", "École:x"])] {
+        conn.execute("UPDATE marks SET tags = ?1", [tags.to_string()])
+            .unwrap();
+        let args = ["marks", "--kind", "issue", "--with-repo"];
+        let before = call(&path, &args).unwrap();
+        assert_eq!(before["marks"][0]["tags"], tags);
+        assert_eq!(before["repo_marks"]["o/r"]["tags"], tags);
+        let query = |flag| call(&path, &[&args[..], &[flag, "école:x"]].concat()).unwrap();
+        let own = query("--tag");
+        let excluded = query("--without-tag");
+        let parent = query("--repo-tag");
+        assert_eq!(
+            [&own["total"], &excluded["total"], &parent["total"]],
+            [1, 0, 1]
+        );
+        assert_eq!(own, before);
+        assert_eq!(parent, before);
+        assert_eq!(call(&path, &args).unwrap(), before);
+    }
 }
 
 #[test]
@@ -1238,6 +1357,9 @@ fn with_repo_keeps_parent_marks_separate_from_the_requested_targets() {
         &["--status", "shortlist"],
         &["--tag", "ready"],
         &["--by", "another"],
+        &["--kind", "repo", "--oldest-first"],
+        &["--repo-tag", "missing", "--round-robin-repos"],
+        &["--without-tag", "READY", "--note-contains", "missing"],
     ] {
         let mut args = targets.to_vec();
         args.extend_from_slice(filters);
@@ -1316,6 +1438,49 @@ fn with_repo_adds_the_parents_of_the_issues_a_listing_returns() {
 }
 
 #[test]
+fn marks_filter_by_parent_in_the_same_snapshot_and_attach_only_the_page() {
+    let path = wal_db("parent-tags");
+    let db = path.to_str().unwrap();
+    let agent = ["cs", "--db", db, "--agent", "b"];
+    let rules = [
+        "mark",
+        "o/b",
+        "o/c",
+        "--status",
+        "info",
+        "--note",
+        "policy",
+        "--tag",
+        "ai:allowed",
+    ];
+    run(parse(&[&agent[..], &rules].concat()).unwrap()).unwrap();
+    call(&path, &["mark", "o/a", "--status", "shortlist"]).unwrap();
+    let ready = ["mark", "--status", "shortlist", "--tag", "ready"];
+    // One parent lacks the tag and another is missing. The issues' own tags never qualify.
+    let own = ["o/a#1", "o/d#1", "--tag", "ai:allowed"];
+    let deferred = ["o/b#1", "o/b#2", "o/c#1", "--note", "defer!"];
+    call(&path, &[&ready[..], &own].concat()).unwrap();
+    call(&path, &[&ready[..], &deferred].concat()).unwrap();
+    let filters = ["marks", "--repo-tag", "AI:allowed"];
+    let plain = call(&path, &filters).unwrap();
+    assert_eq!(listed(&plain), ["o/b#1", "o/b#2", "o/c#1"]);
+    assert!(plain.get("repo_marks").is_none());
+    let issues = ["--kind", "issue", "--status", "shortlist", "--by", "a"];
+    let tags = ["--tag", "ready", "--without-tag", "ai:allowed"];
+    let page = ["--note-contains", "fer!", "--with-repo", "--limit", "1"];
+    let args = [&filters[..], &issues, &tags, &page].concat();
+    write_after_first_read(&path, &["unmark", "o/b"]);
+    let out = call(&path, &args).unwrap();
+    assert_eq!(out["total"], 3);
+    assert_eq!(listed(&out), ["o/b#1"]);
+    assert_eq!(out["repo_marks"].as_object().unwrap().len(), 1);
+    assert_eq!(out["repo_marks"]["o/b"]["agent"], "b");
+    let next = call(&path, &args).unwrap();
+    assert_eq!(next["total"], 1);
+    assert_eq!(listed(&next), ["o/c#1"]);
+}
+
+#[test]
 fn with_repo_reads_the_parent_in_the_same_snapshot() {
     let path = wal_db("parent-snapshot");
     call(&path, &["mark", "o/r", "--status", "info", "--note", "old"]).unwrap();
@@ -1358,6 +1523,80 @@ fn duplicate_targets_are_processed_once() {
     assert_eq!(removed.len(), 2);
     assert_eq!(removed[0]["target"], "o/r#5");
     assert_eq!(removed[0]["note"], "taken");
+}
+
+#[test]
+fn marks_order_before_limiting_and_keep_numeric_ties_within_each_repo() {
+    let path = db_path("order");
+    call(
+        &path,
+        &[
+            "mark",
+            "o/a#3",
+            "o/b#10",
+            "o/b#2",
+            "o/b#1",
+            "o/c#1",
+            "o/a#1",
+            "o/b",
+            "o/c#2",
+            "--status",
+            "shortlist",
+        ],
+    )
+    .unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE marks SET marked_at = CASE
+             WHEN repo = 'o/b' OR (repo = 'o/c' AND number = 1) THEN 1 ELSE 2 END",
+            [],
+        )
+        .unwrap();
+    let newest = call(&path, &["marks"]).unwrap();
+    assert_eq!(
+        listed(&newest),
+        ["o/a#1", "o/a#3", "o/c#2", "o/b", "o/b#1", "o/b#2", "o/b#10", "o/c#1"]
+    );
+    let oldest = [
+        "marks",
+        "--oldest-first",
+        "--kind",
+        "issue",
+        "--limit",
+        "2",
+        "--with-repo",
+    ];
+    for (rest, total) in [(&[][..], 7), (&["--repo", "o/b"], 3)] {
+        let out = call(&path, &[&oldest[..], rest].concat()).unwrap();
+        assert_eq!(out["total"], total);
+        assert_eq!(listed(&out), ["o/b#1", "o/b#2"]);
+        assert_eq!(out["repo_marks"], json!({"o/b": newest["marks"][3]}));
+    }
+    let one = call(
+        &path,
+        &["marks", "--repo", "o/c", "--oldest-first", "--limit", "1"],
+    )
+    .unwrap();
+    assert_eq!(listed(&one), ["o/c#1"]);
+    let round = ["--round-robin-repos"];
+    let page = call(&path, &[&oldest[..], &round].concat()).unwrap();
+    assert_eq!(page["total"], 7);
+    assert_eq!(listed(&page), ["o/b#1", "o/c#1"]);
+    assert_eq!(
+        page["repo_marks"],
+        json!({"o/b": newest["marks"][3], "o/c": null})
+    );
+    let all = call(&path, &["marks", "--round-robin-repos", "--limit", "0"]).unwrap();
+    assert_eq!(
+        listed(&all),
+        ["o/a#1", "o/c#2", "o/b", "o/a#3", "o/c#1", "o/b#1", "o/b#2", "o/b#10"]
+    );
+    let single = ["marks", "--repo", "o/b"];
+    assert_eq!(
+        call(&path, &[&single[..], &round].concat()).unwrap(),
+        call(&path, &single).unwrap()
+    );
 }
 
 #[test]

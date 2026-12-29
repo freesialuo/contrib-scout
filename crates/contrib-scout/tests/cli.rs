@@ -270,6 +270,25 @@ fn a_listing_with_repository_marks_never_asks_gh() {
     let (code, answer) = run(&db, &["marks", "--limit", "0", "--with-repo"]);
     assert_eq!(code, Some(0), "{answer}");
     assert_eq!(answer["repo_marks"]["o/r"]["target"], "o/r");
+    let (code, answer) = run(
+        &db,
+        &[
+            "marks",
+            "--kind",
+            "issue",
+            "--repo-tag",
+            "ready",
+            "--without-tag",
+            "taken",
+            "--note-contains",
+            "defer",
+            "--oldest-first",
+            "--round-robin-repos",
+            "--with-repo",
+        ],
+    );
+    assert_eq!(code, Some(0), "{answer}");
+    assert_eq!(answer, json!({"marks": [], "total": 0, "repo_marks": {}}));
 }
 
 /// A stand-in for `gh` in `dir`. It records its arguments on one line in
