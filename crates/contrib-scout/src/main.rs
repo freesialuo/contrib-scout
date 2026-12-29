@@ -756,9 +756,15 @@ fn issue_identity(row: &Fields, repo: Option<&Repo>) -> Result<(Repo, IssueNumbe
             }
             named
         }
-        None => repo
-            .context("missing repository.nameWithOwner or --repo")?
-            .clone(),
+        None => {
+            for field in ["name", "owner", "full_name", "fullName", "html_url"] {
+                if repository.contains_key(field) {
+                    bail!("repository.{field} requires repository.nameWithOwner");
+                }
+            }
+            repo.context("missing repository.nameWithOwner or --repo")?
+                .clone()
+        }
     };
     if let Some(url) = repository.get("url") {
         if checked_url(url)?.parse::<Repo>()? != repo {

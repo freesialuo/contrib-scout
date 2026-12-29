@@ -358,20 +358,27 @@ fn annotate_uses_the_command_repository_when_only_metadata_is_present() {
     call(&path, &["mark", "o/r#1", "--status", "wip"]).unwrap();
     let store = Store::open(&path).unwrap();
     let repo = "o/r".parse().unwrap();
-    let metadata = json!({"url": "https://github.com/O/R", "description": "project"});
-    let input = json!([{"number": 1, "repository": metadata}]).to_string();
-    let rows = annotate_issues(&store, &input, Some(&repo)).unwrap();
-    let rows = serde_json::to_value(rows).unwrap();
-    assert_eq!(rows[0]["mark"]["target"], "o/r#1");
-    assert_eq!(rows[0]["repository"], metadata);
-    let error = annotate_issues(&store, &input, None).unwrap_err();
-    assert_eq!(error.to_string(), "row 1");
+    for metadata in [
+        json!({}),
+        json!({"description": "project"}),
+        json!({"url": "https://github.com/O/R"}),
+        json!({"url": "https://github.com/O/R", "description": "project"}),
+    ] {
+        let input = json!([{"number": 1, "repository": metadata}]).to_string();
+        let rows = annotate_issues(&store, &input, Some(&repo)).unwrap();
+        let rows = serde_json::to_value(rows).unwrap();
+        assert_eq!(rows[0]["mark"]["target"], "o/r#1");
+        assert_eq!(rows[0]["repository"], metadata);
+        let error = annotate_issues(&store, &input, None).unwrap_err();
+        assert_eq!(error.to_string(), "row 1");
+    }
 }
 
 #[test]
 fn annotate_checks_every_identity_even_with_a_repository() {
     let store = Store::open(&db_path("annotate-invalid")).unwrap();
     let repo = "o/r".parse().unwrap();
+    let first = json!({"number": 2, "repository": {"nameWithOwner": "o/r", "name": "r"}});
     for bad in [
         json!(null),
         json!([]),
@@ -383,6 +390,12 @@ fn annotate_checks_every_identity_even_with_a_repository() {
         json!({"number": i64::MAX as u64 + 1}),
         json!({"number": 1, "repository": null}),
         json!({"number": 1, "repository": {"nameWithOwner": null}}),
+        json!({"number": 1, "repository": {"name": "y", "owner": {"login": "x"}}}),
+        json!({"number": 1, "repository": {"name": "y", "url": "https://github.com/o/r"}}),
+        json!({"number": 1, "repository": {"owner": {"login": "x"}}}),
+        json!({"number": 1, "repository": {"full_name": "x/y"}}),
+        json!({"number": 1, "repository": {"fullName": "x/y"}}),
+        json!({"number": 1, "repository": {"html_url": "https://github.com/x/y"}}),
         json!({"number": 1, "repository": {"url": "https://github.com/x/y"}}),
         json!({"number": 1, "repository": {"url": "https://ghe.example/o/r"}}),
         json!({"number": 1, "repository": {"nameWithOwner": "bad"}}),
@@ -394,7 +407,7 @@ fn annotate_checks_every_identity_even_with_a_repository() {
         json!({"number": 1, "url": "https://github.com/x/y/issues/1"}),
         json!({"number": 1, "url": "https://github.com/o/r/issues/2"}),
     ] {
-        let input = json!([{"number": 2}, bad]).to_string();
+        let input = json!([first, bad]).to_string();
         let error = annotate_issues(&store, &input, Some(&repo)).unwrap_err();
         assert_eq!(error.to_string(), "row 2", "{input}: {error:#}");
     }
