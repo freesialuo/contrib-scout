@@ -893,7 +893,7 @@ fn stdin_accepts_one_guarded_entry_with_or_without_a_bom() {
 
 #[test]
 fn sqlite_uri_directories_are_left_to_sqlite() {
-    let dir = temp_dir("uri-directories");
+    let dir = temp_dir("uri-%41#directories");
     let db = dir.join("boards/state.db");
     let mark = ["--agent", "a", "mark", "o/r", "--status", "wip"];
     // Plain paths still create their parents.
@@ -912,7 +912,13 @@ fn sqlite_uri_directories_are_left_to_sqlite() {
     assert_eq!(code, Some(0), "{out}");
     assert_eq!(out["marks"][0]["target"], "o/r");
 
-    let path = db.to_str().unwrap().replace('\\', "/");
+    let path = db
+        .to_str()
+        .unwrap()
+        .replace('\\', "/")
+        .replace('%', "%25")
+        .replace('?', "%3F")
+        .replace('#', "%23");
     let absolute = format!("file:/{}?mode=rw", path.trim_start_matches('/'));
     let (code, out) = invoke(&absolute, &["unmark", "o/r"]);
     assert_eq!(code, Some(0), "{out}");
