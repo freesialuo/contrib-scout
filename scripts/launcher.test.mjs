@@ -28,10 +28,20 @@ function stageLauncher(t, { withBinary = true } = {}) {
   return launcher;
 }
 
+// Match the staged target and let the launcher reach spawn even on a musl host.
+function launcherArgs(launcher) {
+  const preload = join(dirname(launcher), 'host.cjs');
+  writeFileSync(preload, `
+    Object.defineProperty(process, 'platform', { value: '${process.platform}' });
+    process.report.getReport = () => ({ header: { glibcVersionRuntime: '2.31' } });
+  `);
+  return ['--require', preload, launcher];
+}
+
 test('passes through native exit codes', t => {
-  const launcher = stageLauncher(t);
+  const args = launcherArgs(stageLauncher(t));
   for (const code of [0, 1, 2, 7]) {
-    const result = spawnSync(process.execPath, [launcher, '-e', `process.exit(${code})`]);
+    const result = spawnSync(process.execPath, [...args, '-e', `process.exit(${code})`]);
     assert.equal(result.status, code, result.stderr?.toString());
   }
 });
@@ -39,14 +49,14 @@ test('passes through native exit codes', t => {
 test('reports an unsupported target', t => {
   const launcher = stageLauncher(t);
   writeFileSync(join(dirname(launcher), '..', 'targets.json'), '{}');
-  const result = spawnSync(process.execPath, [launcher], { encoding: 'utf8' });
+  const result = spawnSync(process.execPath, launcherArgs(launcher), { encoding: 'utf8' });
   assert.equal(result.status, 1);
   assert.ok(result.stderr.includes(`no bundled binary for ${process.platform}-${process.arch}`));
 });
 
 test('reports a missing bundled executable', t => {
-  const launcher = stageLauncher(t, { withBinary: false });
-  const result = spawnSync(process.execPath, [launcher], { encoding: 'utf8' });
+  const args = launcherArgs(stageLauncher(t, { withBinary: false }));
+  const result = spawnSync(process.execPath, args, { encoding: 'utf8' });
   assert.equal(result.status, 1);
   assert.match(result.stderr, /could not start its .* binary: .*ENOENT/);
 });
@@ -65,9 +75,9 @@ test('reports the glibc requirement on musl Linux', t => {
 
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   test(`forwards ${signal} to the native process and waits for its exit`, { skip: process.platform === 'win32' }, async t => {
-    const launcher = stageLauncher(t);
+    const args = launcherArgs(stageLauncher(t));
     const stub = "require('node:fs').writeSync(1, String(process.pid)); setTimeout(() => process.exit(99), 10000)";
-    const child = spawn(process.execPath, [launcher, '-e', stub], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const child = spawn(process.execPath, [...args, '-e', stub], { stdio: ['ignore', 'pipe', 'inherit'] });
     const exit = once(child, 'exit');
     for await (const chunk of child.stdout) {
       const pid = Number(chunk.toString().trim());
