@@ -719,6 +719,9 @@ fn a_changed_mark_stops_the_whole_file() {
     let copy = "INSERT INTO marks SELECT repo, 2, status, note, tags, agent, marked_at FROM marks";
     other.execute(copy, []).unwrap();
     let second = &run(&db, &["marks", "o/r#2"]).1["marks"][0];
+    let snapshots = db.with_file_name("snapshots.json");
+    std::fs::write(&snapshots, json!([first, second]).to_string()).unwrap();
+    let remove = ["unmark", "--file", snapshots.to_str().unwrap()];
     let file = db.with_file_name("marks.json");
     let entries = json!([
         {"target":"o/r#1","status":"wip","if_unchanged":first},
@@ -749,6 +752,15 @@ fn a_changed_mark_stops_the_whole_file() {
                 })
             )
         );
+        assert_eq!(run(&db, &["marks", "o/r#1", "o/r#2"]).1, before);
+
+        let (code, conflict) = run(&db, &remove);
+        assert_eq!(code, Some(1), "{conflict}");
+        assert_eq!(conflict["code"], "mark_conflict");
+        assert_eq!(conflict["entry"], 2);
+        assert_eq!(conflict["target"], "o/r#2");
+        assert_eq!(conflict.get("current"), Some(&before["marks"][1]));
+        assert!(conflict.get("removed").is_none());
         assert_eq!(run(&db, &["marks", "o/r#1", "o/r#2"]).1, before);
     }
 }
@@ -982,6 +994,73 @@ fn if_unmarked_leaves_any_mark_alone_even_the_writers_own() {
         }
         assert_eq!(&run(&db, &["marks"]).1["marks"][0], current);
     }
+}
+
+#[test]
+fn unmark_file_checks_the_second_mark_under_the_write_lock() {
+    let (db, first) = shortlist("late-removal", "o/r#1");
+    let other = rusqlite::Connection::open(&db).unwrap();
+    let copy = "INSERT INTO marks SELECT repo, 2, status, note, tags, agent, marked_at FROM marks";
+    other.execute(copy, []).unwrap();
+    let file = db.with_file_name("snapshots.json");
+    std::fs::write(&file, run(&db, &["marks"]).1["marks"].to_string()).unwrap();
+    let unmark = ["unmark", "--file", file.to_str().unwrap()];
+    let sql = "UPDATE marks SET note = 'new' WHERE number = 2";
+    let [(code, conflict)] = behind_a_writer(&db, sql, [("b", &unmark)]);
+    assert_eq!(code, Some(1), "{conflict}");
+    assert_eq!(conflict["code"], "mark_conflict");
+    assert_eq!(conflict["entry"], 2);
+    assert_eq!(conflict["target"], "o/r#2");
+    assert_eq!(conflict["current"]["note"], "new");
+    let after = run(&db, &["marks"]).1;
+    assert_eq!(after["marks"], json!([first, conflict["current"]]));
+}
+
+#[test]
+fn unmark_file_uses_stored_keys_even_when_they_look_like_clone_paths() {
+    let (db, keep) = shortlist("saved-keys", "o/r#1");
+    let targets = ["o/r.GIT#1", "o/r.git.git#2", "o/r.GIT", "www.www.www.o/r"];
+    let (code, written) = run(
+        &db,
+        &[
+            &["--agent", "a", "mark"][..],
+            &targets,
+            &["--status", "wip"],
+        ]
+        .concat(),
+    );
+    assert_eq!(code, Some(0), "{written}");
+    assert_eq!(
+        written["marked"],
+        json!(["o/r.git#1", "o/r.git#2", "o/r.git", "www.o/r"])
+    );
+    let saved = &run(&db, &[&["marks"][..], &targets].concat()).1["marks"];
+    assert_eq!(saved.as_array().unwrap().len(), targets.len());
+    let file = db.with_file_name("snapshots.json");
+    std::fs::write(&file, saved.to_string()).unwrap();
+    let removed = run(&db, &["unmark", "--file", file.to_str().unwrap()]);
+    assert_eq!(removed, (Some(0), json!({"removed": saved})));
+    assert_eq!(run(&db, &["marks"]).1["marks"], json!([keep]));
+}
+
+#[test]
+fn unmark_file_removes_only_the_saved_marks_in_input_order() {
+    let (db, unrelated) = shortlist("unmark-file", "o/r#2");
+    let output = command(&db)
+        .args(["--agent", "a", "mark", "o/r", "o/r#1", "--status", "info"])
+        .args(["--note", r#"检查 "测试""#, "--tag", "offline"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let mut saved = run(&db, &["marks", "o/r", "o/r#1"]).1;
+    let marks = saved["marks"].as_array_mut().unwrap();
+    assert_eq!(marks.len(), 2);
+    marks.reverse();
+    let file = db.with_file_name("snapshots.json");
+    std::fs::write(&file, format!("\u{feff}{}", saved["marks"])).unwrap();
+    let removed = run(&db, &["unmark", "--file", file.to_str().unwrap()]);
+    assert_eq!(removed, (Some(0), json!({"removed": saved["marks"]})));
+    assert_eq!(run(&db, &["marks"]).1["marks"], json!([unrelated]));
 }
 
 #[test]

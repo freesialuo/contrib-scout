@@ -62,12 +62,22 @@ impl std::error::Error for MarkConflict {}
 #[serde(deny_unknown_fields)]
 pub struct Mark {
     pub target: String,
+    #[serde(deserialize_with = "saved_status")]
     pub status: Status,
     pub note: String,
     pub tags: Vec<String>,
     pub agent: String,
     /// UTC, as `2026-01-02T03:04:05Z`.
     pub marked_at: String,
+}
+
+// A saved status is a string. Serde's enum decoder also accepts {"wip":null}.
+fn saved_status<'de, D: serde::Deserializer<'de>>(field: D) -> Result<Status, D::Error> {
+    use serde::Deserialize;
+
+    String::deserialize(field)?
+        .parse()
+        .map_err(serde::de::Error::custom)
 }
 
 // The CLI prints the whole error chain. rusqlite's source repeats the SQLite
@@ -234,19 +244,36 @@ impl Store {
     /// Removes the marks on `targets` and returns them. For a single target,
     /// `expected` can require the mark the caller read.
     pub fn unmark(&mut self, targets: &[Target], expected: Option<&Expected>) -> Result<Vec<Mark>> {
+        self.remove(targets.iter().map(|target| (target, expected, None)))
+    }
+
+    pub fn unmark_batch(&mut self, entries: &[(Target, Expected)]) -> Result<Vec<Mark>> {
+        self.remove(
+            entries
+                .iter()
+                .enumerate()
+                .map(|(i, (target, expected))| (target, Some(expected), Some(i + 1))),
+        )
+    }
+
+    fn remove<'a>(
+        &mut self,
+        entries: impl IntoIterator<Item = (&'a Target, Option<&'a Expected>, Option<usize>)>,
+    ) -> Result<Vec<Mark>> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut removed = Vec::new();
-        for target in targets {
-            let current = read_target(&tx, target, expected.is_some())?;
-            check(target, expected, &current)?;
-            removed.extend(current);
-            let (repo, number) = columns(target);
-            tx.execute(
-                "DELETE FROM marks WHERE repo = ?1 AND number = ?2",
-                params![repo, number],
-            )?;
+        for (target, expected, entry) in entries {
+            let result = remove_target(&tx, target, expected);
+            if entry.is_some() {
+                removed.extend(result.with_context(|| Location {
+                    entry,
+                    target: Some(target.to_string()),
+                })?);
+            } else {
+                removed.extend(result?);
+            }
         }
         tx.commit()?;
         Ok(removed)
@@ -290,6 +317,21 @@ impl Store {
             ),
         }
     }
+}
+
+fn remove_target(
+    tx: &rusqlite::Transaction<'_>,
+    target: &Target,
+    expected: Option<&Expected>,
+) -> Result<Option<Mark>> {
+    let current = read_target(tx, target, expected.is_some())?;
+    check(target, expected, &current)?;
+    let (repo, number) = columns(target);
+    tx.execute(
+        "DELETE FROM marks WHERE repo = ?1 AND number = ?2",
+        params![repo, number],
+    )?;
+    Ok(current)
 }
 
 fn check(target: &Target, expected: Option<&Expected>, current: &Option<Mark>) -> Result<()> {

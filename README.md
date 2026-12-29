@@ -199,6 +199,20 @@ $before | contrib-scout mark owner/repo#12 --status wip --keep-details --if-unch
 
 All these checks run in the write transaction and compare every field, so even a note edited in the same second counts as a change. A match gives the usual answer. Otherwise the command changes nothing and exits 1. The JSON error includes `"code":"mark_conflict"`, the normalized `target` and `current`, the mark at the time of the check or `null` if it was removed. Only a batch has an `entry` number. Without a check, writes and removals remain unconditional.
 
+### Remove a group of marks together
+
+To withdraw a handoff only while both marks still match, save the `.marks` array when you review them. Check the targets and writers before using the file. In Bash with `jq`, this saves a pair only if both marks were found.
+
+```sh
+contrib-scout marks owner/repo#12 owner/repo#14 | jq -e '.marks | select(length == 2)' > ~/agent-7-handoff.json
+# Later, if you cancel the handoff
+contrib-scout unmark --file ~/agent-7-handoff.json
+```
+
+Give `unmark --file` a nonempty UTF-8 JSON array of complete marks, each with its original `target`, `status`, `note`, `tags`, `agent` and `marked_at`. Each target can appear once. Leave out positional targets and `--if-unchanged`.
+
+Only the listed marks are removed. The answer lists them in `removed` in file order. If any mark changed or disappeared, nothing is removed. The `mark_conflict` error identifies the first mismatch by `entry` (starting at 1) and `target`, with the current mark or `null` in `current`.
+
 ### Where the marks are
 
 By default, all marks are in one SQLite file:

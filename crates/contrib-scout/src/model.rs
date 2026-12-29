@@ -77,6 +77,12 @@ impl FromStr for Repo {
     fn from_str(input: &str) -> Result<Self> {
         let path = strip_url(input);
         let path = path.strip_suffix(".git").unwrap_or(path);
+        Self::from_path(path, input)
+    }
+}
+
+impl Repo {
+    fn from_path(path: &str, input: &str) -> Result<Self> {
         let Some((owner, name)) = path.split_once('/') else {
             bail!("expected owner/repo, got {input:?}");
         };
@@ -109,6 +115,20 @@ impl IssueNumber {
 pub enum Target {
     Repo(Repo),
     Issue(Repo, IssueNumber),
+}
+
+impl Target {
+    /// A stored key is already a path. A leading `www.` or trailing `.git`
+    /// belongs to the name, even if it would be stripped from a pasted URL.
+    pub fn from_key(input: &str) -> Result<Self> {
+        match input.split_once('#') {
+            Some((path, number)) => Ok(Self::Issue(
+                Repo::from_path(path, input)?,
+                parse_number(number, input)?,
+            )),
+            None => Ok(Self::Repo(Repo::from_path(input, input)?)),
+        }
+    }
 }
 
 impl fmt::Display for Target {
