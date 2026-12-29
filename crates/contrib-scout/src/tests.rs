@@ -1181,6 +1181,15 @@ fn tag_edits_require_keep_details_and_disjoint_valid_tags() {
             parse(&args).err().unwrap().kind(),
             ErrorKind::MissingRequiredArgument
         );
+        // Clap waives a required flag that conflicts with one given, and --note
+        // conflicts with --keep-details: the note would be dropped silently.
+        assert_eq!(
+            parse(&[&args[..], &["--note", "new"]].concat())
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::ArgumentConflict
+        );
         args.push("--keep-details");
         assert!(call(&path, &args[1..])
             .unwrap_err()

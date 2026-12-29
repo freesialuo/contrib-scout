@@ -96,10 +96,10 @@ enum Command {
         #[arg(long, conflicts_with_all = ["file", "stdin", "note", "tags"])]
         keep_details: bool,
         /// Add a tag to each existing mark with --keep-details. Repeatable.
-        #[arg(long, value_name = "TAG", requires = "keep_details", conflicts_with_all = ["batch", "if_unmarked", "tags"])]
+        #[arg(long, value_name = "TAG", requires = "keep_details", conflicts_with_all = ["batch", "if_unmarked", "note", "tags"])]
         add_tag: Vec<String>,
         /// Remove a tag from each existing mark with --keep-details. Repeatable.
-        #[arg(long, value_name = "TAG", requires = "keep_details", conflicts_with_all = ["batch", "if_unmarked", "tags"])]
+        #[arg(long, value_name = "TAG", requires = "keep_details", conflicts_with_all = ["batch", "if_unmarked", "note", "tags"])]
         remove_tag: Vec<String>,
         /// Replace one target only if its mark still matches this complete JSON
         /// object from marks, search or written. Use - to read it from stdin.
