@@ -11,7 +11,7 @@ mod mark;
 mod model;
 mod store;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use model::{IssueNumber, Repo, Status, Target};
@@ -38,6 +38,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Add current local marks to a JSON array on stdin, without calling `gh`.
+    #[command(subcommand)]
+    Annotate(Annotation),
     /// `gh search repos` or `gh search issues`, with the marks on each result.
     ///
     /// Everything after `repos` or `issues` goes to `gh search` unchanged, so
@@ -137,6 +140,20 @@ enum Command {
     },
     /// Tags in use, with counts: reuse these before inventing synonyms.
     Tags,
+}
+
+#[derive(Subcommand)]
+enum Annotation {
+    /// Refresh mark and repo_mark on each issue, keeping order and repeats.
+    ///
+    /// Read a JSON array from stdin. Each object needs a positive integer
+    /// `number` and either `repository.nameWithOwner` or --repo. Issue and
+    /// repository URLs must agree with these fields and point to github.com.
+    Issues {
+        /// Use this owner/repo for every issue.
+        #[arg(long, value_parser = issue_repo)]
+        repo: Option<Repo>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -284,6 +301,12 @@ fn run(cli: Cli) -> Result<String> {
 
 fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<String> {
     let out = match command {
+        Command::Annotate(Annotation::Issues { repo }) => {
+            let input =
+                std::io::read_to_string(std::io::stdin()).context("reading issues from stdin")?;
+            let results = annotate_issues(&store, &input, repo.as_ref())?;
+            return Ok(Value::Array(results).to_string());
+        }
         Command::Search { kind, args } => {
             let program = std::env::var_os("CONTRIB_SCOUT_GH").unwrap_or_else(|| "gh".into());
             let (results, hidden) = search(&store, kind, &args, |args| gh::run(&program, args))?;
@@ -475,8 +498,6 @@ fn search(
     if let Some(filter) = words.iter().find(ours) {
         bail!("{filter} goes before `--`: behind it, gh would search for it as a word");
     }
-    let hide = flags.iter().any(|arg| ours(&arg));
-    let only_unmarked = flags.iter().any(|arg| arg == "--only-unmarked");
     let fields = if flags
         .iter()
         .any(|arg| arg == "--json" || arg.starts_with("--json="))
@@ -502,28 +523,107 @@ fn search(
     let Ok(Value::Array(results)) = serde_json::from_slice(&printed) else {
         return Err(not_results());
     };
-    let skipped = |mark: &Option<Mark>| mark.as_ref().is_some_and(|m| m.status == Status::Skip);
-    let mut shown = Vec::new();
-    let mut hidden = 0;
-    // Only hold the snapshot while annotating the results, never while waiting for gh.
-    let snapshot = store.read_snapshot()?;
-    for mut result in results {
+    annotate(store, results, flags, |_, result| {
         let (repo, number) = match kind {
             Kind::Repos => (&result["fullName"], None),
             Kind::Issues => (
                 &result["repository"]["nameWithOwner"],
-                Some(
-                    result["number"]
-                        .as_i64()
-                        .and_then(IssueNumber::new)
-                        .ok_or_else(not_results)?,
-                ),
+                Some(issue_number(result).ok_or_else(not_results)?),
             ),
         };
         let repo: Repo = repo
             .as_str()
             .and_then(|name| name.parse().ok())
             .ok_or_else(not_results)?;
+        Ok((repo, number))
+    })
+}
+
+fn issue_number(row: &Value) -> Option<IssueNumber> {
+    row["number"].as_i64().and_then(IssueNumber::new)
+}
+
+fn github_url(text: &str) -> bool {
+    let text = text.trim();
+    let path = text.split_once("://").map_or(text, |(_, path)| path);
+    path.split_once('/').is_some_and(|(host, _)| {
+        host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("www.github.com")
+    })
+}
+
+fn checked_url(value: &Value) -> Result<&str> {
+    value
+        .as_str()
+        .filter(|s| github_url(s))
+        .context("expected a github.com URL")
+}
+
+fn issue_repo(name: &str) -> Result<Repo> {
+    if name.contains("://") && !github_url(name) {
+        bail!("expected a github.com repository");
+    }
+    name.parse()
+}
+
+fn issue_identity(row: &Value, repo: Option<&Repo>) -> Result<(Repo, IssueNumber)> {
+    if !row.is_object() {
+        bail!("expected an issue object");
+    }
+    let number = issue_number(row).context("expected a positive integer issue number")?;
+    let repo = match row.get("repository") {
+        Some(repository) => {
+            let name = repository["nameWithOwner"]
+                .as_str()
+                .context("expected repository.nameWithOwner")?;
+            let named = issue_repo(name)?;
+            if repo.is_some_and(|r| *r != named) {
+                bail!("repository.nameWithOwner {name:?} conflicts with --repo");
+            }
+            if let Some(url) = repository.get("url") {
+                if checked_url(url)?.parse::<Repo>()? != named {
+                    bail!("repository.url does not match {named}");
+                }
+            }
+            named
+        }
+        None => repo
+            .context("missing repository.nameWithOwner or --repo")?
+            .clone(),
+    };
+    if let Some(url) = row.get("url") {
+        if checked_url(url)?.parse::<Target>()? != Target::Issue(repo.clone(), number) {
+            bail!("url does not match {repo}#{}", number.get());
+        }
+    }
+    Ok((repo, number))
+}
+
+fn annotate_issues(store: &Store, input: &str, repo: Option<&Repo>) -> Result<Vec<Value>> {
+    let rows = serde_json::from_str(input.strip_prefix('\u{feff}').unwrap_or(input))
+        .context("expected a JSON array of issues on stdin")?;
+    let (results, _) = annotate(store, rows, &[], |position, row| {
+        let (repo, number) =
+            issue_identity(row, repo).with_context(|| format!("row {position}"))?;
+        Ok((repo, Some(number)))
+    })?;
+    Ok(results)
+}
+
+/// Only hold the snapshot while annotating, never while waiting for gh or stdin.
+fn annotate(
+    store: &Store,
+    results: Vec<Value>,
+    flags: &[String],
+    identify: impl Fn(usize, &Value) -> Result<(Repo, Option<IssueNumber>)>,
+) -> Result<(Vec<Value>, usize)> {
+    let hide = flags.iter().any(|arg| FILTERS.contains(&arg.as_str()));
+    let only_unmarked = flags.iter().any(|arg| arg == "--only-unmarked");
+    let skipped = |mark: &Option<Mark>| mark.as_ref().is_some_and(|m| m.status == Status::Skip);
+    let mut shown = Vec::new();
+    let mut hidden = 0;
+    let snapshot = store.read_snapshot()?;
+    for (i, mut result) in results.into_iter().enumerate() {
+        let (repo, number) = identify(i + 1, &result)?;
         let repo_mark = store.mark(&Target::Repo(repo.clone()))?;
         let mark = match number {
             Some(number) => store.mark(&Target::Issue(repo, number))?,

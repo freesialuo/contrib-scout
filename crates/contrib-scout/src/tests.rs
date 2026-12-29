@@ -327,6 +327,59 @@ fn results_keep_gh_order_and_fields_and_get_their_marks() {
 }
 
 #[test]
+fn annotate_refreshes_repeated_issues_from_one_snapshot() {
+    let path = wal_db("annotate-snapshot");
+    call(&path, &["mark", "o/r", "--status", "info", "--note", "old"]).unwrap();
+    let store = Store::open(&path).unwrap();
+    let repo = "O/R".parse().unwrap();
+    let input = r#"[
+        {"number":1,"mark":"stale","repo_mark":null},
+        {"number":1,"url":"https://github.com/o/r/issues/1","labels":["bug"]}
+    ]"#;
+    write_after_first_read(&path, &["mark", "o/r", "o/r#1", "--status", "wip"]);
+    let rows = annotate_issues(&store, input, Some(&repo)).unwrap();
+    assert_eq!(rows[0]["repo_mark"]["note"], "old");
+    assert_eq!(rows[1]["repo_mark"], rows[0]["repo_mark"]);
+    assert_eq!(rows[0]["mark"], Value::Null);
+    assert_eq!(rows[1]["mark"], Value::Null);
+    assert_eq!(rows[1]["labels"], json!(["bug"]));
+    let saved = serde_json::to_string(&rows).unwrap();
+    for row in annotate_issues(&store, &saved, Some(&repo)).unwrap() {
+        assert_eq!(row["repo_mark"]["status"], "wip");
+        assert_eq!(row["mark"]["target"], "o/r#1");
+    }
+}
+
+#[test]
+fn annotate_checks_every_identity_even_with_a_repository() {
+    let store = Store::open(&db_path("annotate-invalid")).unwrap();
+    let repo = "o/r".parse().unwrap();
+    for bad in [
+        json!(null),
+        json!([]),
+        json!({}),
+        json!({"number": "1"}),
+        json!({"number": 1.5}),
+        json!({"number": 0}),
+        json!({"number": -1}),
+        json!({"number": i64::MAX as u64 + 1}),
+        json!({"number": 1, "repository": null}),
+        json!({"number": 1, "repository": {"nameWithOwner": "bad"}}),
+        json!({"number": 1, "repository": {"nameWithOwner": "x/y"}}),
+        json!({"number": 1, "repository": {"nameWithOwner": "https://o/r"}}),
+        json!({"number": 1, "repository": {"nameWithOwner": "o/r", "url": "https://ghe.example/o/r"}}),
+        json!({"number": 1, "repository": {"nameWithOwner": "o/r", "url": "https://github.com/x/y"}}),
+        json!({"number": 1, "url": "https://github.com.example/o/r/issues/1"}),
+        json!({"number": 1, "url": "https://github.com/x/y/issues/1"}),
+        json!({"number": 1, "url": "https://github.com/o/r/issues/2"}),
+    ] {
+        let input = json!([{"number": 2}, bad]).to_string();
+        let error = annotate_issues(&store, &input, Some(&repo)).unwrap_err();
+        assert_eq!(error.to_string(), "row 2", "{input}: {error:#}");
+    }
+}
+
+#[test]
 fn search_uses_one_snapshot_for_repeated_repositories() {
     let path = wal_db("search-snapshot");
     call(&path, &["mark", "o/r", "--status", "info", "--note", "old"]).unwrap();
