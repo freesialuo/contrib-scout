@@ -64,7 +64,15 @@ test('queued publications preserve the newest version of each npm channel', asyn
   }
 });
 
-test('rechecks npm against the tested tarball before making a draft public', t => {
+test('first-release instructions publish through the verified release-assets path', () => {
+  const guide = readFileSync(new URL('../docs/releasing.md', import.meta.url), 'utf8');
+  const firstRelease = guide.split('## First release of a new package')[1];
+  assert.match(firstRelease, /gh run download "\$run_id" -n release-assets -D "\$assets"/);
+  assert.match(firstRelease, /node scripts\/github-release\.mjs publish "\$tag" "\$assets"/);
+  assert.doesNotMatch(firstRelease, /gh release edit/);
+});
+
+test('requires the tested assets in the draft and matching npm integrity before publication', t => {
   const dir = mkdtempSync(join(tmpdir(), 'contrib-scout-publish-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const directory = join(dir, 'assets');
@@ -88,7 +96,7 @@ test('rechecks npm against the tested tarball before making a draft public', t =
   const remote = assets.map(({ name, sha256 }) => ({ name, digest: `sha256:${sha256}` }));
   const preload = join(dir, 'fake.cjs');
   writeFileSync(preload, `
-    const release = { draft: process.env.DRAFT === 'true', assets: ${JSON.stringify(remote)} };
+    const release = { draft: process.env.DRAFT === 'true', assets: JSON.parse(process.env.ASSETS) };
     require('node:child_process').execFileSync = (command, args) => {
       if (command !== 'gh') throw new Error(command);
       if (args[1] === '--paginate') return JSON.stringify(release);
@@ -106,9 +114,17 @@ test('rechecks npm against the tested tarball before making a draft public', t =
       return Response.json({ versions, 'dist-tags': {} });
     };
   `);
-  const run = (value, draft = true) => spawnSync(process.execPath,
+  const run = (value, { draft = true, assets = remote } = {}) => spawnSync(process.execPath,
     ['--require', preload, 'scripts/github-release.mjs', 'publish', tag, directory],
-    { cwd: new URL('../', import.meta.url), encoding: 'utf8', env: { INTEGRITY: value, DRAFT: String(draft) } });
+    { cwd: new URL('../', import.meta.url), encoding: 'utf8',
+      env: { INTEGRITY: value, DRAFT: String(draft), ASSETS: JSON.stringify(assets) } });
+  const [archive, ...rest] = remote;
+  for (const assets of [rest, [{ ...archive, digest: `sha256:${'0'.repeat(64)}` }, ...rest]]) {
+    const result = run(integrity, { assets });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /must hold the tested assets/);
+    assert.doesNotMatch(result.stdout, /LOOKUP|EDIT/);
+  }
   for (const [value, message] of [['', /not published/], ['different', /different tarball/], ['error', /HTTP 503/]]) {
     const result = run(value);
     assert.equal(result.status, 1, result.stderr);
@@ -118,7 +134,20 @@ test('rechecks npm against the tested tarball before making a draft public', t =
   const matching = run(integrity);
   assert.equal(matching.status, 0, matching.stderr);
   assert.match(matching.stdout, /LOOKUP.*EDIT/s);
-  const published = run('', false);
+  const published = run('', { draft: false });
   assert.equal(published.status, 0, published.stderr);
   assert.doesNotMatch(published.stdout, /LOOKUP|EDIT/);
+
+  const localArchive = join(directory, archive.name);
+  writeFileSync(localArchive, 'changed');
+  const changed = run(integrity);
+  assert.equal(changed.status, 1, changed.stderr);
+  assert.match(changed.stderr, /SHA256SUMS does not match/);
+  assert.doesNotMatch(changed.stdout, /LOOKUP|EDIT/);
+
+  rmSync(localArchive);
+  const missing = run(integrity);
+  assert.equal(missing.status, 1, missing.stderr);
+  assert.match(missing.stderr, /Unexpected release assets/);
+  assert.doesNotMatch(missing.stdout, /LOOKUP|EDIT/);
 });

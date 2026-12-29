@@ -68,22 +68,32 @@ The release needs, once per repository:
 
 ## First release of a new package
 
-npm only accepts a trusted publisher for a package that already exists, so the first version is published by hand, from the tarball the workflow built and tested. You need npm CLI 11.15.0 or later (`npm install -g npm@^11.15.0`) and 2FA on your npm account.
+npm only accepts a trusted publisher for a package that already exists, so publish the first tarball by hand. Use a clean clone, Bash, Git, Node.js 22 or later with a compatible npm CLI 11.15.0 or later, `tar`, and GNU `sha256sum`. Sign in to `gh` with access to read Actions artifacts and write releases. The setup in step 5 also needs repository administration access. Your npm account needs permission to publish the package and complete 2FA.
 
 1. Leave `NPM_TRUSTED_PUBLISHING_ENABLED` unset and push the first tag (see [Cutting a release](#cutting-a-release)). The run builds everything and stops at a private draft release.
-2. Download the tested tarball from that run and check it:
+2. In the **Release** workflow, find the successful run that staged the draft for this tag. Set `run_id` to its numeric Actions run ID and `tag` to the exact tag. From the root of the clone, check out the tagged scripts and confirm the run used that commit. Use the same shell for the remaining steps and continue only after each command succeeds.
 
    ```sh
-   gh run download <run-id> -n npm-package
-   node scripts/npm-release.mjs verify vX.Y.Z freesialuo-contrib-scout-X.Y.Z.tgz
+   export GH_REPO=freesialuo/contrib-scout
+   run_id=123456789
+   tag=vX.Y.Z
+   git fetch origin "refs/tags/$tag:refs/tags/$tag"
+   git switch --detach "refs/tags/$tag"
+   test "$(git rev-parse HEAD)" = "$(gh run view "$run_id" --json headSha --jq .headSha)"
+
+   assets=$(mktemp -d)
+   gh run download "$run_id" -n release-assets -D "$assets"
+   (cd "$assets" && sha256sum --check --strict SHA256SUMS)
+   tarball="$assets/freesialuo-contrib-scout-${tag#v}.tgz"
+   GITHUB_REPOSITORY="$GH_REPO" node scripts/npm-release.mjs verify "$tag" "$tarball"
    ```
 
-   Its SHA-256 must match the tarball's line in the draft release's `SHA256SUMS`.
+   For a renamed package, use its packed filename for `tarball`. Keep this original `release-assets` directory through step 6. It contains the tested npm tarball, all five native archives and their checksum list.
 3. Log in and publish that exact file. npm asks for 2FA in the browser:
 
    ```sh
    npm login
-   npm publish freesialuo-contrib-scout-X.Y.Z.tgz --access public
+   npm publish "$tarball" --access public
    ```
 
    For a prerelease version (`X.Y.Z-rc.1`), npm requires an explicit dist-tag: add `--tag next`, which is what the workflow uses for prereleases.
@@ -104,11 +114,13 @@ npm only accepts a trusted publisher for a package that already exists, so the f
    ```
 
    Or create the environment under the repository's **Settings → Environments**.
-6. Make the draft public. Do not re-run the workflow for this version:
+6. From the same tagged checkout, run the **release** job's publication command against the original Actions artifact.
 
    ```sh
-   gh release edit vX.Y.Z --tag vX.Y.Z --verify-tag --draft=false
+   node scripts/github-release.mjs publish "$tag" "$assets"
    ```
+
+   The command checks the local files against `SHA256SUMS`, compares every expected asset and digest with the draft on GitHub, and verifies this version's npm integrity against the downloaded tarball before it publishes the draft. If npm is still propagating, retry the same command once the version is available. For differing assets or integrity, keep the draft private and follow [Manual recovery](#manual-recovery).
 
 From the next version on, pushing a tag releases to both GitHub and npm.
 
