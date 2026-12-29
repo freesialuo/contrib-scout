@@ -71,9 +71,10 @@ The release needs, once per repository:
 npm only accepts a trusted publisher for a package that already exists, so publish the first tarball by hand. Use a clean clone, Bash, Git, Node.js 22 or later with a compatible npm CLI 11.15.0 or later, `tar`, and GNU `sha256sum`. Sign in to `gh` with access to read Actions artifacts and write releases. The setup in step 5 also needs repository administration access. Your npm account needs permission to publish the package and complete 2FA.
 
 1. Leave `NPM_TRUSTED_PUBLISHING_ENABLED` unset and push the first tag (see [Cutting a release](#cutting-a-release)). The run builds everything and stops at a private draft release.
-2. In the **Release** workflow, find the successful run that staged the draft for this tag. Set `run_id` to its numeric Actions run ID and `tag` to the exact tag. From the root of the clone, check out the tagged scripts and confirm the run used that commit. Use the same shell for the remaining steps and continue only after each command succeeds.
+2. In the **Release** workflow, find the successful run that staged the draft for this tag. Set `run_id` to its numeric Actions run ID and `tag` to the exact tag. From the root of the clone, check out the tagged scripts and confirm the run used that commit. Use a fresh Bash session for the remaining steps. The first line stops that session if a command or pipeline fails.
 
    ```sh
+   set -eo pipefail
    export GH_REPO=freesialuo/contrib-scout
    run_id=123456789
    tag=vX.Y.Z
