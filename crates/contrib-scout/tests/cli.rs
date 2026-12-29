@@ -205,6 +205,10 @@ fn a_command_line_it_cannot_read_exits_2_and_a_refused_call_exits_1() {
         ("a", "bad\x1b[31m", "--note"),
         ("a\tb", "ok", "--agent"),
         ("a", "ok\t", "--note"),
+        ("a\u{2028}b", "ok", "--agent"),
+        ("a\u{2029}b", "ok", "--agent"),
+        ("a", "x\u{2028}y", "--note"),
+        ("a", "x\u{2029}y", "--note"),
     ] {
         let (code, answer) = run(
             &db,

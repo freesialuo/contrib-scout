@@ -486,7 +486,10 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
 }
 
 fn one_line<'a>(flag: &str, value: &'a str) -> Result<&'a str> {
-    if value.chars().any(char::is_control) {
+    if value
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
         bail!("{flag} must be one line without control characters");
     }
     Ok(value.trim())
