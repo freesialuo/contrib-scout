@@ -650,9 +650,14 @@ fn mark_file_can_keep_replace_and_start_marks_together() {
         {"target":"o/r#5","status":"shortlist","keep_details":true,"if_unmarked":true}
     ]);
     std::fs::write(&file, entries.to_string()).unwrap();
-    let out = call(&path, &args).unwrap();
+    let out = call(
+        &path,
+        &["mark", "--file", file.to_str().unwrap(), "--with-written"],
+    )
+    .unwrap();
     assert_eq!(out["replaced"], before["marks"]);
     let after = call(&path, &["marks"]).unwrap();
+    assert_eq!(out["written"], after["marks"]);
     let time = &after["marks"][0]["marked_at"];
     assert_ne!(time, &before["marks"][0]["marked_at"]);
     assert_eq!(
@@ -682,6 +687,12 @@ fn mark_file_rolls_back_when_kept_details_need_a_note() {
             std::fs::write(&file, entries.to_string()).unwrap();
             let error = call(&path, &["mark", "--file", file.to_str().unwrap()]).unwrap_err();
             let message = format!("{error:#}");
+            let preview = call(
+                &path,
+                &["mark", "--file", file.to_str().unwrap(), "--dry-run"],
+            )
+            .unwrap_err();
+            assert_eq!(format!("{preview:#}"), message);
             assert!(
                 message.contains(&format!("entry 2 ({target})")) && message.contains("note"),
                 "{message}"
@@ -770,6 +781,12 @@ fn mark_file_names_the_bad_entry_and_leaves_the_board_alone() {
         let entries = json!([{"target":"o/r#2","status":"shortlist"}, bad]);
         std::fs::write(&file, entries.to_string()).unwrap();
         let error = format!("{:#}", call(&path, &args).unwrap_err());
+        let preview = call(
+            &path,
+            &["mark", "--file", file.to_str().unwrap(), "--dry-run"],
+        )
+        .unwrap_err();
+        assert_eq!(format!("{preview:#}"), error);
         assert!(
             error.contains("entry 2") && error.contains(reason),
             "{error}"
@@ -815,7 +832,16 @@ fn mark_file_rolls_back_a_database_error_after_a_replacement() {
     ]"#,
     )
     .unwrap();
-    let error = call(&path, &["mark", "--file", file.to_str().unwrap()]).unwrap_err();
+    call(
+        &path,
+        &["mark", "--file", file.to_str().unwrap(), "--dry-run"],
+    )
+    .unwrap();
+    let error = call(
+        &path,
+        &["mark", "--file", file.to_str().unwrap(), "--with-written"],
+    )
+    .unwrap_err();
     let message = format!("{error:#}");
     assert!(
         message.contains("entry 2 (o/r#2)") && message.contains("second insert failed"),
@@ -825,7 +851,133 @@ fn mark_file_rolls_back_a_database_error_after_a_replacement() {
 }
 
 #[test]
+fn dry_run_shows_what_will_be_cleared_kept_or_added() {
+    let path = db_path("preview");
+    let file = path.with_file_name("marks.json");
+    call(
+        &path,
+        &[
+            "mark", "o/r#1", "o/r#2", "o/r#3", "--status", "info", "--note", "old", "--tag", "old",
+        ],
+    )
+    .unwrap();
+    let before = call(&path, &["marks"]).unwrap();
+    let entries = json!([
+        {"target":"https://github.com/O/R/issues/1","status":"wip","if_unchanged":before["marks"][0]},
+        {"target":"o/r#2","status":"wip","note":"","tags":[]},
+        {"target":"o/r#3","status":"skip","keep_details":true},
+        {"target":"o/r#4","status":"info","note":"  你好  ","tags":["Z","a","z"],"if_unmarked":true}
+    ]);
+    std::fs::write(&file, entries.to_string()).unwrap();
+    let out = call(
+        &path,
+        &["mark", "--file", file.to_str().unwrap(), "--dry-run"],
+    )
+    .unwrap();
+    let empty = json!({"status":"wip","note":"","tags":[],"agent":"a"});
+    assert_eq!(
+        out,
+        json!({"preview":[
+            {"entry":1,"target":"o/r#1","previous":before["marks"][0],"proposed":empty},
+            {"entry":2,"target":"o/r#2","previous":before["marks"][1],"proposed":empty},
+            {"entry":3,"target":"o/r#3","previous":before["marks"][2],
+             "proposed":{"status":"skip","note":"old","tags":["old"],"agent":"a"}},
+            {"entry":4,"target":"o/r#4","previous":null,
+             "proposed":{"status":"info","note":"你好","tags":["a","z"],"agent":"a"}}
+        ]})
+    );
+    assert_eq!(call(&path, &["marks"]).unwrap(), before);
+}
+
+#[test]
+fn dry_run_does_not_initialize_a_board() {
+    let path = db_path("preview-empty");
+    let file = path.with_file_name("marks.json");
+    std::fs::write(
+        &file,
+        r#"[{"target":"o/r","status":"wip","if_unmarked":true}]"#,
+    )
+    .unwrap();
+    let args = ["mark", "--file", file.to_str().unwrap(), "--dry-run"];
+    let dir = path.with_file_name("missing");
+    let preview = call(&dir.join("board.db"), &args).unwrap();
+    assert!(preview["preview"][0]["previous"].is_null());
+    assert!(!dir.exists());
+    std::fs::write(&path, []).unwrap();
+    assert_eq!(call(&path, &args).unwrap(), preview);
+    assert_eq!(std::fs::metadata(path).unwrap().len(), 0);
+}
+
+#[test]
+fn dry_run_reads_the_whole_batch_in_one_snapshot() {
+    let path = wal_db("preview-wal");
+    let file = path.with_file_name("marks.json");
+    call(&path, &["mark", "o/r#2", "--status", "wip"]).unwrap();
+    let old = call(&path, &["marks"]).unwrap()["marks"][0].clone();
+    let entries = json!([
+        {"target":"o/r#1","status":"wip"},
+        {"target":"o/r#2","status":"shortlist","if_unchanged":old}
+    ]);
+    std::fs::write(&file, entries.to_string()).unwrap();
+    write_after_first_read(&path, &["unmark", "o/r#2"]);
+    let out = call(
+        &path,
+        &["mark", "--file", file.to_str().unwrap(), "--dry-run"],
+    )
+    .unwrap();
+    assert_eq!(out["preview"][1]["previous"], old);
+    assert_eq!(call(&path, &["marks"]).unwrap()["total"], 0);
+}
+
+#[test]
+fn written_follows_input_order_beyond_the_listing_limit() {
+    let path = db_path("written");
+    let file = path.with_file_name("marks.json");
+    let entries: Vec<_> = (1..=106)
+        .rev()
+        .map(|n| {
+            json!({
+                "target":format!("https://github.com/O/R/issues/{n}"),
+                "status":"info","note":"  你好  ","tags":["Z","a","z"]
+            })
+        })
+        .collect();
+    std::fs::write(&file, json!(entries).to_string()).unwrap();
+    let out = call(
+        &path,
+        &["mark", "--file", file.to_str().unwrap(), "--with-written"],
+    )
+    .unwrap();
+    let all = call(&path, &["marks", "--limit", "0"]).unwrap();
+    let written = out["written"].as_array().unwrap();
+    assert_eq!(written.len(), 106);
+    for (i, mark) in written.iter().enumerate() {
+        assert_eq!(mark, &all["marks"][105 - i]);
+        assert_eq!(mark["target"], out["marked"][i]);
+        assert_eq!(mark["note"], "你好");
+        assert_eq!(mark["tags"], json!(["a", "z"]));
+    }
+}
+
+#[test]
 fn mark_batches_are_an_alternative_to_positional_marks() {
+    for args in [
+        &["cs", "mark", "o/r", "--status", "wip", "--dry-run"][..],
+        &["cs", "mark", "--stdin", "--dry-run", "--with-written"],
+        &[
+            "cs",
+            "mark",
+            "--file",
+            "batch",
+            "--dry-run",
+            "--with-written",
+        ],
+    ] {
+        assert_eq!(
+            parse(args).err().unwrap().kind(),
+            ErrorKind::ArgumentConflict
+        );
+    }
     let args = ["cs", "mark", "--file", "marks.json", "--stdin"];
     assert_eq!(
         parse(&args).err().unwrap().kind(),
@@ -851,6 +1003,7 @@ fn mark_batches_are_an_alternative_to_positional_marks() {
     }
     for args in [
         &["cs", "mark"][..],
+        &["cs", "mark", "--dry-run"],
         &["cs", "mark", "o/r"],
         &["cs", "mark", "--status", "wip"],
     ] {
@@ -890,12 +1043,21 @@ fn keep_details_uses_each_targets_own_note_and_tags() {
     let before = call(&path, &["marks"]).unwrap();
     let out = call(
         &path,
-        &["mark", "o/r", "o/r#2", "--status", "info", "--keep-details"],
+        &[
+            "mark",
+            "o/r",
+            "o/r#2",
+            "--status",
+            "info",
+            "--keep-details",
+            "--with-written",
+        ],
     )
     .unwrap();
     assert_eq!(out["marked"], json!(["o/r", "o/r#2"]));
     assert_eq!(out["replaced"], before["marks"]);
     let after = call(&path, &["marks"]).unwrap();
+    assert_eq!(out["written"], after["marks"]);
     for i in 0..2 {
         let old = &before["marks"][i];
         let new = &after["marks"][i];

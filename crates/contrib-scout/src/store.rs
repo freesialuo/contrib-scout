@@ -8,7 +8,7 @@
 use crate::mark::{Change, Expected, Location};
 use crate::model::{Repo, Status, Target};
 use anyhow::{anyhow, bail, Context, Result};
-use rusqlite::{params, Connection, ErrorCode, TransactionBehavior};
+use rusqlite::{params, Connection, ErrorCode, OpenFlags, TransactionBehavior};
 use serde::Serialize;
 use std::path::Path;
 use std::time::Duration;
@@ -120,6 +120,126 @@ pub fn explain(path: &Path, error: anyhow::Error) -> anyhow::Error {
     }
 }
 
+#[derive(Debug)]
+pub struct Write {
+    pub replaced: Vec<Mark>,
+    pub written: Option<Vec<Mark>>,
+}
+
+fn has_table(conn: &Connection, path: &Path, name: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [name],
+        |row| row.get(0),
+    )
+    .map_err(|error| database_error(path, &format!("checking for table {name} in"), error))
+}
+
+fn has_marks(conn: &Connection, path: &Path) -> Result<bool> {
+    // Checked before anything is written, so an old file stays as it was.
+    if has_table(conn, path, OLD_LAYOUT_TABLE)? {
+        bail!(
+            "{} is a contrib-scout 0.2 (or older) database, which this version does not read: point --db / CONTRIB_SCOUT_DB at a new file",
+            path.display()
+        );
+    }
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|error| database_error(path, "reading the schema version of", error))?;
+    if version > SCHEMA_VERSION {
+        bail!(
+            "{} was written by a newer contrib-scout (schema {version}); upgrade this binary",
+            path.display()
+        );
+    }
+    has_table(conn, path, "marks")
+}
+
+fn location(target: &Target, change: &Change) -> Location {
+    Location {
+        entry: change.entry,
+        target: Some(target.to_string()),
+    }
+}
+
+// Both a preview and a write check the guard before validating kept details.
+fn previous(conn: Option<&Connection>, target: &Target, change: &Change) -> Result<Option<Mark>> {
+    let context = || location(target, change);
+    let expected = change.expected.as_ref();
+    let strict_tags = change.details.is_none() || expected.is_some();
+    let old = match conn {
+        Some(conn) => read_target(conn, target, strict_tags).with_context(context)?,
+        None => None,
+    };
+    let checked = check(target, expected, &old);
+    if change.entry.is_some() {
+        checked.with_context(context)?;
+    } else {
+        checked?;
+    }
+    Ok(old)
+}
+
+fn details<'a>(
+    target: &Target,
+    change: &'a Change,
+    old: Option<&'a Mark>,
+) -> Result<(&'a str, &'a [String])> {
+    if let Some(details) = &change.details {
+        return Ok((&details.note, &details.tags));
+    }
+    let (note, tags) = match old {
+        Some(old) => (old.note.as_str(), old.tags.as_slice()),
+        None => ("", &[][..]),
+    };
+    change
+        .check_kept(note, tags)
+        .with_context(|| location(target, change))?;
+    Ok((note, tags))
+}
+
+/// Read even the schema in the same snapshot. A missing board is empty,
+/// without creating a file or initializing a table for the preview.
+pub fn preview(
+    path: &Path,
+    entries: &[(Target, Change)],
+    agent: &str,
+) -> Result<Vec<serde_json::Value>> {
+    // Connection::open interprets file: URIs. Only SQLite knows their actual path.
+    let uri = path.as_os_str().as_encoded_bytes().starts_with(b"file:");
+    let conn = if uri
+        || path
+            .try_exists()
+            .with_context(|| format!("checking {}", path.display()))?
+    {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
+        let conn = Connection::open_with_flags(path, flags)
+            .map_err(|error| database_error(path, "opening", error))?;
+        conn.busy_timeout(Duration::from_secs(30))?;
+        Some(conn)
+    } else {
+        None
+    };
+    let snapshot = conn
+        .as_ref()
+        .map(Connection::unchecked_transaction)
+        .transpose()?;
+    let board = match snapshot.as_deref() {
+        Some(conn) if has_marks(conn, path)? => Some(conn),
+        _ => None,
+    };
+    let mut preview = Vec::new();
+    for (target, change) in entries {
+        let old = previous(board, target, change)?;
+        let (note, tags) = details(target, change, old.as_ref())?;
+        preview.push(serde_json::json!({
+            "entry": change.entry, "target": target.to_string(), "previous": old,
+            "proposed": {"status": change.status, "note": note, "tags": tags, "agent": agent}
+        }));
+    }
+    Ok(preview)
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -130,38 +250,14 @@ impl Store {
         let mut conn = Connection::open(path).map_err(failed("opening"))?;
         conn.busy_timeout(Duration::from_secs(30))
             .map_err(failed("setting the busy timeout for"))?;
-        let has_table = |conn: &Connection, name: &str| {
-            conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-                [name],
-                |row| row.get(0),
-            )
-            .map_err(|error| database_error(path, &format!("checking for table {name} in"), error))
-        };
-        // Checked before anything is written, so an old file stays as it was.
-        if has_table(&conn, OLD_LAYOUT_TABLE)? {
-            bail!(
-                "{} is a contrib-scout 0.2 (or older) database, which this version does not read: point --db / CONTRIB_SCOUT_DB at a new file",
-                path.display()
-            );
-        }
-        let version: i64 = conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .map_err(failed("reading the schema version of"))?;
-        if version > SCHEMA_VERSION {
-            bail!(
-                "{} was written by a newer contrib-scout (schema {version}); upgrade this binary",
-                path.display()
-            );
-        }
-        if !has_table(&conn, "marks")? {
+        if !has_marks(&conn, path)? {
             // A new file. Processes that start together all come here: the
             // write lock lets one create the table, the others find it, and
             // leave the version alone in case that one was an older version.
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(failed("starting initialization of"))?;
-            if !has_table(&tx, "marks")? {
+            if !has_table(&tx, path, "marks")? {
                 tx.execute_batch(SCHEMA)
                     .map_err(failed("creating the marks table in"))?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -173,13 +269,14 @@ impl Store {
         Ok(Self { conn })
     }
 
-    /// Writes all the marks in one transaction and returns the marks they replaced.
+    /// Return previous marks and, on request, the committed marks in input order.
     /// If one target is not as its change expects, nothing is written.
     pub fn set_marks<'a>(
         &mut self,
-        entries: impl IntoIterator<Item = (&'a Target, &'a Change)>,
+        entries: impl IntoIterator<Item = (&'a Target, &'a Change)> + Clone,
         agent: &str,
-    ) -> Result<Vec<Mark>> {
+        with_written: bool,
+    ) -> Result<Write> {
         // The write lock is taken first, so a busy file is waited for
         // instead of failing halfway.
         let tx = self
@@ -188,31 +285,9 @@ impl Store {
         // Read once: every target of one write gets the same time.
         let now: i64 = tx.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
         let mut replaced = Vec::new();
-        for (target, change) in entries {
-            let context = || Location {
-                entry: change.entry,
-                target: Some(target.to_string()),
-            };
-            let expected = change.expected.as_ref();
-            let strict_tags = change.details.is_none() || expected.is_some();
-            let previous = read_target(&tx, target, strict_tags).with_context(context)?;
-            let checked = check(target, expected, &previous);
-            if change.entry.is_some() {
-                checked.with_context(context)?;
-            } else {
-                checked?;
-            }
-            let (note, tags) = match &change.details {
-                Some(details) => (details.note.as_str(), details.tags.as_slice()),
-                None => {
-                    let (note, tags) = match &previous {
-                        Some(old) => (old.note.as_str(), old.tags.as_slice()),
-                        None => ("", &[][..]),
-                    };
-                    change.check_kept(note, tags).with_context(context)?;
-                    (note, tags)
-                }
-            };
+        for (target, change) in entries.clone() {
+            let old = previous(Some(&tx), target, change)?;
+            let (note, tags) = details(target, change, old.as_ref())?;
             let tags = serde_json::to_string(tags)?;
             let (repo, number) = columns(target);
             // REPLACE writes a new row. In a file 0.6 also uses, that clears
@@ -224,11 +299,24 @@ impl Store {
                 ),
                 params![repo, number, change.status.as_str(), note, tags, agent, now],
             )
-            .with_context(context)?;
-            replaced.extend(previous);
+            .with_context(|| location(target, change))?;
+            replaced.extend(old);
         }
+        // Read after all inserts, while another writer still cannot intervene.
+        let written = if with_written {
+            let mut marks = Vec::new();
+            for (target, change) in entries {
+                let mark = read_target(&tx, target, true)
+                    .and_then(|row| row.context("missing mark after writing"))
+                    .with_context(|| location(target, change))?;
+                marks.push(mark);
+            }
+            Some(marks)
+        } else {
+            None
+        };
         tx.commit()?;
-        Ok(replaced)
+        Ok(Write { replaced, written })
     }
 
     /// Removes the marks on `targets` and returns them. For a single target,
@@ -428,9 +516,9 @@ mod tests {
         let both = [repo.clone(), issue.clone()];
         let wip = Change::new(Status::Wip, "", &["ai:banned".into()]).unwrap();
         let first = store
-            .set_marks(both.iter().map(|t| (t, &wip)), "x")
+            .set_marks(both.iter().map(|t| (t, &wip)), "x", false)
             .unwrap();
-        assert!(first.is_empty());
+        assert!(first.replaced.is_empty());
         let mark = store.mark(&repo).unwrap().unwrap();
         assert_eq!(
             (mark.target.as_str(), mark.status, mark.agent.as_str()),
@@ -441,8 +529,8 @@ mod tests {
         for (agent, status) in [("y", Status::Skip), ("y", Status::Wip), ("z", Status::Info)] {
             let before = store.mark(&issue).unwrap().unwrap();
             let change = Change::new(status, "note", &[]).unwrap();
-            let replaced = store.set_marks([(&issue, &change)], agent).unwrap();
-            assert_eq!(replaced, [before]);
+            let result = store.set_marks([(&issue, &change)], agent, false).unwrap();
+            assert_eq!(result.replaced, [before]);
             let now = store.mark(&issue).unwrap().unwrap();
             assert_eq!((now.status, now.agent.as_str()), (status, agent));
         }
@@ -467,7 +555,7 @@ mod tests {
             .collect();
         let change = Change::new(Status::Shortlist, "", &[]).unwrap();
         store
-            .set_marks(targets.iter().map(|t| (t, &change)), "x")
+            .set_marks(targets.iter().map(|t| (t, &change)), "x", false)
             .unwrap();
         store
             .conn
@@ -540,8 +628,8 @@ mod tests {
         assert_eq!(mark.marked_at, "2026-01-02T03:04:05Z");
         assert_eq!(store.marks(None).unwrap().len(), 2);
         let change = Change::new(Status::Wip, "", &[]).unwrap();
-        let replaced = store.set_marks([(&issue, &change)], "b").unwrap();
-        assert_eq!(replaced, [mark]);
+        let result = store.set_marks([(&issue, &change)], "b", false).unwrap();
+        assert_eq!(result.replaced, [mark]);
         store.unmark(&["o/r".parse().unwrap()], None).unwrap();
         // Nothing but the marks changed.
         assert_eq!(user_version(&store.conn), 10);
@@ -580,8 +668,8 @@ mod tests {
             .unwrap();
         let before = store.mark(&issue).unwrap().unwrap();
         let keep = Change::keep(Status::Info);
-        let replaced = store.set_marks([(&issue, &keep)], "worker").unwrap();
-        assert_eq!(replaced, std::slice::from_ref(&before));
+        let result = store.set_marks([(&issue, &keep)], "worker", false).unwrap();
+        assert_eq!(result.replaced, std::slice::from_ref(&before));
         let after = store.mark(&issue).unwrap().unwrap();
         assert_eq!(after.tags, ["École:x", "école:x"]);
         assert_eq!(after.note, before.note);
@@ -599,7 +687,9 @@ mod tests {
                 .conn
                 .execute("UPDATE marks SET tags = ?1 WHERE number = 4", [tags])
                 .unwrap();
-            let error = store.set_marks([(&issue, &keep)], "worker").unwrap_err();
+            let error = store
+                .set_marks([(&issue, &keep)], "worker", false)
+                .unwrap_err();
             let message = format!("{error:#}");
             assert!(
                 message.contains("o/r#4") && message.contains("tag"),
@@ -618,7 +708,52 @@ mod tests {
         // Ordinary reads and replacements still tolerate the malformed tag list.
         assert!(store.mark(&issue).unwrap().unwrap().tags.is_empty());
         let replace = Change::new(Status::Wip, "", &[]).unwrap();
-        assert!(store.set_marks([(&issue, &replace)], "worker").is_ok());
+        assert!(store
+            .set_marks([(&issue, &replace)], "worker", false)
+            .is_ok());
+    }
+
+    #[test]
+    fn written_includes_changes_from_the_last_insert() {
+        let mut store = temp_store("written-trigger");
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER late_change AFTER INSERT ON marks WHEN NEW.number = 2
+                 BEGIN UPDATE marks SET note = 'changed' WHERE number = 1; END;",
+            )
+            .unwrap();
+        let first = "o/r#1".parse().unwrap();
+        let second = "o/r#2".parse().unwrap();
+        let change = Change::new(Status::Wip, "", &[]).unwrap();
+        let result = store
+            .set_marks([(&first, &change), (&second, &change)], "a", true)
+            .unwrap();
+        let written = result.written.unwrap();
+        assert_eq!(written[0].note, "changed");
+        assert_eq!(written, store.marks(None).unwrap());
+    }
+
+    #[test]
+    fn a_failed_commit_returns_no_snapshots() {
+        let mut store = temp_store("written-commit");
+        store
+            .conn
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TABLE parent (id INTEGER PRIMARY KEY);
+                 CREATE TABLE child (id INTEGER REFERENCES parent DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TRIGGER fail_commit AFTER INSERT ON marks
+                 BEGIN INSERT INTO child VALUES (1); END;",
+            )
+            .unwrap();
+        let target = "o/r".parse().unwrap();
+        let change = Change::new(Status::Wip, "", &[]).unwrap();
+        let error = store
+            .set_marks([(&target, &change)], "a", true)
+            .unwrap_err();
+        assert!(error.to_string().contains("FOREIGN KEY"), "{error:#}");
+        assert!(store.mark(&target).unwrap().is_none());
     }
 
     #[test]
@@ -634,7 +769,7 @@ mod tests {
             .as_secs() as i64;
         let change = Change::new(Status::Wip, "", &[]).unwrap();
         store
-            .set_marks(targets.iter().map(|t| (t, &change)), "x")
+            .set_marks(targets.iter().map(|t| (t, &change)), "x", false)
             .unwrap();
         let mut statement = store.conn.prepare("SELECT marked_at FROM marks").unwrap();
         let written: Vec<i64> = statement

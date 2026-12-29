@@ -526,6 +526,53 @@ fn shortlist(name: &str, target: &str) -> (PathBuf, Value) {
 }
 
 #[test]
+fn written_marks_guard_the_next_update_and_cleanup() {
+    let db = temp_dir("written").join("state.db");
+    let start = [
+        "--agent",
+        "a",
+        "mark",
+        "O/R#1",
+        "--status",
+        "wip",
+        "--with-written",
+    ];
+    let (code, first) = run(&db, &start);
+    assert_eq!(code, Some(0), "{first}");
+    let saved = first["written"][0].to_string();
+    let edit = ["--if-unchanged", &saved, "--note", "done"];
+    let (code, next) = run(&db, &[&start[..], &edit].concat());
+    assert_eq!(code, Some(0), "{next}");
+    assert_eq!(next["replaced"], first["written"]);
+
+    let file = db.with_file_name("update.json");
+    let batch = json!([{
+        "target":"o/r#1","status":"info","keep_details":true,"if_unchanged":next["written"][0]
+    }]);
+    std::fs::write(&file, batch.to_string()).unwrap();
+    let path = file.to_str().unwrap();
+    let update = ["--agent", "b", "mark", "--file", path, "--with-written"];
+    let (code, last) = run(&db, &update);
+    assert_eq!(code, Some(0), "{last}");
+    assert_eq!(last["replaced"], next["written"]);
+
+    let cleanup = |mark: &Value| {
+        run(
+            &db,
+            &["unmark", "o/r#1", "--if-unchanged", &mark.to_string()],
+        )
+    };
+    let (code, conflict) = cleanup(&next["written"][0]);
+    assert_eq!(code, Some(1), "{conflict}");
+    assert_eq!(conflict["code"], "mark_conflict");
+    assert_eq!(conflict["current"], last["written"][0]);
+    assert_eq!(
+        cleanup(&last["written"][0]),
+        (Some(0), json!({"removed":last["written"]}))
+    );
+}
+
+#[test]
 fn if_unchanged_compares_details_even_in_the_same_second() {
     let (db, expected) = shortlist("same-second", "o/r#1");
     let read = || run(&db, &["marks", "o/r#1"]).1["marks"][0].clone();
@@ -615,6 +662,10 @@ fn a_changed_mark_stops_the_whole_file() {
         {"target":"O/R#2","status":"info","note":"done","if_unchanged":second}
     ]);
     std::fs::write(&file, entries.to_string()).unwrap();
+    let batch = ["--agent", "a", "mark", "--file", file.to_str().unwrap()];
+    let (code, preview) = run(&db, &[&batch[..], &["--dry-run"]].concat());
+    assert_eq!(code, Some(0), "{preview}");
+    assert_eq!(preview["preview"][1]["previous"], *second);
     // The first three in the second of the mark that was read, the fourth with only another time.
     for sql in [
         "UPDATE marks SET note = 'new' WHERE number = 2",
@@ -626,9 +677,8 @@ fn a_changed_mark_stops_the_whole_file() {
         assert_eq!(other.execute(sql, []).unwrap(), 1);
         let (_, before) = run(&db, &["marks", "o/r#1", "o/r#2"]);
         assert_eq!(before["marks"][0], first);
-        let write = ["--agent", "a", "mark", "--file", file.to_str().unwrap()];
         assert_eq!(
-            run(&db, &write),
+            run(&db, &[&batch[..], &["--with-written"]].concat()),
             (
                 Some(1),
                 json!({
@@ -644,14 +694,56 @@ fn a_changed_mark_stops_the_whole_file() {
 }
 
 fn mark_stdin(db: &Path, text: &str) -> (Option<i32>, Value) {
+    mark_stdin_with(db, text, &[])
+}
+
+fn mark_stdin_with(db: &Path, text: &str, options: &[&str]) -> (Option<i32>, Value) {
     let input = db.with_file_name("input.json");
     std::fs::write(&input, text).unwrap();
     let output = command(db)
         .args(["--agent", "a", "mark", "--stdin"])
+        .args(options)
         .stdin(std::fs::File::open(input).unwrap())
         .output()
         .unwrap();
     answer(&output)
+}
+
+#[test]
+fn stdin_previews_and_writes_the_same_guarded_change() {
+    let (db, old) = shortlist("stdin-preview", "o/r#1");
+    let batch = json!([{
+        "target":"O/R#1","status":"info","keep_details":true,"if_unchanged":old
+    }])
+    .to_string();
+    let send = |option| mark_stdin_with(&db, &batch, &[option]);
+    assert_eq!(
+        send("--dry-run"),
+        (
+            Some(0),
+            json!({"preview":[{
+                "entry":1,"target":"o/r#1","previous":old,
+                "proposed":{"status":"info","note":"check tests","tags":["offline"],"agent":"a"}
+            }]})
+        )
+    );
+    let (code, out) = send("--with-written");
+    assert_eq!(code, Some(0), "{out}");
+    let current = &out["written"][0];
+    assert_eq!(current["status"], "info");
+    assert_eq!(out["written"], run(&db, &["marks"]).1["marks"]);
+    for option in ["--dry-run", "--with-written"] {
+        assert_eq!(
+            send(option),
+            (
+                Some(1),
+                json!({
+                    "error":"stdin: entry 1 (o/r#1): if_unchanged: the mark changed or was removed",
+                    "code":"mark_conflict","entry":1,"target":"o/r#1","current":current
+                })
+            )
+        );
+    }
 }
 
 #[test]
@@ -673,6 +765,21 @@ fn stdin_accepts_one_guarded_entry_with_or_without_a_bom() {
         assert_eq!(after["marks"][0]["note"], note);
         assert_eq!(after["marks"][0]["tags"], json!(["中文"]));
     }
+}
+
+#[test]
+fn dry_run_reads_the_same_sqlite_uri_as_a_write() {
+    let (db, old) = shortlist("preview-uri", "o/r#1");
+    let file = db.with_file_name("batch.json");
+    std::fs::write(&file, r#"[{"target":"o/r#1","status":"wip"}]"#).unwrap();
+    let output = command(Path::new("file:state.db"))
+        .current_dir(db.parent().unwrap())
+        .args(["--agent", "b", "mark", "--file", "batch.json", "--dry-run"])
+        .output()
+        .unwrap();
+    let (code, out) = answer(&output);
+    assert_eq!(code, Some(0), "{out}");
+    assert_eq!(out["preview"][0]["previous"], old);
 }
 
 #[test]
