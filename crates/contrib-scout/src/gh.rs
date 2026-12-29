@@ -10,27 +10,54 @@ use std::process::{Command, Stdio};
 /// Runs `program` (the `gh` executable) with `args` and returns its stdout.
 /// A failure is reported in the words `gh` wrote to stderr.
 pub fn run(program: &OsStr, args: &[String]) -> Result<Vec<u8>> {
-    let output = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         // Marks hold no host: every search goes to github.com.
         .env("GH_HOST", "github.com")
         // Its output is read from a pipe, so it is plain unless forced.
         .env_remove("CLICOLOR_FORCE")
         .env_remove("GH_FORCE_TTY")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| {
-            let program = program.to_string_lossy();
-            if error.kind() == std::io::ErrorKind::NotFound {
-                anyhow!("gh not found ({program}); install the GitHub CLI and run `gh auth login`")
-            } else {
-                anyhow!("failed to start {program}: {error}")
-            }
-        })?;
+        .stdin(Stdio::null());
+    #[cfg(target_os = "linux")]
+    cancel_with_parent(&mut command);
+    let output = command.output().map_err(|error| {
+        let program = program.to_string_lossy();
+        if error.kind() == std::io::ErrorKind::NotFound {
+            anyhow!("gh not found ({program}); install the GitHub CLI and run `gh auth login`")
+        } else {
+            anyhow!("failed to start {program}: {error}")
+        }
+    })?;
     if !output.status.success() {
         bail!("{}", failure(&String::from_utf8_lossy(&output.stderr)));
     }
     Ok(output.stdout)
+}
+
+/// A launcher or timeout can signal the CLI's PID while it waits for gh.
+#[cfg(target_os = "linux")]
+fn cancel_with_parent(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    let parent = std::process::id();
+    // SAFETY: the post-fork hook only invokes system calls and constructs
+    // errno-based errors. It does not allocate or acquire locks.
+    unsafe {
+        command.pre_exec(move || {
+            let signal = libc::SIGKILL as libc::c_ulong;
+            let unused: libc::c_ulong = 0;
+            if libc::prctl(libc::PR_SET_PDEATHSIG, signal, unused, unused, unused) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // If the CLI already exited between fork and prctl, no signal
+            // will arrive. Decline to start gh under its new parent.
+            if libc::getppid() as u32 != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ECANCELED));
+            }
+            Ok(())
+        });
+    }
 }
 
 /// What `gh` said went wrong. After a usage error it prints its whole help:
