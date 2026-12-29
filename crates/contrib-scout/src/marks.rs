@@ -2,7 +2,7 @@
 
 use crate::model::{normalize_tag, Repo, Status, Target};
 use crate::store::{Mark, Store};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet, VecDeque};
 
@@ -66,17 +66,19 @@ impl Listing {
         let excluded = normalize(&self.without_tag)?;
         let repo_tag = self.repo_tag.as_deref().map(normalize_tag).transpose()?;
         let targets = crate::unique(self.targets);
-        let wanted: BTreeSet<String> = targets.iter().map(Target::to_string).collect();
         let snapshot = store.read_snapshot()?;
         let mut parents = Parents {
             store,
             marks: BTreeMap::new(),
         };
-        let rows = store.marks(self.repo.as_ref())?;
+        let (rows, unmarked) = if targets.is_empty() {
+            (store.marks(self.repo.as_ref())?, Vec::new())
+        } else {
+            named_marks(store, &targets, self.repo.as_ref())?
+        };
         let mut marks = Vec::new();
         for mark in rows
             .iter()
-            .filter(|m| wanted.is_empty() || wanted.contains(&m.target))
             .filter(|m| self.by.as_ref().is_none_or(|b| &m.agent == b))
             .filter(|m| self.status.is_none_or(|s| m.status == s))
             .filter(|m| required.iter().all(|t| has_tag(m, t)))
@@ -118,21 +120,11 @@ impl Listing {
         }
         let mut out = json!({ "total": total, "marks": marks });
         if !targets.is_empty() {
-            // Existence is independent of every filter, including --repo.
-            let mut unmarked = Vec::new();
-            for target in &targets {
-                let missing = match target {
-                    Target::Repo(repo) => parents.get(&repo.key())?.is_none(),
-                    Target::Issue(..) => store.mark(target)?.is_none(),
-                };
-                if missing {
-                    unmarked.push(target.to_string());
-                }
-            }
             out["unmarked"] = json!(unmarked);
         }
         if self.with_repo {
             // Project only named issues or the final page, never the whole cache.
+            let wanted: Vec<_> = targets.iter().map(Target::to_string).collect();
             let repos: BTreeSet<_> = if targets.is_empty() {
                 marks.iter().filter_map(|m| issue_repo(&m.target)).collect()
             } else {
@@ -147,6 +139,37 @@ impl Listing {
         snapshot.commit()?;
         Ok(out)
     }
+}
+
+fn named_marks(
+    store: &Store,
+    targets: &[Target],
+    filter: Option<&Repo>,
+) -> Result<(Vec<Mark>, Vec<String>)> {
+    let mut found = Vec::new();
+    let mut unmarked = Vec::new();
+    for target in targets {
+        // Existence is independent of every filter, including --repo.
+        let Some(mark) = store
+            .mark(target)
+            .with_context(|| format!("reading {target}"))?
+        else {
+            unmarked.push(target.to_string());
+            continue;
+        };
+        let (repo, number) = match target {
+            Target::Repo(repo) => (repo, 0),
+            Target::Issue(repo, number) => (repo, number.get()),
+        };
+        if filter.is_none_or(|r| r == repo) {
+            found.push(((repo.key(), number), mark));
+        }
+    }
+    // Match the full listing's order, including numeric issue numbers for ties.
+    found.sort_by(|(a, left), (b, right)| {
+        right.marked_at.cmp(&left.marked_at).then_with(|| a.cmp(b))
+    });
+    Ok((found.into_iter().map(|(_, mark)| mark).collect(), unmarked))
 }
 
 // Older files can retain uppercase non-ASCII letters. Compare without changing the mark.

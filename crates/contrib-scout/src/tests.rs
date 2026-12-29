@@ -2055,6 +2055,45 @@ fn duplicate_targets_are_processed_once() {
 }
 
 #[test]
+fn named_marks_read_only_requested_keys_and_needed_parents() {
+    let path = db_path("named-marks");
+    call(
+        &path,
+        &[
+            "mark", "o/r", "o/r#2", "o/r#10", "u/v#1", "u/v#2", "--status", "wip",
+        ],
+    )
+    .unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("UPDATE marks SET status = 'archived' WHERE number = 1", [])
+        .unwrap();
+    conn.execute("UPDATE marks SET marked_at = 1 WHERE repo = 'o/r'", [])
+        .unwrap();
+    let named = ["marks", "o/r#10", "u/v#2", "o/r#2", "o/r#3"];
+    assert_eq!(
+        listed(&call(&path, &named).unwrap()),
+        ["u/v#2", "o/r#2", "o/r#10"]
+    );
+    let oldest = call(&path, &[&named[..], &["--oldest-first"]].concat()).unwrap();
+    assert_eq!(listed(&oldest), ["o/r#2", "o/r#10", "u/v#2"]);
+    let filtered = call(&path, &[&named[..], &["--repo", "o/r"]].concat()).unwrap();
+    assert_eq!(listed(&filtered), ["o/r#2", "o/r#10"]);
+    assert_eq!(filtered["unmarked"], json!(["o/r#3"]));
+    for args in [&["marks"][..], &["marks", "u/v#1"]] {
+        let err = call(&path, args).unwrap_err();
+        assert!(format!("{err:#}").contains("archived"), "{err:#}");
+    }
+    conn.execute(
+        "UPDATE marks SET marked_at = 1700000000000 WHERE number = 0",
+        [],
+    )
+    .unwrap();
+    assert!(call(&path, &["marks", "o/r#2", "--repo", "o/r"]).is_ok());
+    assert!(call(&path, &["marks", "o/r#2", "--with-repo"]).is_err());
+    assert!(call(&path, &["marks", "o/r#2", "--repo-tag", "ready"]).is_err());
+}
+
+#[test]
 fn marks_order_before_limiting_and_keep_numeric_ties_within_each_repo() {
     let path = db_path("order");
     call(
