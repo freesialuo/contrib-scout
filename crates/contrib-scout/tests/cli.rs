@@ -798,6 +798,123 @@ fn written_marks_guard_the_next_update_and_cleanup() {
 }
 
 #[test]
+fn tag_edits_do_not_create_a_missing_board() {
+    let parent = temp_dir("absent-tag-edit").join("absent");
+    let db = parent.join("state.db");
+    for option in ["--add-tag", "--remove-tag"] {
+        let (code, answer) = run(
+            &db,
+            &[
+                "--agent",
+                "a",
+                "mark",
+                "o/r#1",
+                "--status",
+                "wip",
+                "--keep-details",
+                option,
+                "docs",
+            ],
+        );
+        assert_eq!(code, Some(1), "{answer}");
+        assert_eq!(answer["target"], "o/r#1");
+        assert!(answer["error"]
+            .as_str()
+            .unwrap()
+            .contains("unmarked target"));
+        assert!(!parent.exists());
+    }
+}
+
+#[test]
+fn dot_git_claims_check_the_legacy_key_without_changing_either_target() {
+    let (db, old) = shortlist("dot-git-claim", "o/r#12");
+    let literal = "o/r.git#12";
+    let mark = [
+        "--agent",
+        "a",
+        "mark",
+        literal,
+        "--status",
+        "wip",
+        "--with-written",
+    ];
+    let claim = [&mark[..], &["--if-unmarked"]].concat();
+    let (code, error) = run(&db, &claim);
+    assert_eq!(code, Some(1), "{error}");
+    assert_eq!(error["code"], "mark_conflict");
+    assert_eq!(error["target"], literal);
+    assert_eq!(error.get("current"), Some(&Value::Null));
+    assert!(error["error"]
+        .as_str()
+        .unwrap()
+        .contains("0.9.0 key o/r#12"));
+
+    let batch = json!([
+        {"target":"o/other", "status":"wip"},
+        {"target":literal, "status":"wip", "if_unmarked":true},
+    ])
+    .to_string();
+    for options in [&[][..], &["--dry-run"]] {
+        let (code, error) = mark_stdin_with(&db, &batch, options);
+        assert_eq!(code, Some(1), "{error}");
+        assert_eq!(error["entry"], 2);
+        assert_eq!(error["target"], literal);
+        assert_eq!(error["code"], "mark_conflict");
+    }
+    assert_eq!(run(&db, &["marks"]).1["marks"], json!([old]));
+
+    // The alias check applies to the same issue number only.
+    assert_eq!(
+        run(
+            &db,
+            &[
+                "--agent",
+                "a",
+                "mark",
+                "o/r.git#13",
+                "--status",
+                "wip",
+                "--if-unmarked"
+            ]
+        )
+        .0,
+        Some(0)
+    );
+    let (code, result) = run(&db, &mark);
+    assert_eq!(code, Some(0), "{result}");
+    let current = &result["written"][0];
+    assert_eq!(current["target"], literal);
+    assert_eq!(&run(&db, &claim).1["current"], current);
+    assert_eq!(
+        run(
+            &db,
+            &["unmark", literal, "--if-unchanged", &current.to_string()]
+        )
+        .0,
+        Some(0)
+    );
+    assert_eq!(run(&db, &["marks", "o/r#12"]).1["marks"], json!([old]));
+}
+
+#[test]
+fn a_batch_cannot_create_the_legacy_key_of_its_own_guarded_claim() {
+    let db = temp_dir("dot-git-batch").join("state.db");
+    let plain = json!({"target":"o/r", "status":"wip"});
+    let claim = json!({"target":"o/r.git", "status":"wip", "if_unmarked":true});
+    for (batch, entry) in [(json!([plain, claim]), 2), (json!([claim, plain]), 1)] {
+        for options in [&[][..], &["--dry-run"]] {
+            let (code, error) = mark_stdin_with(&db, &batch.to_string(), options);
+            assert_eq!(code, Some(1), "{error}");
+            assert_eq!(error["entry"], entry);
+            assert_eq!(error["target"], "o/r.git");
+            assert!(error["error"].as_str().unwrap().contains("0.9.0 key o/r"));
+            assert!(!db.exists());
+        }
+    }
+}
+
+#[test]
 fn a_failed_snapshot_guard_leaves_a_missing_board_absent() {
     let (source, saved) = shortlist("absent-snapshot", "o/r#1");
     let parent = source.with_file_name("absent");

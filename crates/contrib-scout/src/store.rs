@@ -244,6 +244,24 @@ fn previous(conn: Option<&Connection>, target: &Target, change: &Change) -> Resu
     } else {
         checked?;
     }
+    if let (Some(conn), Some(legacy)) = (conn, change.legacy_claim_key(target)) {
+        let (repo, number) = columns(&legacy);
+        let present: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM marks WHERE repo = ?1 AND number = ?2)",
+                params![repo, number],
+                |row| row.get(0),
+            )
+            .with_context(context)?;
+        if present {
+            let error = MarkConflict {
+                message: format!("cannot claim {target} as unmarked: its 0.9.0 key {legacy} has a mark; check both targets with `marks`"),
+                target: target.to_string(),
+                current: None,
+            };
+            return Err(error).with_context(context);
+        }
+    }
     Ok(old)
 }
 

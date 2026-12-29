@@ -457,7 +457,9 @@ fn annotate_checks_the_issue_url_path_independently_of_its_fragment() {
     let repo = "o/r".parse().unwrap();
     let mut input = json!([
         {"number": 12, "url": "https://github.com/O/R/issues/12#issuecomment-123"},
-        {"number": 12, "url": "https://github.com/o/r/pull/12?tab=conversation#top"}
+        {"number": 12, "url": "https://github.com/o/r/pull/12?tab=conversation#top",
+         "html_url": "https://github.com/o/r/pull/12#discussion"},
+        {"number": 12, "html_url": "https://github.com/o/r/issues/12"}
     ]);
 
     let rows = annotate_issues(&store, &input.to_string(), Some(&repo)).unwrap();
@@ -468,6 +470,18 @@ fn annotate_checks_the_issue_url_path_independently_of_its_fragment() {
         );
     }
 
+    for wrong_link in [
+        "https://github.com/x/y/issues/12",
+        "https://github.com/o/r/issues/78",
+    ] {
+        input[1]["html_url"] = json!(wrong_link);
+        let error = annotate_issues(&store, &input.to_string(), Some(&repo)).unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "row 2: html_url does not match o/r#12"
+        );
+    }
+    input[1].as_object_mut().unwrap().remove("html_url");
     input[1]["url"] = json!("https://github.com/o/r#12");
     let error = annotate_issues(&store, &input.to_string(), Some(&repo)).unwrap_err();
     assert_eq!(format!("{error:#}"), "row 2: url does not match o/r#12");

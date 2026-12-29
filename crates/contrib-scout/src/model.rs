@@ -112,6 +112,26 @@ pub enum Target {
 }
 
 impl Target {
+    /// 0.9.0 stripped a final `.git` even from a bare repository name.
+    pub fn legacy_dot_git_key(&self) -> Option<Self> {
+        let (repo, number) = match self {
+            Self::Repo(repo) => (repo, None),
+            Self::Issue(repo, number) => (repo, Some(*number)),
+        };
+        let name = repo
+            .name
+            .strip_suffix(".git")
+            .filter(|s| valid_segment(s))?;
+        let repo = Repo {
+            owner: repo.owner.clone(),
+            name: name.to_owned(),
+        };
+        Some(match number {
+            Some(number) => Self::Issue(repo, number),
+            None => Self::Repo(repo),
+        })
+    }
+
     /// A stored key is already a path. A leading `www.` or trailing `.git`
     /// belongs to the name, even if it would be stripped from a pasted URL.
     pub fn from_key(input: &str) -> Result<Self> {
