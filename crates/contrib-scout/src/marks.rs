@@ -56,7 +56,8 @@ pub struct Listing {
 }
 
 impl Listing {
-    pub fn run(self, store: &Store) -> Result<Value> {
+    pub fn run(mut self, store: &Store) -> Result<Value> {
+        self.by = self.by.map(|by| by.trim().to_owned());
         let normalize = |tags: &[String]| {
             tags.iter()
                 .map(|t| normalize_tag(t))

@@ -794,6 +794,10 @@ fn mark_file_names_the_bad_entry_and_leaves_the_board_alone() {
             json!({"target":"o/r","status":"wip","note":"a\nb"}),
             "one line",
         ),
+        (
+            json!({"target":"o/r","status":"info","note":"x\u{2029}y"}),
+            "one line",
+        ),
         (json!({"target":"o/r#0","status":"wip"}), "issue number"),
         (
             json!({"target":"https://github.com/O/R/pull/2","status":"wip"}),
@@ -1533,6 +1537,24 @@ fn marking_needs_an_agent_name() {
     ];
     let out: Value = serde_json::from_str(&run(parse(&argv).unwrap()).unwrap()).unwrap();
     assert_eq!(out["agent"], "a");
+}
+
+#[test]
+fn marks_by_trims_the_same_spaces_as_agent() {
+    let path = db_path("padded-agent");
+    let name = " 李  明 ";
+    let db = path.to_str().unwrap();
+    let argv = [
+        "cs", "--db", db, "--agent", name, "mark", "o/r", "--status", "wip",
+    ];
+    run(parse(&argv).unwrap()).unwrap();
+    for by in [name, "李  明", " 李  明", "李  明 "] {
+        let out = call(&path, &["marks", "--by", by]).unwrap();
+        assert_eq!(out["marks"][0]["agent"], "李  明");
+    }
+    for by in ["李 明", " "] {
+        assert_eq!(call(&path, &["marks", "--by", by]).unwrap()["total"], 0);
+    }
 }
 
 #[test]
