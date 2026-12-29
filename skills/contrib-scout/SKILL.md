@@ -67,22 +67,16 @@ gh api repos/O/R/issues/N --jq '.closed_by.login'
 
 ### Revisit repositories that merged your pull requests
 
-Take up to 50 public merged PRs, newest **update** first. A new comment can bring an old merge to the top. Both recipes use Bash and Python 3.7+. This one prints one link per repository and its mark (`null` if absent).
+Take up to 50 public merged PRs, newest **update** first. A new comment can bring an old merge to the top. Both recipes use Bash, and the second also Python 3.7+. This one prints one link per repository, then their marks (`unmarked` lists those without one).
 
 ```sh
-GH_HOST=github.com gh search prs --author '@me' --merged --visibility public --sort updated --limit 50 --json 'repository,url,updatedAt' |
-python3 -I -c '
-import json, shutil, subprocess, sys
-links = {}
-for pr in json.load(sys.stdin.buffer):
-    links.setdefault(pr["repository"]["nameWithOwner"].lower(), pr["url"])
-if links:
-    scout = shutil.which("contrib-scout") or "contrib-scout"
-    board = json.loads(subprocess.check_output([scout, "marks", "--", *links]))
-    marks = {m["target"]: m for m in board["marks"]}
-    for repo, url in links.items():
-        print(repo, url, json.dumps(marks.get(repo)))
-'
+prs=$(GH_HOST=github.com gh search prs --author '@me' --merged --visibility public --sort updated --limit 50 --json 'repository,url' --jq '
+  to_entries | unique_by(.value.repository.nameWithOwner) | sort_by(.key)[].value
+  | "\(.repository.nameWithOwner) \(.url)"') &&
+if [ -n "$prs" ]; then
+  printf '%s\n' "$prs"
+  contrib-scout marks $(printf '%s\n' "$prs" | cut -d' ' -f1)
+fi
 ```
 
 A merge is a lead. Check the current rules, limits on open PRs and your open PRs before choosing `O/R`. Compare its shortlist with new candidates.
@@ -101,8 +95,10 @@ contrib-scout search issues --state open --label 'good first issue' --limit 100 
 python3 -I -c '
 import json, sys
 from collections import Counter
-targets = dict.fromkeys((r["repository"]["nameWithOwner"].lower(), r["number"])
-                        for r in json.load(sys.stdin.buffer))
+rows = json.load(sys.stdin.buffer)
+if "error" in rows:
+    sys.exit(rows["error"])
+targets = dict.fromkeys((r["repository"]["nameWithOwner"].lower(), r["number"]) for r in rows)
 size = Counter(repo for repo, number in targets)
 load = [0] * 3  # three sessions
 session = {}
