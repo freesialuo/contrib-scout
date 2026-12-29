@@ -66,8 +66,8 @@ async function publish(archive, release, integrity) {
     packageVersion,
     integrity,
     lookup: () => publishedState(manifest.name, release.version),
-    publish: latest => {
-      const tag = distTag(release, latest);
+    publish: tags => {
+      const tag = distTag(release, tags);
       console.log(`Publishing ${packageVersion} with npm dist-tag ${tag}.`);
       return spawnSync('npm', [
         'publish', archive, '--registry', registry, '--access', 'public', '--tag', tag,

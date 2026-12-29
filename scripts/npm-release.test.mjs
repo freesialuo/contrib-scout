@@ -30,7 +30,7 @@ test('rejects a tag that differs from the package version', () => {
 });
 
 test('selects the npm dist-tag using the latest version at publish time', () => {
-  const tag = (version, latest) => distTag(parseRelease(`v${version}`, version), latest);
+  const tag = (version, latest) => distTag(parseRelease(`v${version}`, version), latest === null ? {} : { latest });
   assert.equal(tag('1.2.3', null), 'latest');
   assert.equal(tag('1.10.0', '1.9.9'), 'latest');
   assert.equal(tag('0.4.1', '0.5.0'), 'release-0.4');
@@ -44,42 +44,42 @@ const packageVersion = '@freesialuo/contrib-scout@1.2.3';
 const integrity = 'sha512-expected';
 
 test('rejects an existing version with different integrity before publishing', async t => {
-  const lookup = t.mock.fn(() => ({ integrity: 'sha512-conflict', latest: '1.2.3' }));
+  const lookup = t.mock.fn(() => ({ integrity: 'sha512-conflict', tags: { latest: '1.2.3' } }));
   const publish = t.mock.fn();
   await assert.rejects(publishOnce({ packageVersion, integrity, lookup, publish }), /already exists with a different tarball/);
   assert.equal(publish.mock.callCount(), 0);
 });
 
 test('treats an existing version with the same integrity as a no-op', async t => {
-  const lookup = t.mock.fn(() => ({ integrity, latest: '1.2.3' }));
+  const lookup = t.mock.fn(() => ({ integrity, tags: { latest: '1.2.3' } }));
   const publish = t.mock.fn();
   assert.equal(await publishOnce({ packageVersion, integrity, lookup, publish }), 'already-published');
   assert.equal(publish.mock.callCount(), 0);
 });
 
 test('publishes an absent version once', async t => {
-  const lookup = t.mock.fn(() => ({ integrity: null, latest: '2.0.0' }));
+  const lookup = t.mock.fn(() => ({ integrity: null, tags: { latest: '2.0.0' } }));
   const publish = t.mock.fn(() => ({ status: 0 }));
   assert.equal(await publishOnce({ packageVersion, integrity, lookup, publish }), 'published');
   assert.equal(lookup.mock.callCount(), 1);
-  assert.deepEqual(publish.mock.calls.map(call => call.arguments), [['2.0.0']]);
+  assert.deepEqual(publish.mock.calls.map(call => call.arguments), [[{ latest: '2.0.0' }]]);
 });
 
 test('accepts a publish race only if the same bytes won', async t => {
   const publish = t.mock.fn(() => ({ status: 1 }));
-  const lookup = t.mock.fn(() => ({ integrity, latest: '1.2.3' }));
-  lookup.mock.mockImplementationOnce(() => ({ integrity: null, latest: null }));
+  const lookup = t.mock.fn(() => ({ integrity, tags: { latest: '1.2.3' } }));
+  lookup.mock.mockImplementationOnce(() => ({ integrity: null, tags: {} }));
   assert.equal(await publishOnce({ packageVersion, integrity, lookup, publish }), 'already-published');
   assert.equal(lookup.mock.callCount(), 2);
   assert.equal(publish.mock.callCount(), 1);
 
-  const conflict = t.mock.fn(() => ({ integrity: 'sha512-conflict', latest: '1.2.3' }));
-  conflict.mock.mockImplementationOnce(() => ({ integrity: null, latest: null }));
+  const conflict = t.mock.fn(() => ({ integrity: 'sha512-conflict', tags: { latest: '1.2.3' } }));
+  conflict.mock.mockImplementationOnce(() => ({ integrity: null, tags: {} }));
   await assert.rejects(publishOnce({ packageVersion, integrity, lookup: conflict, publish }), /already exists with a different tarball/);
 });
 
 test('surfaces a failed publish when the version remains absent', async t => {
-  const lookup = t.mock.fn(() => ({ integrity: null, latest: '2.0.0' }));
+  const lookup = t.mock.fn(() => ({ integrity: null, tags: { latest: '2.0.0' } }));
   const publish = t.mock.fn(() => ({ status: 42 }));
   await assert.rejects(publishOnce({ packageVersion, integrity, lookup, publish }), /npm publish failed for @freesialuo\/contrib-scout@1\.2\.3 \(exit 42\)/);
   assert.equal(lookup.mock.callCount(), 2);

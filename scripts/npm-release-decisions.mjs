@@ -1,4 +1,4 @@
-// npm's current latest may include build metadata even though our release tags cannot.
+// An existing npm version may include build metadata even though our release tags cannot.
 const semver = /^(?<core>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(?:-(?<prerelease>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+(?<build>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
 
 function matchVersion(version) {
@@ -19,20 +19,41 @@ export function parseRelease(tag, expectedVersion) {
   return { version, prerelease: Boolean(match.prerelease) };
 }
 
-export function distTag({ version, prerelease }, latest) {
-  if (prerelease) return 'next';
-  if (latest === null) return 'latest';
-
-  const current = matchVersion(latest);
-  if (!current) throw new Error(`Invalid npm latest version: ${latest}`);
-  const parts = version.split('.');
-  const latestParts = current.core.split('.').map(BigInt);
-  for (const [i, part] of parts.map(BigInt).entries()) {
-    if (part < latestParts[i]) return `release-${parts[0]}.${parts[1]}`;
-    if (part > latestParts[i]) return 'latest';
+// SemVer compares numeric identifiers by magnitude, then non-numeric ones by ASCII.
+function compareParts(left, right) {
+  const a = left.split('.');
+  const b = right.split('.');
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    if (a[i] === b[i]) continue;
+    const aNumeric = /^\d+$/.test(a[i]);
+    const bNumeric = /^\d+$/.test(b[i]);
+    if (aNumeric !== bNumeric) return aNumeric ? -1 : 1;
+    if (aNumeric) return BigInt(a[i]) < BigInt(b[i]) ? -1 : 1;
+    return a[i] < b[i] ? -1 : 1;
   }
-  // A stable release is at least as recent as any prerelease of the same version.
-  return 'latest';
+  return a.length - b.length;
+}
+
+function channelIsNewer(tags, channel, candidate) {
+  if (!Object.hasOwn(tags, channel)) return false;
+  const current = matchVersion(tags[channel]);
+  if (!current) throw new Error(`Invalid npm ${channel} version: ${tags[channel]}`);
+  const core = compareParts(current.core, candidate.core);
+  if (core !== 0) return core > 0;
+  if (!candidate.prerelease) return false;
+  return !current.prerelease || compareParts(current.prerelease, candidate.prerelease) > 0;
+}
+
+export function distTag({ version, prerelease }, tags) {
+  const candidate = matchVersion(version);
+  let channel = 'next';
+  if (!prerelease) {
+    if (!channelIsNewer(tags, 'latest', candidate)) return 'latest';
+    const [major, minor] = candidate.core.split('.');
+    channel = `release-${major}.${minor}`;
+  }
+  // npm publish requires a tag. A version-specific tag leaves the shared channel in place.
+  return channelIsNewer(tags, channel, candidate) ? `version-${version}` : channel;
 }
 
 function differentTarball(packageVersion) {
@@ -51,9 +72,9 @@ export async function assertNotDiverged({ packageVersion, integrity, lookup }) {
 }
 
 export async function publishOnce({ packageVersion, integrity, lookup, publish }) {
-  let { integrity: existing, latest } = await lookup();
+  let { integrity: existing, tags } = await lookup();
   if (existing === null) {
-    const result = await publish(latest);
+    const result = await publish(tags);
     if (result.error) throw result.error;
     if (result.status === 0) return 'published';
 
