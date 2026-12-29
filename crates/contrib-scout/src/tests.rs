@@ -353,6 +353,42 @@ fn annotate_refreshes_repeated_issues_from_one_snapshot() {
 }
 
 #[test]
+fn annotate_checks_mixed_repository_identities() {
+    let path = db_path("annotate-mixed-names");
+    call(&path, &["mark", "o/r#12", "--status", "wip"]).unwrap();
+    let store = Store::open(&path).unwrap();
+    let repo = "o/r".parse().unwrap();
+    let good = json!({
+        "nameWithOwner": "O/r", "full_name": "o/R", "fullName": "O/R",
+        "name": "R", "owner": {"login": "O", "id": 1}, "html_url": "https://github.com/o/R"
+    });
+    for command_repo in [None, Some(&repo)] {
+        let first = json!({"number": 12, "repository": good});
+        let rows = annotate_issues(&store, &json!([first]).to_string(), command_repo).unwrap();
+        let rows = serde_json::to_value(rows).unwrap();
+        assert_eq!(rows[0]["mark"]["target"], "o/r#12");
+        assert_eq!(rows[0]["repository"], good);
+
+        for (field, conflict) in [
+            ("full_name", json!("x/y")),
+            ("fullName", json!("x/y")),
+            ("name", json!("y")),
+            ("owner", json!({"login": "x"})),
+            ("owner", json!("x")),
+            ("owner", json!({"id": 1})),
+            ("html_url", json!("https://github.com/x/y")),
+        ] {
+            let mut second = first.clone();
+            second["repository"][field] = conflict;
+            let input = json!([first, second]).to_string();
+            let error = annotate_issues(&store, &input, command_repo).unwrap_err();
+            assert_eq!(error.to_string(), "row 2");
+            assert!(format!("{error:#}").contains(&format!("repository.{field}")));
+        }
+    }
+}
+
+#[test]
 fn annotate_uses_the_command_repository_when_only_metadata_is_present() {
     let path = db_path("annotate-metadata");
     call(&path, &["mark", "o/r#1", "--status", "wip"]).unwrap();
