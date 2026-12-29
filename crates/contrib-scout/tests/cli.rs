@@ -225,6 +225,39 @@ fn a_command_line_it_cannot_read_exits_2_and_a_refused_call_exits_1() {
     assert!(answer["error"].as_str().unwrap().contains("gh not found"));
 }
 
+#[test]
+fn a_failed_stdout_reports_that_the_mark_may_have_committed() {
+    let dir = temp_dir("stdout");
+    let db = dir.join("state.db");
+    let file = dir.join("result");
+    std::fs::write(&file, "keep").unwrap();
+    let output = command(&db)
+        .args(["--agent", "a", "mark", "o/r", "--status", "wip"])
+        .stdout(std::fs::File::open(&file).unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        message.contains("stdout") && message.contains("committed"),
+        "{message}"
+    );
+    assert_eq!(std::fs::read(file).unwrap(), b"keep");
+    assert_eq!(run(&db, &["marks"]).1["marks"][0]["target"], "o/r");
+}
+
+#[test]
+fn a_reader_that_stops_early_keeps_the_command_exit_code() {
+    let db = temp_dir("pipe").join("state.db");
+    for (arg, code) in [("marks", 0), ("unknown-command", 2)] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = command(&db).arg(arg).stdout(writer).output().unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
+}
+
 const LAST_ISSUE: &str = "o/r#9223372036854775807";
 
 fn mark_repo_and_last_issue(db: &Path) {

@@ -275,10 +275,32 @@ fn main() -> ExitCode {
             (out.to_string(), code)
         }
     };
-    // A reader that stops early (`| head`) is not an error worth a panic.
-    let mut stdout = std::io::stdout().lock();
-    let _ = writeln!(stdout, "{}", text.trim_end()).and_then(|()| stdout.flush());
+    if let Err(error) = write_result(&text) {
+        // A reader that stops early (`| head`) leaves the command's status alone.
+        if error.kind() != std::io::ErrorKind::BrokenPipe {
+            let _ = writeln!(
+                std::io::stderr(),
+                "contrib-scout: writing to stdout: {error}. Changes may already have committed. Check marks before retrying."
+            );
+            if code == ExitCode::SUCCESS {
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     code
+}
+
+fn write_result(text: &str) -> std::io::Result<()> {
+    // On Unix, Stdout silently accepts EBADF even for a read-only file.
+    #[cfg(unix)]
+    let mut stdout = {
+        use std::os::fd::AsFd;
+        std::fs::File::from(std::io::stdout().as_fd().try_clone_to_owned()?)
+    };
+    #[cfg(not(unix))]
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{}", text.trim_end())?;
+    stdout.flush()
 }
 
 fn default_db() -> Result<PathBuf> {
