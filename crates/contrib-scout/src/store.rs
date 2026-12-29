@@ -166,6 +166,14 @@ fn has_marks(conn: &Connection, path: &Path) -> Result<bool> {
     has_table(conn, path, "marks")
 }
 
+// Opening the board and taking its next transaction may observe different schemas.
+fn require_marks(conn: &Connection, path: &Path) -> Result<()> {
+    if !has_marks(conn, path)? {
+        bail!("{} no longer has a marks table", path.display());
+    }
+    Ok(())
+}
+
 // A missing marks table alone does not mean this is a new board.
 fn check_empty(conn: &Connection, path: &Path) -> Result<()> {
     let empty: bool = conn
@@ -256,9 +264,8 @@ fn uri_token(text: &str) -> Option<String> {
     Some(token)
 }
 
-// SQLite refuses a writable URI mode on a read-only connection. Narrow only
-// valid requests. Leave the filename, other options and errors to SQLite.
-fn preview_uri(uri: &str) -> Result<String> {
+// Narrow writable URI modes to the access allowed by this connection.
+fn existing_uri(uri: &str, writable_mode: &str) -> Result<String> {
     let uri = uri.split('#').next().unwrap();
     let Some((file, query)) = uri.split_once('?') else {
         return Ok(uri.to_owned());
@@ -266,7 +273,7 @@ fn preview_uri(uri: &str) -> Result<String> {
     // SQLite truncates tokens at %00. A second mode after mode=memory
     // can even re-enable file creation despite SQLITE_OPEN_READ_ONLY.
     if query.contains("%00") {
-        bail!("cannot preview a database URI with %00 in its options");
+        bail!("cannot use %00 in URI options when file creation is disabled");
     }
     let mut seen_mode = false;
     let mut options = Vec::new();
@@ -274,11 +281,11 @@ fn preview_uri(uri: &str) -> Result<String> {
         let (name, value) = option.split_once('=').unwrap_or((option, ""));
         if uri_token(name).as_deref() == Some("mode") {
             if seen_mode {
-                bail!("cannot preview a database URI with multiple mode options");
+                bail!("cannot use multiple URI mode options when file creation is disabled");
             }
             seen_mode = true;
             if matches!(uri_token(value).as_deref(), Some("rw" | "rwc")) {
-                options.push("mode=ro");
+                options.push(writable_mode);
                 continue;
             }
         }
@@ -301,7 +308,7 @@ pub fn preview(
 ) -> Result<Vec<serde_json::Value>> {
     let uri = if is_uri(path) {
         let text = path.to_str().context("expected a UTF-8 database URI")?;
-        Some(preview_uri(text)?)
+        Some(existing_uri(text, "mode=ro")?)
     } else {
         None
     };
@@ -350,15 +357,39 @@ pub fn preview(
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_for_write(path, false)
+    }
+
+    // A batch requiring an existing mark cannot commit on an empty board.
+    // Run it against an empty in-memory board to report the same first error.
+    pub fn open_for_write(path: &Path, requires_mark: bool) -> Result<Self> {
         if let Some(parent) = path
             .parent()
-            .filter(|p| !p.as_os_str().is_empty() && !is_uri(path))
+            .filter(|p| !p.as_os_str().is_empty() && !is_uri(path) && !requires_mark)
         {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating the parent directory for {}", path.display()))?;
         }
         let failed = |operation: &'static str| move |error| database_error(path, operation, error);
-        let mut conn = Connection::open(path).map_err(failed("opening"))?;
+        let mut conn = if requires_mark {
+            let uri = if is_uri(path) {
+                let text = path.to_str().context("expected a UTF-8 database URI")?;
+                Some(existing_uri(text, "mode=rw")?)
+            } else {
+                if !path
+                    .try_exists()
+                    .with_context(|| format!("checking {}", path.display()))?
+                {
+                    return Self::open(Path::new(":memory:"));
+                }
+                None
+            };
+            let flags = OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE;
+            let source = uri.as_deref().map(Path::new).unwrap_or(path);
+            Connection::open_with_flags(source, flags).map_err(failed("opening"))?
+        } else {
+            Connection::open(path).map_err(failed("opening"))?
+        };
         conn.busy_timeout(Duration::from_secs(30))
             .map_err(failed("setting the busy timeout for"))?;
         if !has_marks(&conn, path)? {
@@ -374,6 +405,9 @@ impl Store {
                 let create = failed("creating the marks table in");
                 let mut statement = tx.prepare(SCHEMA).map_err(create)?;
                 check_empty(&tx, path)?;
+                if requires_mark {
+                    return Self::open(Path::new(":memory:"));
+                }
                 statement.execute([]).map_err(create)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                     .map_err(failed("writing the schema version to"))?;
@@ -393,9 +427,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !has_marks(&tx, &self.path)? {
-            bail!("{} no longer has a marks table", self.path.display());
-        }
+        require_marks(&tx, &self.path)?;
         check_key(&tx, &self.path)?;
         Ok(tx)
     }
@@ -487,10 +519,12 @@ impl Store {
         Ok(removed)
     }
 
-    /// The first read fixes the snapshot for all subsequent reads on this
-    /// store until the transaction ends. Deferred, so it takes no write lock.
+    /// Check compatibility in the snapshot that supplies the marks. Input may
+    /// have taken long enough for another process to upgrade the board.
     pub fn read_snapshot(&self) -> Result<rusqlite::Transaction<'_>> {
-        Ok(self.conn.unchecked_transaction()?)
+        let tx = self.conn.unchecked_transaction()?;
+        require_marks(&tx, &self.path)?;
+        Ok(tx)
     }
 
     pub fn mark(&self, target: &Target) -> Result<Option<Mark>> {
@@ -762,6 +796,24 @@ mod tests {
         })
         .unwrap();
         assert!(store.conn.is_autocommit());
+    }
+
+    #[test]
+    fn annotate_refuses_an_upgrade_between_open_and_read() {
+        let path = older_file("annotate-upgrade");
+        let store = Store::open(&path).unwrap();
+        let repo = "o/r".parse().unwrap();
+        let input = r#"[{"number":4}]"#;
+        assert!(crate::annotate_issues(&store, input, Some(&repo)).is_ok());
+
+        Connection::open(&path)
+            .unwrap()
+            .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        let fresh = Store::open(&path).err().unwrap().to_string();
+        assert!(fresh.contains("newer contrib-scout"), "{fresh}");
+        let pending = crate::annotate_issues(&store, input, Some(&repo)).unwrap_err();
+        assert_eq!(pending.to_string(), fresh);
     }
 
     #[test]

@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use store::{Mark, Store};
 
@@ -409,7 +409,8 @@ fn run(cli: Cli) -> Result<String> {
                     out
                 })
             } else {
-                Store::open(&path)?
+                let requires_mark = entries.iter().any(|(_, change)| change.requires_mark());
+                Store::open_for_write(&path, requires_mark)?
                     .set_marks(entries.iter().map(|(t, c)| (t, c)), agent, *with_written)
                     .map(|result| {
                         let marked: Vec<_> = entries.iter().map(|(t, _)| t.to_string()).collect();
@@ -428,13 +429,13 @@ fn run(cli: Cli) -> Result<String> {
             file: Some(file), ..
         } => {
             let entries = mark::read_removals(file)?;
-            let removed = Store::open(&path)?
+            let removed = Store::open_for_write(&path, true)?
                 .unmark_batch(&entries)
                 .map_err(explain)?;
             let out = json!({ "removed": removed });
             Ok(serde_json::to_string_pretty(&out)?)
         }
-        _ => execute(Store::open(&path)?, cli.command, agent).map_err(explain),
+        _ => execute(&path, cli.command, agent).map_err(explain),
     }
 }
 
@@ -456,15 +457,17 @@ fn writer(agent: Option<&str>) -> Result<&str> {
     Ok(agent)
 }
 
-fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<String> {
+fn execute(path: &Path, command: Command, agent: Option<&str>) -> Result<String> {
     let out = match command {
         Command::Annotate(Annotation::Issues { repo }) => {
+            let store = Store::open(path)?;
             let input =
                 std::io::read_to_string(std::io::stdin()).context("reading issues from stdin")?;
             let results = annotate_issues(&store, &input, repo.as_ref())?;
             return Ok(serde_json::to_string(&results)?);
         }
         Command::Search { kind, args } => {
+            let store = Store::open(path)?;
             let program = std::env::var_os("CONTRIB_SCOUT_GH").unwrap_or_else(|| "gh".into());
             let (results, hidden) = search(&store, kind, &args, |args| gh::run(&program, args))?;
             if hidden > 0 {
@@ -474,7 +477,8 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
                 } else {
                     "--hide-marked"
                 };
-                eprintln!(
+                let _ = writeln!(
+                    std::io::stderr().lock(),
                     "contrib-scout: {filter} left out {hidden} of {} results",
                     hidden + results.len()
                 );
@@ -510,6 +514,7 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
                 change.expected = Some(mark::if_unchanged(input, &targets)?);
             }
             let targets = unique(targets);
+            let mut store = Store::open_for_write(path, change.requires_mark())?;
             let result =
                 store.set_marks(targets.iter().map(|t| (t, &change)), agent, with_written)?;
             let marked: Vec<String> = targets.iter().map(Target::to_string).collect();
@@ -530,16 +535,20 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
             let expected = if_unchanged
                 .map(|input| mark::if_unchanged(input, &targets))
                 .transpose()?;
+            let mut store = Store::open_for_write(path, expected.is_some())?;
             json!({ "removed": store.unmark(&unique(targets), expected.as_ref())? })
         }
-        Command::Marks(listing) => listing.run(&store)?,
+        Command::Marks(listing) => listing.run(&Store::open(path)?)?,
         Command::Tags => {
+            let store = Store::open(path)?;
             let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            let snapshot = store.read_snapshot()?;
             for mark in store.marks(None)? {
                 for tag in mark.tags {
                     *counts.entry(tag).or_default() += 1;
                 }
             }
+            snapshot.commit()?;
             json!({ "tags": counts })
         }
     };
@@ -681,7 +690,7 @@ fn lookup_marks(
 }
 
 fn github_url(text: &str) -> bool {
-    let text = text.trim();
+    let text = text.trim().split(['?', '#']).next().unwrap();
     let path = text.split_once("://").map_or(text, |(_, path)| path);
     path.split_once('/').is_some_and(|(host, _)| {
         host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("www.github.com")
@@ -735,6 +744,37 @@ fn fields(input: &RawValue) -> Result<Fields> {
     Ok(serde_json::Deserializer::from_str(input.get()).deserialize_map(Object)?)
 }
 
+/// A row can carry gh and REST names together. All supplied names describe the same mark key.
+fn check_repository_names(repository: &Fields, repo: &Repo) -> Result<()> {
+    let full_name = repo.key();
+    for (field, expected) in [
+        ("name", &repo.name),
+        ("owner", &repo.owner),
+        ("fullName", &full_name),
+        ("full_name", &full_name),
+    ] {
+        let Some(value) = repository.get(field) else {
+            continue;
+        };
+        let name: String = if field == "owner" && value.get().starts_with('{') {
+            #[derive(serde::Deserialize)]
+            struct Owner {
+                login: String,
+            }
+            serde_json::from_str::<Owner>(value.get())
+                .context("expected repository.owner.login")?
+                .login
+        } else {
+            serde_json::from_str(value.get())
+                .with_context(|| format!("expected a name in repository.{field}"))?
+        };
+        if !name.eq_ignore_ascii_case(expected) {
+            bail!("repository.{field} does not match {repo}");
+        }
+    }
+    Ok(())
+}
+
 fn issue_identity(row: &Fields, repo: Option<&Repo>) -> Result<(Repo, IssueNumber)> {
     let number = row
         .get("number")
@@ -754,6 +794,7 @@ fn issue_identity(row: &Fields, repo: Option<&Repo>) -> Result<(Repo, IssueNumbe
             if repo.is_some_and(|r| *r != named) {
                 bail!("repository.nameWithOwner {name:?} conflicts with --repo");
             }
+            check_repository_names(&repository, &named)?;
             named
         }
         None => {
@@ -766,13 +807,19 @@ fn issue_identity(row: &Fields, repo: Option<&Repo>) -> Result<(Repo, IssueNumbe
                 .clone()
         }
     };
-    if let Some(url) = repository.get("url") {
-        if checked_url(url)?.parse::<Repo>()? != repo {
-            bail!("repository.url does not match {repo}");
+    for field in ["url", "html_url"] {
+        if let Some(url) = repository.get(field) {
+            if checked_url(url)?.parse::<Repo>()? != repo {
+                bail!("repository.{field} does not match {repo}");
+            }
         }
     }
     if let Some(url) = row.get("url") {
-        if checked_url(url)?.parse::<Target>()? != Target::Issue(repo.clone(), number) {
+        let url = checked_url(url)?;
+        // Only the URL path identifies the issue. A numeric fragment on a repository
+        // page is accepted as CLI target shorthand, but is still a repository link.
+        let path = url.split(['?', '#']).next().unwrap();
+        if path.parse::<Target>()? != Target::Issue(repo.clone(), number) {
             bail!("url does not match {repo}#{}", number.get());
         }
     }

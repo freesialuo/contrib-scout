@@ -18,6 +18,10 @@ pub struct Change {
 }
 
 impl Change {
+    pub fn requires_mark(&self) -> bool {
+        self.expected.as_ref().is_some_and(|e| e.mark.is_some())
+    }
+
     pub fn keep(status: Status) -> Self {
         Self {
             entry: None,

@@ -6,7 +6,7 @@ export const checksumsName = 'SHA256SUMS';
 // release older than the current latest (a backport) and a prerelease must say no.
 export function makeLatest(release, latestTag) {
   if (release.prerelease) return false;
-  return distTag(release, latestTag === null ? null : latestTag.replace(/^v/, '')) === 'latest';
+  return distTag(release, latestTag === null ? {} : { latest: latestTag.replace(/^v/, '') }) === 'latest';
 }
 
 export function archiveName(tag, target) {

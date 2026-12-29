@@ -109,7 +109,7 @@ contrib-scout marks --tag ai:banned
 contrib-scout tags                            # tags in use, to reuse rather than invent synonyms
 ```
 
-Already have the issues? Pipe a JSON array to `contrib-scout annotate issues` to refresh `mark` and `repo_mark` from the local board, even offline. It keeps every row in order, including repeats, and leaves other fields alone. Each issue needs a positive integer `number` and either `repository.nameWithOwner` (as in a saved `search issues` result) or `--repo owner/repo` for the whole list. If you supply both, they must agree. If `repository` includes `name`, `owner`, `full_name`, `fullName` or `html_url`, include `nameWithOwner` too. An issue `url`, if present, must point to the same issue on github.com. In PowerShell, first run `[Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)`, or the pipe can change non-ASCII titles or break the JSON.
+Already have the issues? Pipe a JSON array to `contrib-scout annotate issues` to refresh `mark` and `repo_mark` from the local board, even offline. It keeps every row in order, including repeats, and leaves other fields alone. Each issue needs a positive integer `number` and either `repository.nameWithOwner` (as in a saved `search issues` result) or `--repo owner/repo` for the whole list. If you supply both, they must agree. If `repository` includes `name`, `owner`, `full_name`, `fullName` or `html_url`, include `nameWithOwner` too. Each supplied identity must agree with it (case-insensitively). An issue `url`, if present, must point to the same issue on github.com. In PowerShell, first run `[Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)`, or the pipe can change non-ASCII titles or break the JSON.
 
 `search` takes every flag and query word of `gh search repos` and `gh search issues` (see `gh search issues --help`) and prints the JSON array `gh` prints, on one line. A repository gets `mark`; an issue gets `mark` and `repo_mark`; they are `null` when there is none. A mark carries `marked_at`, to compare with the result's `updatedAt` (name that field if you use `--json`).
 
@@ -213,7 +213,7 @@ $before = $read.marks[0] | ConvertTo-Json -Compress
 $before | contrib-scout mark owner/repo#12 --status wip --keep-details --if-unchanged -
 ```
 
-All these checks run in the write transaction and compare every field, so even a note edited in the same second counts as a change. A match gives the usual answer. Otherwise the command changes nothing and exits 1. The JSON error includes `"code":"mark_conflict"`, the normalized `target` and `current`, the mark at the time of the check or `null` if it was removed. Only a batch has an `entry` number. Without a check, writes and removals remain unconditional.
+All these checks run in the write transaction and compare every field, so even a note edited in the same second counts as a change. A match gives the usual answer. Otherwise the command changes nothing and exits 1. The JSON error includes `"code":"mark_conflict"`, the normalized `target` and `current`, the mark at the time of the check or `null` if it was removed. Only a batch has an `entry` number. Without a check, writes and removals remain unconditional. A saved-mark check on a missing plain database path returns a conflict without creating the file or its parent directories. For a missing SQLite URI, SQLite reports an open error.
 
 ### Remove a group of marks together
 
