@@ -274,15 +274,17 @@ node --test scripts/*.test.mjs
 
 ## Backward compatibility
 
-**0.7.0 is the oldest supported database version.** Use the same database path when upgrading from 0.7.x, 0.8.0 or 0.9.0. Version 0.10.0 reads and updates those marks in place. New boards still use SQLite schema 11. The CLI and JSON output also use 0.7.0 as their compatibility baseline.
+**Database compatibility starts with boards used by contrib-scout 0.7.0.** Keep the same database path when upgrading from 0.7.x, 0.8.0 or 0.9.0. Version 0.10.0 reads and updates those marks in place. New boards still use SQLite schema 11. The CLI and JSON output also use 0.7.0 as their compatibility baseline.
+
+An older board may contain a note with a Unicode line separator. `marks` displays the stored note. If a `--keep-details` edit reports that the note must be one line, resubmit it using `--note` with the line separator replaced by a space, and include the tags you want to keep.
 
 ### Upgrading from 0.9.0
 
 Version 0.10.0 adds three ways to work with an existing board.
 
 - Pipe saved issue JSON into `contrib-scout annotate issues --repo owner/repo` to refresh its marks offline.
-- Use `marks --round-robin-repos` to spread a shortlist across repositories. Combine it with `--repo-tag` or `--without-tag` to narrow the list before applying `--limit`.
-- [Preview a batch](#different-marks-in-one-command) with `mark --stdin --dry-run`. On the actual write, use `--with-written` to capture the committed marks for a later [conditional removal](#remove-a-group-of-marks-together). For a tag-only edit, `--keep-details` with `--add-tag` or `--remove-tag` preserves the note.
+- Use `marks --round-robin-repos` to spread a shortlist across repositories. For example, `contrib-scout marks --status shortlist --without-tag taken --round-robin-repos --limit 10` returns up to ten shortlisted marks, drawing from each repository in turn.
+- [Preview a batch](#different-marks-in-one-command) with `mark --stdin --dry-run`. On the actual write, use `--with-written` to capture the committed marks for a later [conditional removal](#remove-a-group-of-marks-together). When updating a mark, combine `--keep-details` with `--add-tag` or `--remove-tag` to preserve its note and other tags.
 
 Update the CLI and the [agent skill](#give-your-agent-the-skill) together before using these new commands and flags.
 
