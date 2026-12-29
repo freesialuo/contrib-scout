@@ -809,7 +809,11 @@ fn issue_identity(row: &Fields, repo: Option<&Repo>) -> Result<(Repo, IssueNumbe
         }
     }
     if let Some(url) = row.get("url") {
-        if checked_url(url)?.parse::<Target>()? != Target::Issue(repo.clone(), number) {
+        let url = checked_url(url)?;
+        // Only the URL path identifies the issue. A numeric fragment on a repository
+        // page is accepted as CLI target shorthand, but is still a repository link.
+        let path = url.split(['?', '#']).next().unwrap();
+        if path.parse::<Target>()? != Target::Issue(repo.clone(), number) {
             bail!("url does not match {repo}#{}", number.get());
         }
     }
