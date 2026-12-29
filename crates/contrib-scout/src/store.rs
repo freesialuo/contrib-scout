@@ -238,6 +238,11 @@ fn preview_uri(uri: &str) -> Result<String> {
     Ok(format!("{file}?{}", options.join("&")))
 }
 
+// Connection::open interprets file: URIs. Only SQLite knows their actual path.
+fn is_uri(path: &Path) -> bool {
+    path.as_os_str().as_encoded_bytes().starts_with(b"file:")
+}
+
 /// Read even the schema in the same snapshot. A missing board is empty,
 /// without creating a file or initializing a table for the preview.
 pub fn preview(
@@ -245,8 +250,7 @@ pub fn preview(
     entries: &[(Target, Change)],
     agent: &str,
 ) -> Result<Vec<serde_json::Value>> {
-    // Connection::open interprets file: URIs. Only SQLite knows their actual path.
-    let uri = if path.as_os_str().as_encoded_bytes().starts_with(b"file:") {
+    let uri = if is_uri(path) {
         let text = path.to_str().context("expected a UTF-8 database URI")?;
         Some(preview_uri(text)?)
     } else {
@@ -290,7 +294,10 @@ pub fn preview(
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Some(parent) = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && !is_uri(path))
+        {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating the parent directory for {}", path.display()))?;
         }
