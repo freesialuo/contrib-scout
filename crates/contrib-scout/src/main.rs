@@ -814,13 +814,14 @@ fn issue_identity(row: &Fields, repo: Option<&Repo>) -> Result<(Repo, IssueNumbe
             }
         }
     }
-    if let Some(url) = row.get("url") {
+    for field in ["url", "html_url"] {
+        let Some(url) = row.get(field) else { continue };
         let url = checked_url(url)?;
         // Only the URL path identifies the issue. A numeric fragment on a repository
         // page is accepted as CLI target shorthand, but is still a repository link.
         let path = url.split(['?', '#']).next().unwrap();
         if path.parse::<Target>()? != Target::Issue(repo.clone(), number) {
-            bail!("url does not match {repo}#{}", number.get());
+            bail!("{field} does not match {repo}#{}", number.get());
         }
     }
     Ok((repo, number))

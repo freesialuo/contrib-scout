@@ -19,7 +19,15 @@ pub struct Change {
 
 impl Change {
     pub fn requires_mark(&self) -> bool {
-        self.expected.as_ref().is_some_and(|e| e.mark.is_some())
+        matches!(self.details, Details::EditTags { .. })
+            || self.expected.as_ref().is_some_and(|e| e.mark.is_some())
+    }
+
+    pub fn legacy_claim_key(&self, target: &Target) -> Option<Target> {
+        match &self.expected {
+            Some(Expected { mark: None, .. }) => target.legacy_dot_git_key(),
+            _ => None,
+        }
     }
 
     pub fn keep(status: Status) -> Self {
@@ -279,11 +287,24 @@ fn entry(raw: &RawValue, seen: &mut HashSet<Target>) -> Result<(Target, Change)>
 
 pub fn read_batch(path: Option<&Path>) -> Result<Vec<(Target, Change)>> {
     let mut seen = HashSet::new();
-    read_array(path, str::parse, |number, raw| {
+    let entries = read_array(path, str::parse, |number, raw| {
         let (target, mut change) = entry(raw, &mut seen)?;
         change.entry = Some(number);
         Ok((target, change))
-    })
+    })?;
+    // A write would create both keys even if neither existed when previewed.
+    for (target, change) in &entries {
+        if let Some(legacy) = change.legacy_claim_key(target).filter(|t| seen.contains(t)) {
+            return Err(anyhow::anyhow!(
+                "cannot claim {target} as unmarked: the batch also writes its 0.9.0 key {legacy}"
+            ))
+            .context(Location {
+                entry: change.entry,
+                target: Some(target.to_string()),
+            });
+        }
+    }
+    Ok(entries)
 }
 
 /// Each saved mark supplies both the target and the exact value to remove.

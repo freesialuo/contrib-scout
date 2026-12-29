@@ -109,7 +109,7 @@ contrib-scout marks --tag ai:banned
 contrib-scout tags                            # tags in use, to reuse rather than invent synonyms
 ```
 
-Already have the issues? Pipe a JSON array to `contrib-scout annotate issues` to refresh `mark` and `repo_mark` from the local board, even offline. It keeps every row in order, including repeats, and leaves other fields alone. Each issue needs a positive integer `number` and either `repository.nameWithOwner` (as in a saved `search issues` result) or `--repo owner/repo` for the whole list. If you supply both, they must agree. If `repository` includes `name`, `owner`, `full_name`, `fullName` or `html_url`, include `nameWithOwner` too. Each supplied identity must agree with it (case-insensitively). An issue `url`, if present, must point to the same issue on github.com. In PowerShell, first run `[Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)`, or the pipe can change non-ASCII titles or break the JSON.
+Already have the issues? Pipe a JSON array to `contrib-scout annotate issues` to refresh `mark` and `repo_mark` from the local board, even offline. It keeps every row in order, including repeats, and leaves other fields alone. Each issue needs a positive integer `number` and either `repository.nameWithOwner` (as in a saved `search issues` result) or `--repo owner/repo` for the whole list. If you supply both, they must agree. If `repository` includes `name`, `owner`, `full_name`, `fullName` or `html_url`, include `nameWithOwner` too. Each supplied identity must agree with it (case-insensitively). If an issue has a top-level `url` or `html_url`, each link must point to that issue or pull request on github.com. In PowerShell, first run `[Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)`, or the pipe can change non-ASCII titles or break the JSON.
 
 `search` takes every flag and query word of `gh search repos` and `gh search issues` (see `gh search issues --help`) and prints the JSON array `gh` prints, on one line. A repository gets `mark`; an issue gets `mark` and `repo_mark`; they are `null` when there is none. A mark carries `marked_at`, to compare with the result's `updatedAt` (name that field if you use `--json`).
 
@@ -151,7 +151,7 @@ Use `--add-tag` and `--remove-tag` with `--keep-details` to edit existing marks.
 contrib-scout mark owner/repo#12 --status info --keep-details --remove-tag pr:submitted --add-tag pr:merged
 ```
 
-Adding a tag already present or removing one already absent leaves the tags alone. You cannot both add and remove the same tag after trimming and lowercasing. If any target is unmarked, the whole edit fails. For a single target you can also use `--if-unchanged`.
+Adding a tag already present or removing one already absent leaves the tags alone. You cannot both add and remove the same tag after trimming and lowercasing. If any target is unmarked, the whole edit fails. On a missing plain database path, a tag edit leaves the file and its parent directories absent. For a single target you can also use `--if-unchanged`.
 
 `contrib-scout mark --file marks.json` reads a nonempty UTF-8 JSON array. To pipe the same array in, use `contrib-scout mark --stdin`. (`--file -` reads a file named `-`.) Give the targets and their details in the array. The whole batch has one writer (`--agent` or `CONTRIB_SCOUT_AGENT`) and one timestamp.
 
@@ -197,7 +197,7 @@ Use `--if-unchanged -` to read the object from standard input. The check works w
 contrib-scout unmark owner/repo#12 --if-unchanged "$mine"
 ```
 
-If the target had no mark when you read it, `contrib-scout mark owner/repo#12 --status wip --if-unmarked` writes yours only if there is still none. A mark on the repository does not count as one on its issue. The option is for one target, without `--if-unchanged`, `--file` or `--stdin`.
+If the target had no mark when you read it, `contrib-scout mark owner/repo#12 --status wip --if-unmarked` writes yours only if there is still none. A mark on the repository does not count as one on its issue. The option is for one target, without `--if-unchanged`, `--file` or `--stdin`. For a repository name ending in `.git`, first check the [0.9.0 upgrade notes](#upgrading-from-090).
 
 In PowerShell, pipe the mark in. Version 5.1 takes the quotes out of a JSON argument, and the pipes can change non-ASCII text unless both encodings are UTF-8. PowerShell 7 also turns a note that looks like a date, such as `2026-12-24T02:00:00+03:00`, into one and writes it back in another form, which is then a false conflict. `-DateKind String` prevents that from 7.5 on. PowerShell 5.1 leaves the note alone. In 7.0 to 7.4, which lack the option, the example stops with an error: update, or use 5.1 or Bash.
 
@@ -217,11 +217,21 @@ All these checks run in the write transaction and compare every field, so even a
 
 ### Remove a group of marks together
 
-To withdraw a handoff only while both marks still match, save the `.marks` array when you review them. Check the targets and writers before using the file. In Bash with `jq`, this saves a pair only if both marks were found.
+To withdraw a handoff only while both marks still match, save the `.marks` array when you review them. In Bash with `jq`, this replaces the saved pair only after both marks have been found and written successfully.
 
 ```sh
-contrib-scout marks owner/repo#12 owner/repo#14 | jq -e '.marks | select(length == 2)' > ~/agent-7-handoff.json
-# Later, if you cancel the handoff
+(
+  set -o pipefail
+  tmp=$(mktemp ~/agent-7-handoff.XXXXXX) || exit 1
+  trap 'rm -f "$tmp"' EXIT
+  contrib-scout marks owner/repo#12 owner/repo#14 | jq -e '.marks | select(length == 2)' > "$tmp" &&
+    mv -f "$tmp" ~/agent-7-handoff.json
+)
+```
+
+Later, if you cancel the handoff, check the targets and writers in the saved file before removing the marks.
+
+```sh
 contrib-scout unmark --file ~/agent-7-handoff.json
 ```
 
@@ -266,7 +276,17 @@ node --test scripts/*.test.mjs
 
 **0.7.0** is the baseline for backward compatibility of the CLI, output and data files. Compatibility with earlier versions is no longer guaranteed.
 
-The upgrade notes below describe the transition to 0.7.0.
+### Upgrading from 0.9.0
+
+The new CLI reads and writes existing 0.9.0 boards directly. If a script passes a bare repository name ending in `.git`, check the target saved on the board before using the script again. For example, 0.9.0 stored `owner/repo.git#12` as `owner/repo#12`. The new CLI preserves the suffix in bare names. Use the new CLI to inspect both keys.
+
+```sh
+contrib-scout marks 'owner/repo#12' 'owner/repo.git#12'
+```
+
+Read the `target` in each returned mark. To keep working on the mark that 0.9.0 wrote, use its stored spelling, such as `owner/repo#12`, in scripts and handoffs. Upgrade every agent sharing the board before introducing a literal `.git` name. Older writers still strip the suffix.
+
+When the literal target is absent and the 0.9.0 spelling already has a mark, `--if-unmarked` refuses the claim and identifies both keys. The same guard applies to `if_unmarked` in batch previews and writes. A batch that tries to create the guarded claim and write its older spelling together is rejected. Existing marks under the two keys can be inspected and updated separately.
 
 ### Upgrading from 0.6
 
