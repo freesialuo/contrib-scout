@@ -338,6 +338,7 @@ fn annotate_refreshes_repeated_issues_from_one_snapshot() {
     ]"#;
     write_after_first_read(&path, &["mark", "o/r", "o/r#1", "--status", "wip"]);
     let rows = annotate_issues(&store, input, Some(&repo)).unwrap();
+    let rows = serde_json::to_value(rows).unwrap();
     assert_eq!(rows[0]["repo_mark"]["note"], "old");
     assert_eq!(rows[1]["repo_mark"], rows[0]["repo_mark"]);
     assert_eq!(rows[0]["mark"], Value::Null);
@@ -345,6 +346,7 @@ fn annotate_refreshes_repeated_issues_from_one_snapshot() {
     assert_eq!(rows[1]["labels"], json!(["bug"]));
     let saved = serde_json::to_string(&rows).unwrap();
     for row in annotate_issues(&store, &saved, Some(&repo)).unwrap() {
+        let row = serde_json::to_value(row).unwrap();
         assert_eq!(row["repo_mark"]["status"], "wip");
         assert_eq!(row["mark"]["target"], "o/r#1");
     }

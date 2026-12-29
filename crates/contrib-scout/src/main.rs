@@ -15,6 +15,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use model::{IssueNumber, Repo, Status, Target};
+use serde_json::value::{to_raw_value, RawValue};
 use serde_json::{json, Value};
 use std::collections::{btree_map::Entry, BTreeMap};
 use std::ffi::OsString;
@@ -305,7 +306,7 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
             let input =
                 std::io::read_to_string(std::io::stdin()).context("reading issues from stdin")?;
             let results = annotate_issues(&store, &input, repo.as_ref())?;
-            return Ok(Value::Array(results).to_string());
+            return Ok(serde_json::to_string(&results)?);
         }
         Command::Search { kind, args } => {
             let program = std::env::var_os("CONTRIB_SCOUT_GH").unwrap_or_else(|| "gh".into());
@@ -523,24 +524,59 @@ fn search(
     let Ok(Value::Array(results)) = serde_json::from_slice(&printed) else {
         return Err(not_results());
     };
-    annotate(store, results, flags, |_, result| {
+    let hide = flags.iter().any(|arg| ours(&arg));
+    let only_unmarked = flags.iter().any(|arg| arg == "--only-unmarked");
+    let skipped = |mark: &Option<Mark>| mark.as_ref().is_some_and(|m| m.status == Status::Skip);
+    let mut shown = Vec::new();
+    let mut hidden = 0;
+    let snapshot = store.read_snapshot()?;
+    for mut result in results {
         let (repo, number) = match kind {
             Kind::Repos => (&result["fullName"], None),
             Kind::Issues => (
                 &result["repository"]["nameWithOwner"],
-                Some(issue_number(result).ok_or_else(not_results)?),
+                Some(
+                    result["number"]
+                        .as_i64()
+                        .and_then(IssueNumber::new)
+                        .ok_or_else(not_results)?,
+                ),
             ),
         };
         let repo: Repo = repo
             .as_str()
             .and_then(|name| name.parse().ok())
             .ok_or_else(not_results)?;
-        Ok((repo, number))
-    })
+        let (repo_mark, mark) = lookup_marks(store, repo, number)?;
+        let own = if number.is_some() { &mark } else { &repo_mark };
+        if hide && (skipped(&repo_mark) || skipped(&mark)) || only_unmarked && own.is_some() {
+            hidden += 1;
+            continue;
+        }
+        if number.is_some() {
+            result["mark"] = json!(mark);
+            result["repo_mark"] = json!(repo_mark);
+        } else {
+            result["mark"] = json!(repo_mark);
+        }
+        shown.push(result);
+    }
+    snapshot.commit()?;
+    Ok((shown, hidden))
 }
 
-fn issue_number(row: &Value) -> Option<IssueNumber> {
-    row["number"].as_i64().and_then(IssueNumber::new)
+/// Both commands read the same pair inside their snapshot, after receiving the input.
+fn lookup_marks(
+    store: &Store,
+    repo: Repo,
+    number: Option<IssueNumber>,
+) -> Result<(Option<Mark>, Option<Mark>)> {
+    let repo_mark = store.mark(&Target::Repo(repo.clone()))?;
+    let mark = match number {
+        Some(number) => store.mark(&Target::Issue(repo, number))?,
+        None => None,
+    };
+    Ok((repo_mark, mark))
 }
 
 fn github_url(text: &str) -> bool {
@@ -551,11 +587,12 @@ fn github_url(text: &str) -> bool {
     })
 }
 
-fn checked_url(value: &Value) -> Result<&str> {
-    value
-        .as_str()
-        .filter(|s| github_url(s))
-        .context("expected a github.com URL")
+fn checked_url(value: &RawValue) -> Result<String> {
+    let url: String = serde_json::from_str(value.get()).context("expected a github.com URL")?;
+    if !github_url(&url) {
+        bail!("expected a github.com URL");
+    }
+    Ok(url)
 }
 
 fn issue_repo(name: &str) -> Result<Repo> {
@@ -565,17 +602,52 @@ fn issue_repo(name: &str) -> Result<Repo> {
     name.parse()
 }
 
-fn issue_identity(row: &Value, repo: Option<&Repo>) -> Result<(Repo, IssueNumber)> {
-    if !row.is_object() {
-        bail!("expected an issue object");
+type Fields = BTreeMap<String, Box<RawValue>>;
+
+/// Keep caller-supplied values verbatim, including numbers outside f64 precision.
+/// A plain map would silently pick the last of two conflicting identity fields.
+fn fields(input: &RawValue) -> Result<Fields> {
+    struct Object;
+
+    impl<'de> serde::de::Visitor<'de> for Object {
+        type Value = Fields;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Fields, M::Error> {
+            let mut fields = Fields::new();
+            while let Some(name) = map.next_key::<String>()? {
+                if fields.contains_key(&name) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate field {name:?}"
+                    )));
+                }
+                fields.insert(name, map.next_value()?);
+            }
+            Ok(fields)
+        }
     }
-    let number = issue_number(row).context("expected a positive integer issue number")?;
+
+    use serde::Deserializer;
+    Ok(serde_json::Deserializer::from_str(input.get()).deserialize_map(Object)?)
+}
+
+fn issue_identity(row: &Fields, repo: Option<&Repo>) -> Result<(Repo, IssueNumber)> {
+    let number = row
+        .get("number")
+        .and_then(|n| serde_json::from_str(n.get()).ok())
+        .and_then(IssueNumber::new)
+        .context("expected a positive integer issue number")?;
     let repo = match row.get("repository") {
         Some(repository) => {
-            let name = repository["nameWithOwner"]
-                .as_str()
+            let repository = fields(repository)?;
+            let name: String = repository
+                .get("nameWithOwner")
+                .and_then(|name| serde_json::from_str(name.get()).ok())
                 .context("expected repository.nameWithOwner")?;
-            let named = issue_repo(name)?;
+            let named = issue_repo(&name)?;
             if repo.is_some_and(|r| *r != named) {
                 bail!("repository.nameWithOwner {name:?} conflicts with --repo");
             }
@@ -598,52 +670,23 @@ fn issue_identity(row: &Value, repo: Option<&Repo>) -> Result<(Repo, IssueNumber
     Ok((repo, number))
 }
 
-fn annotate_issues(store: &Store, input: &str, repo: Option<&Repo>) -> Result<Vec<Value>> {
-    let rows = serde_json::from_str(input.strip_prefix('\u{feff}').unwrap_or(input))
-        .context("expected a JSON array of issues on stdin")?;
-    let (results, _) = annotate(store, rows, &[], |position, row| {
-        let (repo, number) =
-            issue_identity(row, repo).with_context(|| format!("row {position}"))?;
-        Ok((repo, Some(number)))
-    })?;
-    Ok(results)
-}
-
-/// Only hold the snapshot while annotating, never while waiting for gh or stdin.
-fn annotate(
-    store: &Store,
-    results: Vec<Value>,
-    flags: &[String],
-    identify: impl Fn(usize, &Value) -> Result<(Repo, Option<IssueNumber>)>,
-) -> Result<(Vec<Value>, usize)> {
-    let hide = flags.iter().any(|arg| FILTERS.contains(&arg.as_str()));
-    let only_unmarked = flags.iter().any(|arg| arg == "--only-unmarked");
-    let skipped = |mark: &Option<Mark>| mark.as_ref().is_some_and(|m| m.status == Status::Skip);
-    let mut shown = Vec::new();
-    let mut hidden = 0;
+fn annotate_issues(store: &Store, input: &str, repo: Option<&Repo>) -> Result<Vec<Fields>> {
+    let rows: Vec<&RawValue> =
+        serde_json::from_str(input.strip_prefix('\u{feff}').unwrap_or(input))
+            .context("expected a JSON array of issues on stdin")?;
+    let mut results = Vec::with_capacity(rows.len());
     let snapshot = store.read_snapshot()?;
-    for (i, mut result) in results.into_iter().enumerate() {
-        let (repo, number) = identify(i + 1, &result)?;
-        let repo_mark = store.mark(&Target::Repo(repo.clone()))?;
-        let mark = match number {
-            Some(number) => store.mark(&Target::Issue(repo, number))?,
-            None => None,
-        };
-        let own = if number.is_some() { &mark } else { &repo_mark };
-        if hide && (skipped(&repo_mark) || skipped(&mark)) || only_unmarked && own.is_some() {
-            hidden += 1;
-            continue;
-        }
-        if number.is_some() {
-            result["mark"] = json!(mark);
-            result["repo_mark"] = json!(repo_mark);
-        } else {
-            result["mark"] = json!(repo_mark);
-        }
-        shown.push(result);
+    for (i, raw) in rows.into_iter().enumerate() {
+        let context = || format!("row {}", i + 1);
+        let mut row = fields(raw).with_context(context)?;
+        let (repo, number) = issue_identity(&row, repo).with_context(context)?;
+        let (repo_mark, mark) = lookup_marks(store, repo, Some(number))?;
+        row.insert("mark".into(), to_raw_value(&mark)?);
+        row.insert("repo_mark".into(), to_raw_value(&repo_mark)?);
+        results.push(row);
     }
     snapshot.commit()?;
-    Ok((shown, hidden))
+    Ok(results)
 }
 
 #[cfg(test)]

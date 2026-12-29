@@ -315,6 +315,26 @@ fn recorded(dir: &Path, file: &str) -> String {
 }
 
 #[test]
+fn annotate_preserves_numbers_outside_the_issue_identity() {
+    let dir = temp_dir("annotate-numbers");
+    let input = dir.join("issues.json");
+    std::fs::write(
+        &input,
+        r#"[{"number":1,"external_id":18446744073709551617,"extra":[0.1234567890123456789]}]"#,
+    )
+    .unwrap();
+    let output = command(&dir.join("state.db"))
+        .args(["annotate", "issues", "--repo", "o/r"])
+        .stdin(std::fs::File::open(input).unwrap())
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("18446744073709551617"), "{text}");
+    assert!(text.contains("0.1234567890123456789"), "{text}");
+}
+
+#[test]
 fn annotate_is_an_offline_search_over_the_given_issues() {
     let dir = temp_dir("annotate");
     let db = dir.join("state.db");
@@ -367,12 +387,21 @@ fn annotate_is_an_offline_search_over_the_given_issues() {
         assert_eq!(code, Some(1), "{error}");
         assert!(error["error"].is_string());
     }
-    let (code, error) = annotate(r#"[{"number":1},{"number":0}]"#, &["--repo", "o/r"]);
-    assert_eq!(code, Some(1));
-    assert!(
-        error["error"].as_str().unwrap().contains("row 2"),
-        "{error}"
-    );
+    for bad in [
+        r#"{"number":0}"#,
+        r#"{"number":1e400}"#,
+        r#"{"number":2,"number":1}"#,
+        r#"{"number":1,"repository":{"nameWithOwner":"x/y","nameWithOwner":"o/r"}}"#,
+        r#"{"number":1,"url":"https://github.com/o/r/issues/2","url":"https://github.com/o/r/issues/1"}"#,
+    ] {
+        let input = format!(r#"[{{"number":1}},{bad}]"#);
+        let (code, error) = annotate(&input, &["--repo", "o/r"]);
+        assert_eq!(code, Some(1), "{input}: {error}");
+        assert!(
+            error["error"].as_str().unwrap().contains("row 2"),
+            "{input}: {error}"
+        );
+    }
     assert_eq!(run(&db, &["marks"]), before);
 }
 
