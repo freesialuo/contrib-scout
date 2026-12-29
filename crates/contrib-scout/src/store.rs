@@ -166,6 +166,14 @@ fn has_marks(conn: &Connection, path: &Path) -> Result<bool> {
     has_table(conn, path, "marks")
 }
 
+// Opening the board and taking its next transaction may observe different schemas.
+fn require_marks(conn: &Connection, path: &Path) -> Result<()> {
+    if !has_marks(conn, path)? {
+        bail!("{} no longer has a marks table", path.display());
+    }
+    Ok(())
+}
+
 // A missing marks table alone does not mean this is a new board.
 fn check_empty(conn: &Connection, path: &Path) -> Result<()> {
     let empty: bool = conn
@@ -393,9 +401,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !has_marks(&tx, &self.path)? {
-            bail!("{} no longer has a marks table", self.path.display());
-        }
+        require_marks(&tx, &self.path)?;
         check_key(&tx, &self.path)?;
         Ok(tx)
     }
@@ -487,10 +493,12 @@ impl Store {
         Ok(removed)
     }
 
-    /// The first read fixes the snapshot for all subsequent reads on this
-    /// store until the transaction ends. Deferred, so it takes no write lock.
+    /// Check compatibility in the snapshot that supplies the marks. Input may
+    /// have taken long enough for another process to upgrade the board.
     pub fn read_snapshot(&self) -> Result<rusqlite::Transaction<'_>> {
-        Ok(self.conn.unchecked_transaction()?)
+        let tx = self.conn.unchecked_transaction()?;
+        require_marks(&tx, &self.path)?;
+        Ok(tx)
     }
 
     pub fn mark(&self, target: &Target) -> Result<Option<Mark>> {
@@ -762,6 +770,24 @@ mod tests {
         })
         .unwrap();
         assert!(store.conn.is_autocommit());
+    }
+
+    #[test]
+    fn annotate_refuses_an_upgrade_between_open_and_read() {
+        let path = older_file("annotate-upgrade");
+        let store = Store::open(&path).unwrap();
+        let repo = "o/r".parse().unwrap();
+        let input = r#"[{"number":4}]"#;
+        assert!(crate::annotate_issues(&store, input, Some(&repo)).is_ok());
+
+        Connection::open(&path)
+            .unwrap()
+            .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        let fresh = Store::open(&path).err().unwrap().to_string();
+        assert!(fresh.contains("newer contrib-scout"), "{fresh}");
+        let pending = crate::annotate_issues(&store, input, Some(&repo)).unwrap_err();
+        assert_eq!(pending.to_string(), fresh);
     }
 
     #[test]

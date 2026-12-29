@@ -536,11 +536,13 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
         Command::Marks(listing) => listing.run(&store)?,
         Command::Tags => {
             let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            let snapshot = store.read_snapshot()?;
             for mark in store.marks(None)? {
                 for tag in mark.tags {
                     *counts.entry(tag).or_default() += 1;
                 }
             }
+            snapshot.commit()?;
             json!({ "tags": counts })
         }
     };
