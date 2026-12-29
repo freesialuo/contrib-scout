@@ -79,8 +79,8 @@ impl Listing {
             .filter(|m| wanted.is_empty() || wanted.contains(&m.target))
             .filter(|m| self.by.as_ref().is_none_or(|b| &m.agent == b))
             .filter(|m| self.status.is_none_or(|s| m.status == s))
-            .filter(|m| required.iter().all(|t| m.tags.contains(t)))
-            .filter(|m| !excluded.iter().any(|t| m.tags.contains(t)))
+            .filter(|m| required.iter().all(|t| has_tag(m, t)))
+            .filter(|m| !excluded.iter().any(|t| has_tag(m, t)))
             .filter(|m| {
                 self.note_contains
                     .as_ref()
@@ -98,7 +98,7 @@ impl Listing {
             }
             if let Some(tag) = &repo_tag {
                 let Some(repo) = parent else { continue };
-                if !parents.get(repo)?.is_some_and(|m| m.tags.contains(tag)) {
+                if !parents.get(repo)?.is_some_and(|m| has_tag(m, tag)) {
                     continue;
                 }
             }
@@ -147,6 +147,13 @@ impl Listing {
         snapshot.commit()?;
         Ok(out)
     }
+}
+
+// Older files can retain uppercase non-ASCII letters. Compare without changing the mark.
+fn has_tag(mark: &Mark, wanted: &str) -> bool {
+    mark.tags
+        .iter()
+        .any(|tag| tag == wanted || normalize_tag(tag).is_ok_and(|normalized| normalized == wanted))
 }
 
 // Canonical targets from the store or Target::to_string are repo or repo#number.

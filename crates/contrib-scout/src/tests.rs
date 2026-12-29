@@ -1217,6 +1217,33 @@ fn marks_require_all_tags_and_exclude_any_on_the_row_itself() {
 }
 
 #[test]
+fn marks_match_older_tag_spellings_without_changing_them() {
+    let path = db_path("old-tag-spelling");
+    call(&path, &["mark", "o/r", "o/r#1", "--status", "shortlist"]).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    // Older writers lowercased ASCII only. An unrelated invalid tag must not spoil a read.
+    for tags in [json!(["École:x"]), json!(["bad tag", "École:x"])] {
+        conn.execute("UPDATE marks SET tags = ?1", [tags.to_string()])
+            .unwrap();
+        let args = ["marks", "--kind", "issue", "--with-repo"];
+        let before = call(&path, &args).unwrap();
+        assert_eq!(before["marks"][0]["tags"], tags);
+        assert_eq!(before["repo_marks"]["o/r"]["tags"], tags);
+        let query = |flag| call(&path, &[&args[..], &[flag, "école:x"]].concat()).unwrap();
+        let own = query("--tag");
+        let excluded = query("--without-tag");
+        let parent = query("--repo-tag");
+        assert_eq!(
+            [&own["total"], &excluded["total"], &parent["total"]],
+            [1, 0, 1]
+        );
+        assert_eq!(own, before);
+        assert_eq!(parent, before);
+        assert_eq!(call(&path, &args).unwrap(), before);
+    }
+}
+
+#[test]
 fn with_repo_keeps_parent_marks_separate_from_the_requested_targets() {
     let path = db_path("repo-marks");
     call(
