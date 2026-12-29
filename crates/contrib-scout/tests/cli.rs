@@ -623,6 +623,19 @@ fn a_search_is_gh_search_with_the_marks_added() {
         "contrib-scout: --hide-marked left out 1 of 2 results"
     );
 
+    // A log reader may have already closed stderr. The JSON consumer on stdout
+    // still needs the same filtered rows and exit status.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = command(&db)
+        .args(["search", "issues", "--hide-marked", "--repo", "o/r"])
+        .env("CONTRIB_SCOUT_GH", &gh)
+        .stderr(writer)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(answer(&output).1, results);
+
     let output = search(&[
         "search",
         "issues",

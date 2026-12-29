@@ -474,7 +474,8 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
                 } else {
                     "--hide-marked"
                 };
-                eprintln!(
+                let _ = writeln!(
+                    std::io::stderr().lock(),
                     "contrib-scout: {filter} left out {hidden} of {} results",
                     hidden + results.len()
                 );
