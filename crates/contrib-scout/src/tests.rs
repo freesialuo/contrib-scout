@@ -885,6 +885,49 @@ fn mark_file_names_the_bad_entry_and_leaves_the_board_alone() {
 }
 
 #[test]
+fn silently_skipped_writes_roll_back_the_whole_batch() {
+    let path = db_path("skipped-writes");
+    call(&path, &["mark", "o/r#1", "o/r#2", "--status", "shortlist"]).unwrap();
+    let before = call(&path, &["marks"]).unwrap();
+    let saved = path.with_file_name("saved.json");
+    std::fs::write(&saved, before["marks"].to_string()).unwrap();
+    let batch = path.with_file_name("batch.json");
+    std::fs::write(
+        &batch,
+        r#"[{"target":"o/r#1","status":"wip"},{"target":"o/r#2","status":"wip"}]"#,
+    )
+    .unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER skip_insert BEFORE INSERT ON marks WHEN NEW.number = 2
+             BEGIN SELECT RAISE(IGNORE); END;
+             CREATE TRIGGER skip_delete BEFORE DELETE ON marks WHEN OLD.number = 2
+             BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+
+    for args in [
+        &["mark", "o/r#1", "o/r#2", "--status", "wip"][..],
+        &["mark", "--file", batch.to_str().unwrap(), "--with-written"],
+        &["unmark", "o/r#1", "o/r#2"],
+        &["unmark", "--file", saved.to_str().unwrap()],
+    ] {
+        let error = call(&path, args).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("0 rows"), "{message}");
+        if args[1] == "--file" {
+            assert!(message.contains("entry 2 (o/r#2)"), "{message}");
+        }
+        assert_eq!(call(&path, &["marks"]).unwrap(), before);
+    }
+    assert_eq!(
+        call(&path, &["unmark", "o/r#3"]).unwrap(),
+        json!({"removed":[]})
+    );
+}
+
+#[test]
 fn mark_file_rolls_back_a_database_error_after_a_replacement() {
     let path = db_path("rollback");
     let file = path.with_file_name("marks.json");

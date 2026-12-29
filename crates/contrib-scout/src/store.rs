@@ -430,6 +430,7 @@ impl Store {
                 ),
                 params![repo, number, change.status.as_str(), note, tags, agent, now],
             )
+            .and_then(exactly_one)
             .with_context(|| location(target, change))?;
             replaced.extend(old);
         }
@@ -526,6 +527,14 @@ impl Store {
     }
 }
 
+// A trigger can skip a write with RAISE(IGNORE) without returning a SQL error.
+fn exactly_one(changed: usize) -> rusqlite::Result<()> {
+    match changed {
+        1 => Ok(()),
+        n => Err(rusqlite::Error::StatementChangedRows(n)),
+    }
+}
+
 fn remove_target(
     tx: &rusqlite::Transaction<'_>,
     target: &Target,
@@ -533,11 +542,15 @@ fn remove_target(
 ) -> Result<Option<Mark>> {
     let current = read_target(tx, target, expected.is_some())?;
     check(target, expected, &current)?;
+    if current.is_none() {
+        return Ok(None);
+    }
     let (repo, number) = columns(target);
     tx.execute(
         "DELETE FROM marks WHERE repo = ?1 AND number = ?2",
         params![repo, number],
-    )?;
+    )
+    .and_then(exactly_one)?;
     Ok(current)
 }
 
