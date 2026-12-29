@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { expectedAssetNames, formatChecksums, makeLatest } from './github-release-decisions.mjs';
-import { distTag, publishOnce } from './npm-release-decisions.mjs';
+import { publishedState } from './npm-registry.mjs';
+import { distTag, parseRelease, publishOnce } from './npm-release-decisions.mjs';
 
 test('queued stable releases keep both latest versions current in either order', async () => {
   for (const versions of [['0.10.0', '0.9.1'], ['0.9.1', '0.10.0']]) {
@@ -16,9 +17,9 @@ test('queued stable releases keep both latest versions current in either order',
       const release = { version, prerelease: false };
       await publishOnce({
         packageVersion: `pkg@${version}`, integrity: 'sha512-test',
-        lookup: () => ({ latest: tags.latest, integrity: null }),
-        publish: latest => {
-          tags[distTag(release, latest)] = version;
+        lookup: () => ({ tags: { ...tags }, integrity: null }),
+        publish: currentTags => {
+          tags[distTag(release, currentTags)] = version;
           return { status: 0 };
         },
       });
@@ -30,6 +31,36 @@ test('queued stable releases keep both latest versions current in either order',
     assert.equal(tags.latest, '0.10.0');
     assert.equal(tags['release-0.9'], versions[1] === '0.9.1' ? '0.9.1' : undefined);
     assert.equal(releases.find(item => item.latest).tag, 'v0.10.0');
+  }
+});
+
+test('queued publications preserve the newest version of each npm channel', async t => {
+  let tags;
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ versions: {}, 'dist-tags': tags }));
+  for (const [channel, older, newer] of [
+    ['next', '1.1.0-rc.2', '1.1.0-rc.10'],
+    ['next', '1.1.0-alpha', '1.1.0-alpha.1'],
+    ['next', '1.1.0-2', '1.1.0-alpha'],
+    ['next', '1.0.9-rc.1', '1.1.0-alpha'],
+    ['release-0.9', '0.9.7', '0.9.8'],
+  ]) {
+    for (const order of [[older, newer], [newer, older]]) {
+      tags = { latest: '1.0.0' };
+      for (const version of order) {
+        const release = parseRelease(`v${version}`, version);
+        await publishOnce({
+          packageVersion: `pkg@${version}`, integrity: 'sha512-test',
+          lookup: () => publishedState('pkg', version),
+          publish: currentTags => {
+            tags[distTag(release, currentTags)] = version;
+            return { status: 0 };
+          },
+        });
+      }
+      assert.equal(tags[channel], newer, order.join(', '));
+      assert.equal(tags.latest, '1.0.0');
+      if (order[1] === older) assert.equal(tags[`version-${older}`], older);
+    }
   }
 });
 
