@@ -5,14 +5,14 @@ use crate::store::Mark;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 pub struct Change {
     pub entry: Option<usize>,
     pub status: Status,
-    /// None keeps this target's details from the row read under the write lock.
-    pub details: Option<Details>,
+    pub details: Details,
     /// None writes over whatever is there.
     pub expected: Option<Expected>,
 }
@@ -22,40 +22,88 @@ impl Change {
         Self {
             entry: None,
             status,
-            details: None,
+            details: Details::Keep,
             expected: None,
         }
     }
 
     pub fn new(status: Status, note: &str, tags: &[String]) -> Result<Self> {
         let note = checked_note(status, note)?.to_owned();
-        let mut tags = tags
-            .iter()
-            .map(|t| normalize_tag(t))
-            .collect::<Result<Vec<_>>>()?;
-        tags.sort();
-        tags.dedup();
+        let tags = normalized_tags(tags)?.into_iter().collect();
         Ok(Self {
             entry: None,
             status,
-            details: Some(Details { note, tags }),
+            details: Details::Replace { note, tags },
             expected: None,
         })
     }
 
-    /// Check the resulting mark without rewriting details from an older version.
-    pub fn check_kept(&self, note: &str, tags: &[String]) -> Result<()> {
-        checked_note(self.status, note)?;
-        for tag in tags {
-            normalize_tag(tag)?;
+    pub fn edit_tags(status: Status, add: &[String], remove: &[String]) -> Result<Self> {
+        let add = normalized_tags(add)?;
+        let remove = normalized_tags(remove)?;
+        if let Some(tag) = add.intersection(&remove).next() {
+            bail!("cannot use both --add-tag and --remove-tag for {tag:?}");
         }
-        Ok(())
+        Ok(Self {
+            details: Details::EditTags { add, remove },
+            ..Self::keep(status)
+        })
+    }
+
+    /// Resolve details from the row that passed the guard. Validate the note
+    /// without trimming it, since older marks may have surrounding spaces.
+    pub fn resolve<'a>(&'a self, old: Option<&'a Mark>) -> Result<(&'a str, Cow<'a, [String]>)> {
+        let (add, remove) = match &self.details {
+            Details::Replace { note, tags } => return Ok((note, Cow::Borrowed(tags))),
+            Details::Keep => {
+                let (note, tags) = match old {
+                    Some(old) => (old.note.as_str(), old.tags.as_slice()),
+                    None => ("", &[][..]),
+                };
+                checked_note(self.status, note)?;
+                for tag in tags {
+                    normalize_tag(tag)?;
+                }
+                return Ok((note, Cow::Borrowed(tags)));
+            }
+            Details::EditTags { add, remove } => (add, remove),
+        };
+
+        let old = old.context("cannot edit tags on an unmarked target")?;
+        checked_note(self.status, &old.note)?;
+        // Older marks may contain distinct spellings of the same normalized
+        // tag. Compare normalized keys but keep the original strings.
+        let mut pending = add.clone();
+        let mut edited = Vec::new();
+        for tag in &old.tags {
+            let key = normalize_tag(tag)?;
+            pending.remove(&key);
+            if !remove.contains(&key) {
+                edited.push(tag.clone());
+            }
+        }
+        if !pending.is_empty() {
+            edited.extend(pending);
+            edited.sort();
+        }
+        Ok((&old.note, Cow::Owned(edited)))
     }
 }
 
-pub struct Details {
-    pub note: String,
-    pub tags: Vec<String>,
+fn normalized_tags(tags: &[String]) -> Result<BTreeSet<String>> {
+    tags.iter().map(|tag| normalize_tag(tag)).collect()
+}
+
+pub enum Details {
+    Replace {
+        note: String,
+        tags: Vec<String>,
+    },
+    Keep,
+    EditTags {
+        add: BTreeSet<String>,
+        remove: BTreeSet<String>,
+    },
 }
 
 /// What the caller read on a target, to be compared under the write lock.

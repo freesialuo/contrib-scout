@@ -100,6 +100,12 @@ enum Command {
         /// Change status but keep each target's own note and tags (empty if unmarked).
         #[arg(long, conflicts_with_all = ["file", "stdin", "note", "tags"])]
         keep_details: bool,
+        /// Add a tag to each existing mark with --keep-details. Repeatable.
+        #[arg(long, value_name = "TAG", requires = "keep_details", conflicts_with_all = ["batch", "if_unmarked", "note", "tags"])]
+        add_tag: Vec<String>,
+        /// Remove a tag from each existing mark with --keep-details. Repeatable.
+        #[arg(long, value_name = "TAG", requires = "keep_details", conflicts_with_all = ["batch", "if_unmarked", "note", "tags"])]
+        remove_tag: Vec<String>,
         /// Replace one target only if its mark still matches this complete JSON
         /// object from marks, search or written. Use - to read it from stdin.
         #[arg(long, value_name = "MARK", conflicts_with_all = ["file", "stdin"])]
@@ -398,6 +404,8 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
             status,
             with_written,
             keep_details,
+            add_tag,
+            remove_tag,
             if_unchanged,
             if_unmarked,
             note,
@@ -406,7 +414,9 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
         } => {
             let agent = writer(agent)?;
             let status = status.expect("clap requires --status for positional targets");
-            let mut change = if keep_details {
+            let mut change = if !add_tag.is_empty() || !remove_tag.is_empty() {
+                mark::Change::edit_tags(status, &add_tag, &remove_tag)?
+            } else if keep_details {
                 mark::Change::keep(status)
             } else {
                 mark::Change::new(status, &note, &tags)?
@@ -423,9 +433,9 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
             let mut out = result.output(marked, agent);
             out["status"] = json!(status);
             // Only the ordinary positional form has a shared note and tags.
-            if let Some(details) = change.details {
-                out["note"] = json!(details.note);
-                out["tags"] = json!(details.tags);
+            if let mark::Details::Replace { note, tags } = change.details {
+                out["note"] = json!(note);
+                out["tags"] = json!(tags);
             }
             out
         }

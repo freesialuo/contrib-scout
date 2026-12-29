@@ -144,6 +144,14 @@ contrib-scout marks --status shortlist --round-robin-repos --limit 10
 
 `contrib-scout mark owner/repo#12 owner/repo#14 --status wip --keep-details` changes the status, writer and time while keeping each target's own note and tags. An unmarked target starts with empty details. If any target lacks a usable note for `info` or `skip`, nothing is written. Use `--keep-details` with positional targets and leave out `--note` and `--tag`. Without it, omitted details are cleared as usual.
 
+Use `--add-tag` and `--remove-tag` with `--keep-details` to edit existing marks. Both flags are repeatable. After a pull request lands, this keeps the note and all other tags.
+
+```sh
+contrib-scout mark owner/repo#12 --status info --keep-details --remove-tag pr:submitted --add-tag pr:merged
+```
+
+Adding a tag already present or removing one already absent leaves the tags alone. You cannot both add and remove the same tag after trimming and lowercasing. If any target is unmarked, the whole edit fails. For a single target you can also use `--if-unchanged`.
+
 `contrib-scout mark --file marks.json` reads a nonempty UTF-8 JSON array. To pipe the same array in, use `contrib-scout mark --stdin`. (`--file -` reads a file named `-`.) Give the targets and their details in the array. The whole batch has one writer (`--agent` or `CONTRIB_SCOUT_AGENT`) and one timestamp.
 
 ```json

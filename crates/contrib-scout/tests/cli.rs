@@ -687,6 +687,7 @@ fn if_unchanged_compares_details_even_in_the_same_second() {
     let (db, expected) = shortlist("same-second", "o/r#1");
     let read = || run(&db, &["marks", "o/r#1"]).1["marks"][0].clone();
     let update = ["--agent", "b", "mark", "O/R#1", "--status", "wip"];
+    let edit = [&update[..], &["--keep-details", "--add-tag", "new"]].concat();
 
     // Change just the note, then just the tags relative to the saved mark.
     // Leave the timestamp untouched so the test cannot cross a second boundary.
@@ -698,7 +699,7 @@ fn if_unchanged_compares_details_even_in_the_same_second() {
         assert_eq!(other.execute(sql, []).unwrap(), 1);
         let current = read();
         assert_eq!(current["marked_at"], expected["marked_at"]);
-        for change in [&update[..], &["unmark", "O/R#1"]] {
+        for change in [&update[..], &edit, &["unmark", "O/R#1"]] {
             let output = command(&db)
                 .args(change)
                 .args(["--if-unchanged", &expected.to_string()])
@@ -740,7 +741,8 @@ fn if_unchanged_reports_a_deleted_mark_before_checking_kept_details() {
         "info",
         "--keep-details",
     ];
-    for change in [&keep[..], &["unmark", "o/r"]] {
+    let edit = [&keep[..], &["--remove-tag", "offline"]].concat();
+    for change in [&keep[..], &edit, &["unmark", "o/r"]] {
         let output = command(&db)
             .args(change)
             .args(["--if-unchanged", &expected.to_string()])

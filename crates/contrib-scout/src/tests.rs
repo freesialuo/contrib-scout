@@ -1066,6 +1066,8 @@ fn mark_batches_are_an_alternative_to_positional_marks() {
         &["--status", "wip"],
         &["--note", ""],
         &["--tag", "x"],
+        &["--add-tag", "x"],
+        &["--remove-tag", "x"],
     ] {
         for source in [&["--file", "marks.json"][..], &["--stdin"]] {
             let args = [&["cs", "mark"], source, extra].concat();
@@ -1158,6 +1160,139 @@ fn keep_details_uses_each_targets_own_note_and_tags() {
         assert_eq!(mark["note"], "");
         assert_eq!(mark["tags"], json!([]));
     }
+}
+
+#[test]
+fn tag_edits_keep_each_note_and_only_change_selected_tags() {
+    let path = db_path("edit-tags");
+    Store::open(&path).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            r#"INSERT INTO marks (repo, number, status, note, tags, agent, marked_at) VALUES
+                ('o/r', 1, 'wip', '  合并 "一"  ', '["offline","pr:submitted"]', 'old', 1000),
+                ('o/r', 2, 'wip', 'second', '["pr:merged","École:x","école:x"]', 'old', 1000);"#,
+        )
+        .unwrap();
+    let before = call(&path, &["marks"]).unwrap();
+    let out = call(
+        &path,
+        &[
+            "mark",
+            "o/r#1",
+            "o/r#2",
+            "--status",
+            "info",
+            "--keep-details",
+            "--remove-tag",
+            " PR:Submitted ",
+            "--remove-tag",
+            "absent",
+            "--add-tag",
+            "PR:merged",
+            "--add-tag",
+            "pr:merged",
+            "--with-written",
+        ],
+    )
+    .unwrap();
+    assert_eq!(out["replaced"], before["marks"]);
+    assert!(out.get("tags").is_none() && out.get("note").is_none());
+    let after = call(&path, &["marks"]).unwrap();
+    assert_eq!(out["written"], after["marks"]);
+    assert_eq!(out["written"][0]["tags"], json!(["offline", "pr:merged"]));
+    assert_eq!(
+        out["written"][1]["tags"],
+        json!(["pr:merged", "École:x", "école:x"])
+    );
+    for i in 0..2 {
+        let mark = &out["written"][i];
+        assert_eq!(mark["note"], before["marks"][i]["note"]);
+        assert_eq!(mark["agent"], "a");
+        assert_eq!(mark["status"], "info");
+        assert_ne!(mark["marked_at"], before["marks"][i]["marked_at"]);
+    }
+}
+
+#[test]
+fn tag_edits_roll_back_on_a_missing_or_invalid_second_mark() {
+    let path = db_path("edit-rollback");
+    call(&path, &["mark", "o/r", "--status", "info", "--note", "ok"]).unwrap();
+    let edit = |status, flag| {
+        let before = call(&path, &["marks"]).unwrap();
+        let error = call(
+            &path,
+            &[
+                "mark",
+                "o/r",
+                "o/r#2",
+                "--status",
+                status,
+                "--keep-details",
+                flag,
+                "x",
+            ],
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("o/r#2"));
+        assert_eq!(call(&path, &["marks"]).unwrap(), before);
+    };
+    edit("wip", "--add-tag");
+    edit("shortlist", "--remove-tag");
+    call(&path, &["mark", "o/r#2", "--status", "wip"]).unwrap();
+    edit("info", "--add-tag");
+    edit("skip", "--add-tag");
+}
+
+#[test]
+fn tag_edits_require_keep_details_and_disjoint_valid_tags() {
+    let path = db_path("edit-args");
+    call(&path, &["mark", "o/r", "--status", "wip"]).unwrap();
+    let before = call(&path, &["marks"]).unwrap();
+    for flag in ["--add-tag", "--remove-tag"] {
+        let mut args = vec!["cs", "mark", "o/r", "--status", "wip", flag, "bad tag"];
+        assert_eq!(
+            parse(&args).err().unwrap().kind(),
+            ErrorKind::MissingRequiredArgument
+        );
+        // Clap waives a required flag that conflicts with one given, and --note
+        // conflicts with --keep-details: the note would be dropped silently.
+        assert_eq!(
+            parse(&[&args[..], &["--note", "new"]].concat())
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::ArgumentConflict
+        );
+        args.push("--keep-details");
+        assert!(call(&path, &args[1..])
+            .unwrap_err()
+            .to_string()
+            .contains("bad tag"));
+        for extra in [&["--tag", "x"][..], &["--note", ""], &["--if-unmarked"]] {
+            assert_eq!(
+                parse(&[&args[..], extra].concat()).err().unwrap().kind(),
+                ErrorKind::ArgumentConflict
+            );
+        }
+    }
+    let error = call(
+        &path,
+        &[
+            "mark",
+            "o/r",
+            "--status",
+            "wip",
+            "--keep-details",
+            "--add-tag",
+            " ÉCOLE ",
+            "--remove-tag",
+            "école",
+        ],
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("école"));
+    assert_eq!(call(&path, &["marks"]).unwrap(), before);
 }
 
 #[test]
