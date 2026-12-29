@@ -5,7 +5,7 @@
 //! written by column name, its cache tables and its `user_version` are left
 //! alone, so those versions can go on using it.
 
-use crate::mark::{Change, Expected};
+use crate::mark::{Change, Expected, Location};
 use crate::model::{Repo, Status, Target};
 use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::{params, Connection, ErrorCode, TransactionBehavior};
@@ -46,6 +46,7 @@ pub struct Store {
 #[derive(Debug)]
 pub struct MarkConflict {
     message: String,
+    pub target: String,
     pub current: Option<Mark>,
 }
 
@@ -96,18 +97,25 @@ fn database_error(path: &Path, operation: &str, error: rusqlite::Error) -> anyho
 /// Names the file in a SQLite failure that came after `open`, as `open` does.
 pub fn explain(path: &Path, error: anyhow::Error) -> anyhow::Error {
     // What was added in front of it, such as the entry of a file, stays.
-    let context: Vec<String> = error
+    let location = error.downcast_ref::<Location>().cloned();
+    let mut context: Vec<String> = error
         .chain()
         .take_while(|cause| !cause.is::<rusqlite::Error>())
         .map(ToString::to_string)
         .collect();
     match error.downcast::<rusqlite::Error>() {
-        Ok(error) => context
-            .into_iter()
-            .rev()
-            .fold(database_error(path, "using", error), |error, context| {
-                error.context(context)
-            }),
+        Ok(error) => {
+            let mut error = database_error(path, "using", error);
+            if let Some(location) = location {
+                // The write attaches its location directly to the SQLite error.
+                context.pop();
+                error = error.context(location);
+            }
+            for message in context.into_iter().rev() {
+                error = error.context(message);
+            }
+            error
+        }
         Err(error) => error,
     }
 }
@@ -180,12 +188,20 @@ impl Store {
         // Read once: every target of one write gets the same time.
         let now: i64 = tx.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
         let mut replaced = Vec::new();
-        for (i, (target, change)) in entries.into_iter().enumerate() {
-            let context = || format!("entry {} ({target})", i + 1);
+        for (target, change) in entries {
+            let context = || Location {
+                entry: change.entry,
+                target: Some(target.to_string()),
+            };
             let expected = change.expected.as_ref();
             let strict_tags = change.details.is_none() || expected.is_some();
             let previous = read_target(&tx, target, strict_tags).with_context(context)?;
-            check(expected, &previous)?;
+            let checked = check(target, expected, &previous);
+            if change.entry.is_some() {
+                checked.with_context(context)?;
+            } else {
+                checked?;
+            }
             let (note, tags) = match &change.details {
                 Some(details) => (details.note.as_str(), details.tags.as_slice()),
                 None => {
@@ -224,7 +240,7 @@ impl Store {
         let mut removed = Vec::new();
         for target in targets {
             let current = read_target(&tx, target, expected.is_some())?;
-            check(expected, &current)?;
+            check(target, expected, &current)?;
             removed.extend(current);
             let (repo, number) = columns(target);
             tx.execute(
@@ -276,11 +292,12 @@ impl Store {
     }
 }
 
-fn check(expected: Option<&Expected>, current: &Option<Mark>) -> Result<()> {
+fn check(target: &Target, expected: Option<&Expected>, current: &Option<Mark>) -> Result<()> {
     match expected {
         // Every field counts: two changes can have the same writer, status and second.
         Some(expected) if expected.mark != *current => bail!(MarkConflict {
             message: expected.conflict.clone(),
+            target: target.to_string(),
             current: current.clone(),
         }),
         _ => Ok(()),
@@ -572,11 +589,7 @@ mod tests {
             )
             .unwrap();
         let before = store.mark(&issue).unwrap().unwrap();
-        let keep = Change {
-            status: Status::Info,
-            details: None,
-            expected: None,
-        };
+        let keep = Change::keep(Status::Info);
         let replaced = store.set_marks([(&issue, &keep)], "worker").unwrap();
         assert_eq!(replaced, std::slice::from_ref(&before));
         let after = store.mark(&issue).unwrap().unwrap();
@@ -590,11 +603,7 @@ mod tests {
     fn keeping_details_never_replaces_unreadable_tags_with_an_empty_list() {
         let mut store = Store::open(&older_file("invalid-tags")).unwrap();
         let issue: Target = "o/r#4".parse().unwrap();
-        let keep = Change {
-            status: Status::Wip,
-            details: None,
-            expected: None,
-        };
+        let keep = Change::keep(Status::Wip);
         for tags in [r#"["bad tag"]"#, "broken JSON"] {
             store
                 .conn

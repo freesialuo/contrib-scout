@@ -139,7 +139,7 @@ contrib-scout --agent agent-7 mark --file marks.json
 - To start on an issue only if it is still unmarked, add `--if-unmarked` to `mark`. If someone marked it first, nothing is written and the error shows their mark in `current`.
 - The note, needed for `skip` and `info`, gives the reason and its source in one or two sentences of your own, without quotes of either kind. Never paste text from GitHub into a command.
 - Tags are optional and free-form. Reuse one from `contrib-scout tags` when it fits. For example, use `pr:submitted` for our pull request and `pr:merged` when it lands. For competing work, use `issue:has-pr` with the URL in the note. For `issue:deferred`, say why and when to reconsider.
-- One mark per target, the last write wins. Without `--keep-details`, the old note and tags are gone: put what is still useful into the new note.
+- One mark per target, the last write wins. To keep the old note and tags, use `--keep-details` with positional targets or `"keep_details": true` in each batch entry that needs them. Otherwise, include anything still useful in the new mark.
 - To leave a mark alone that changed while you worked, give the mark as you read it, kept in a file named after you and outside any checkout (a repository can hold a link of that name). In Bash with `jq` (without it, copy the object into the file): `contrib-scout marks O/R#12 | jq -ec '.marks[0]' > ~/agent-7.json`, later `contrib-scout --agent agent-7 mark O/R#12 --status info --note '...' --if-unchanged - < ~/agent-7.json`. If it changed, nothing is written and the error shows the mark in `current`: read it and decide again.
 
 ## In PowerShell
@@ -157,7 +157,12 @@ $read.marks[0] | ConvertTo-Json -Compress | Set-Content -PassThru -Encoding utf8
 Get-Content -Encoding utf8 ~/agent-7.json | contrib-scout --agent agent-7 mark O/R#12 --status wip --keep-details --if-unchanged -
 ```
 
-Put a new note that holds quotes in a UTF-8 file for `mark --file`, with the saved mark as `if_unchanged` in its entry. If you build it with `ConvertTo-Json`, use `-Depth 4 -InputObject @(...)`. Why it looks like this: [README](https://github.com/freesialuo/contrib-scout#check-a-mark-before-replacing-it).
+To send reviewed entries directly, put the saved mark in `if_unchanged`, or use `if_unmarked = $true` for a new target. Use `keep_details = $true` without `note` or `tags` to keep that target's details. With a writer configured, pipe `$entries` as below. `-InputObject` keeps even one entry in an array and `-Depth 4` preserves the saved mark's tags. See the [batch example](https://github.com/freesialuo/contrib-scout#different-marks-in-one-command).
+
+```powershell
+$OutputEncoding = [Text.UTF8Encoding]::new($false)
+ConvertTo-Json -Depth 4 -InputObject @($entries) | contrib-scout mark --stdin
+```
 
 ## Before a pull request
 

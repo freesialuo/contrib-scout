@@ -76,27 +76,30 @@ enum Command {
     /// Mark repositories or issues for every agent, over any mark that is
     /// there: the answer lists the marks it replaced. A mark stops no one.
     #[command(
-        override_usage = "contrib-scout mark [OPTIONS] --status <STATUS> <TARGETS>...\n       contrib-scout mark --file <FILE>"
+        override_usage = "contrib-scout mark [OPTIONS] --status <STATUS> <TARGETS>...\n       contrib-scout mark --file <FILE>\n       contrib-scout mark --stdin"
     )]
     Mark {
         /// owner/repo or owner/repo#123 (several allowed).
-        #[arg(required_unless_present = "file")]
+        #[arg(required_unless_present_any = ["file", "stdin"])]
         targets: Vec<Target>,
-        #[arg(long, value_enum, required_unless_present = "file")]
+        #[arg(long, value_enum, required_unless_present_any = ["file", "stdin"])]
         status: Option<Status>,
         /// Instead, read a UTF-8 JSON array of marks (target, status, optional
-        /// note, tags and if_unchanged).
+        /// note, tags, keep_details, if_unchanged and if_unmarked).
         #[arg(long, conflicts_with_all = ["targets", "status", "note", "tags"])]
         file: Option<PathBuf>,
+        /// Read the same UTF-8 JSON array as --file from standard input.
+        #[arg(long, conflicts_with_all = ["file", "targets", "status", "note", "tags"])]
+        stdin: bool,
         /// Change status but keep each target's own note and tags (empty if unmarked).
-        #[arg(long, conflicts_with_all = ["file", "note", "tags"])]
+        #[arg(long, conflicts_with_all = ["file", "stdin", "note", "tags"])]
         keep_details: bool,
         /// Replace one target only if its mark still matches this complete JSON
         /// object from marks or search. Use - to read the object from stdin.
-        #[arg(long, value_name = "MARK", conflicts_with = "file")]
+        #[arg(long, value_name = "MARK", conflicts_with_all = ["file", "stdin"])]
         if_unchanged: Option<String>,
         /// Mark one target only if it has no mark.
-        #[arg(long, conflicts_with_all = ["file", "if_unchanged"])]
+        #[arg(long, conflicts_with_all = ["file", "stdin", "if_unchanged"])]
         if_unmarked: bool,
         /// What you found and where, in one line of your own words (required
         /// for skip and info).
@@ -240,6 +243,15 @@ fn main() -> ExitCode {
             if let Some(conflict) = error.downcast_ref::<store::MarkConflict>() {
                 out["code"] = json!("mark_conflict");
                 out["current"] = json!(conflict.current);
+                out["target"] = json!(conflict.target);
+            }
+            if let Some(location) = error.downcast_ref::<mark::Location>() {
+                if let Some(n) = location.entry {
+                    out["entry"] = json!(n);
+                }
+                if let Some(target) = &location.target {
+                    out["target"] = json!(target);
+                }
             }
             (out.to_string(), code)
         }
@@ -275,8 +287,36 @@ fn run(cli: Cli) -> Result<String> {
         Some(path) => path,
         None => default_db()?,
     };
-    let store = Store::open(&path)?;
-    execute(store, cli.command, cli.agent.as_deref()).map_err(|error| store::explain(&path, error))
+    let agent = cli.agent.as_deref();
+    let explain = |error| store::explain(&path, error);
+    match &cli.command {
+        Command::Mark { file, stdin, .. } if file.is_some() || *stdin => {
+            // Even initializing a new board takes a write lock. Finish reading first.
+            let agent = writer(agent)?;
+            let entries = mark::read_batch(file.as_deref())?;
+            let mut store = Store::open(&path)?;
+            let write = store
+                .set_marks(entries.iter().map(|(t, c)| (t, c)), agent)
+                .map_err(explain);
+            let replaced = if *stdin {
+                write.context("stdin")?
+            } else {
+                write?
+            };
+            let marked: Vec<_> = entries.iter().map(|(t, _)| t.to_string()).collect();
+            let out = json!({ "marked": marked, "agent": agent, "replaced": replaced });
+            Ok(serde_json::to_string_pretty(&out)?)
+        }
+        _ => execute(Store::open(&path)?, cli.command, agent).map_err(explain),
+    }
+}
+
+fn writer(agent: Option<&str>) -> Result<&str> {
+    let agent = one_line("--agent", agent.unwrap_or_default())?;
+    if agent.is_empty() {
+        bail!("set CONTRIB_SCOUT_AGENT (or --agent) before marking: a mark says who wrote it");
+    }
+    Ok(agent)
 }
 
 fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<String> {
@@ -308,56 +348,40 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
         Command::Mark {
             targets,
             status,
-            file,
             keep_details,
             if_unchanged,
             if_unmarked,
             note,
             tags,
+            ..
         } => {
-            let agent = one_line("--agent", agent.unwrap_or_default())?;
-            if agent.is_empty() {
-                bail!(
-                    "set CONTRIB_SCOUT_AGENT (or --agent) before marking: a mark says who wrote it"
-                );
-            }
-            if let Some(path) = file {
-                let entries = mark::read_file(&path)?;
-                let replaced = store.set_marks(entries.iter().map(|(t, c)| (t, c)), agent)?;
-                let marked: Vec<_> = entries.iter().map(|(t, _)| t.to_string()).collect();
-                json!({ "marked": marked, "agent": agent, "replaced": replaced })
+            let agent = writer(agent)?;
+            let status = status.expect("clap requires --status for positional targets");
+            let mut change = if keep_details {
+                mark::Change::keep(status)
             } else {
-                let status = status.expect("clap requires --status without --file");
-                let mut change = if keep_details {
-                    mark::Change {
-                        status,
-                        details: None,
-                        expected: None,
-                    }
-                } else {
-                    mark::Change::new(status, &note, &tags)?
-                };
-                if if_unmarked {
-                    change.expected = Some(mark::if_unmarked(&targets)?);
-                } else if let Some(input) = if_unchanged {
-                    change.expected = Some(mark::if_unchanged(input, &targets)?);
-                }
-                let targets = unique(targets);
-                let replaced = store.set_marks(targets.iter().map(|t| (t, &change)), agent)?;
-                let marked: Vec<String> = targets.iter().map(Target::to_string).collect();
-                let mut out = json!({
-                    "marked": marked,
-                    "status": status,
-                    "agent": agent,
-                    "replaced": replaced,
-                });
-                // Only the ordinary positional form has a shared note and tags.
-                if let Some(details) = change.details {
-                    out["note"] = json!(details.note);
-                    out["tags"] = json!(details.tags);
-                }
-                out
+                mark::Change::new(status, &note, &tags)?
+            };
+            if if_unmarked {
+                change.expected = Some(mark::if_unmarked(&targets)?);
+            } else if let Some(input) = if_unchanged {
+                change.expected = Some(mark::if_unchanged(input, &targets)?);
             }
+            let targets = unique(targets);
+            let replaced = store.set_marks(targets.iter().map(|t| (t, &change)), agent)?;
+            let marked: Vec<String> = targets.iter().map(Target::to_string).collect();
+            let mut out = json!({
+                "marked": marked,
+                "status": status,
+                "agent": agent,
+                "replaced": replaced,
+            });
+            // Only the ordinary positional form has a shared note and tags.
+            if let Some(details) = change.details {
+                out["note"] = json!(details.note);
+                out["tags"] = json!(details.tags);
+            }
+            out
         }
         Command::Unmark {
             targets,

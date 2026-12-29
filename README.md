@@ -142,20 +142,24 @@ contrib-scout marks --status shortlist --round-robin-repos --limit 10
 
 ### Different marks in one command
 
-`contrib-scout mark owner/repo#12 owner/repo#14 --status wip --keep-details` changes the status, writer and time while keeping each target's own note and tags. An unmarked target starts with empty details. If any target lacks a usable note for `info` or `skip`, nothing is written. Use `--keep-details` without `--note`, `--tag` or `--file`. Without it, omitted details are cleared as usual.
+`contrib-scout mark owner/repo#12 owner/repo#14 --status wip --keep-details` changes the status, writer and time while keeping each target's own note and tags. An unmarked target starts with empty details. If any target lacks a usable note for `info` or `skip`, nothing is written. Use `--keep-details` with positional targets and leave out `--note` and `--tag`. Without it, omitted details are cleared as usual.
 
-`contrib-scout mark --file marks.json` reads a nonempty UTF-8 JSON array. Give each target its own status, note and tags in the file. The whole batch has one writer (`--agent` or `CONTRIB_SCOUT_AGENT`) and one timestamp.
+`contrib-scout mark --file marks.json` reads a nonempty UTF-8 JSON array. To pipe the same array in, use `contrib-scout mark --stdin`. (`--file -` reads a file named `-`.) Use either option on its own after `mark`. The whole batch has one writer (`--agent` or `CONTRIB_SCOUT_AGENT`) and one timestamp.
 
 ```json
 [
   {"target":"owner/repo#12","status":"info","note":"Covered by https://github.com/owner/repo/pull/18","tags":["issue:has-pr"]},
-  {"target":"owner/repo#14","status":"shortlist","note":"Test the empty list."}
+  {"target":"owner/repo#14","status":"wip","keep_details":true,"if_unchanged":{"target":"owner/repo#14","status":"shortlist","note":"Test the empty list.","tags":[],"agent":"agent-7","marked_at":"2026-12-24T02:00:00Z"}},
+  {"target":"owner/repo#15","status":"shortlist","if_unmarked":true}
 ]
 ```
 
-Each entry needs `target` and `status`. A one-line `note` is required for `info` and `skip`. Omitted notes and tags default to `""` and `[]`. Use `--file` on its own after `mark`. An invalid entry or a repeated target (even under a different spelling) fails the whole batch. Entries are numbered from 1. The answer lists the targets in `marked`, the writer in `agent` and the previous marks in `replaced`, in input order.
+Each entry needs `target` and `status`. The example replaces the details on #12, keeps them on #14 if its mark still matches, and marks #15 only if it still has no mark.
 
-An entry can also have `if_unchanged`, the complete mark you read for its target from `marks` or `search`. If one of these marks changed or was removed, nothing in the file is written, and the error names the entry. Entries without the field are written over any mark. `null` is an error, so leave the field out for a target that had no mark.
+- Omitted notes and tags default to `""` and `[]`. To keep the target's own note and tags at write time, set `keep_details` to `true` and leave out both `note` and `tags`, even if empty. An unmarked target starts empty. The resulting mark needs a one-line note for `info` and `skip`.
+- For `if_unchanged`, supply the complete mark you read from `marks` or `search`. For an unmarked target, use `"if_unmarked":true` instead. A repository mark alone leaves its issues unmarked. Without either check, the entry can replace any mark. The two boolean fields default to `false`. `null` is invalid.
+
+An invalid entry, a repeated target (even under a different spelling) or a failed check leaves the whole batch unwritten. Errors include the entry number in `entry` (starting at 1) and the normalized `target` when known. On success, the answer lists the targets in `marked`, the writer in `agent` and the previous marks in `replaced`, in input order.
 
 ### Check a mark before replacing it
 
@@ -167,7 +171,7 @@ before=$(contrib-scout marks owner/repo#12 | jq -ec '.marks[0]')
 contrib-scout mark owner/repo#12 --status wip --keep-details --if-unchanged "$before"
 ```
 
-Use `--if-unchanged -` to read the object from standard input. The check works with `--keep-details` or new details. It cannot be combined with `--file`, whose entries have their own `if_unchanged`.
+Use `--if-unchanged -` to read the object from standard input. The check works with `--keep-details` or new details. With `--file` or `--stdin`, put the check in the entry instead.
 
 `unmark` takes the same option for one target, so that cleaning up does not remove what someone else wrote in the meantime. Save your mark right after you write it, and check that its `agent` is you.
 
@@ -177,7 +181,7 @@ mine=$(contrib-scout marks owner/repo#12 | jq -ec '.marks[0]')
 contrib-scout unmark owner/repo#12 --if-unchanged "$mine"
 ```
 
-If the target had no mark when you read it, `contrib-scout mark owner/repo#12 --status wip --if-unmarked` writes yours only if there is still none. A mark on the repository does not count as one on its issue. The option is for one target, without `--if-unchanged` or `--file`.
+If the target had no mark when you read it, `contrib-scout mark owner/repo#12 --status wip --if-unmarked` writes yours only if there is still none. A mark on the repository does not count as one on its issue. The option is for one target, without `--if-unchanged`, `--file` or `--stdin`.
 
 In PowerShell, pipe the mark in. Version 5.1 takes the quotes out of a JSON argument, and the pipes can change non-ASCII text unless both encodings are UTF-8. PowerShell 7 also turns a note that looks like a date, such as `2026-12-24T02:00:00+03:00`, into one and writes it back in another form, which is then a false conflict. `-DateKind String` prevents that from 7.5 on. PowerShell 5.1 leaves the note alone. In 7.0 to 7.4, which lack the option, the example stops with an error: update, or use 5.1 or Bash.
 
@@ -193,7 +197,7 @@ $before = $read.marks[0] | ConvertTo-Json -Compress
 $before | contrib-scout mark owner/repo#12 --status wip --keep-details --if-unchanged -
 ```
 
-All these checks run in the write transaction and compare every field, so even a note edited in the same second counts as a change. A match gives the usual answer. Otherwise the command changes nothing and exits 1. The JSON error includes `"code":"mark_conflict"` and `current`, the mark at the time of the check or `null` if it was removed. Without a check, writes and removals remain unconditional.
+All these checks run in the write transaction and compare every field, so even a note edited in the same second counts as a change. A match gives the usual answer. Otherwise the command changes nothing and exits 1. The JSON error includes `"code":"mark_conflict"`, the normalized `target` and `current`, the mark at the time of the check or `null` if it was removed. Only a batch has an `entry` number. Without a check, writes and removals remain unconditional.
 
 ### Where the marks are
 
