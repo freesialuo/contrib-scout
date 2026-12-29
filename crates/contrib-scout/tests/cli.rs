@@ -907,6 +907,33 @@ fn unmark_file_checks_the_second_mark_under_the_write_lock() {
 }
 
 #[test]
+fn unmark_file_uses_stored_keys_even_when_they_look_like_clone_paths() {
+    let (db, keep) = shortlist("saved-keys", "o/r#1");
+    let targets = ["o/r.GIT#1", "o/r.git.git#2", "o/r.GIT", "www.www.www.o/r"];
+    let (code, written) = run(
+        &db,
+        &[
+            &["--agent", "a", "mark"][..],
+            &targets,
+            &["--status", "wip"],
+        ]
+        .concat(),
+    );
+    assert_eq!(code, Some(0), "{written}");
+    assert_eq!(
+        written["marked"],
+        json!(["o/r.git#1", "o/r.git#2", "o/r.git", "www.o/r"])
+    );
+    let saved = &run(&db, &[&["marks"][..], &targets].concat()).1["marks"];
+    assert_eq!(saved.as_array().unwrap().len(), targets.len());
+    let file = db.with_file_name("snapshots.json");
+    std::fs::write(&file, saved.to_string()).unwrap();
+    let removed = run(&db, &["unmark", "--file", file.to_str().unwrap()]);
+    assert_eq!(removed, (Some(0), json!({"removed": saved})));
+    assert_eq!(run(&db, &["marks"]).1["marks"], json!([keep]));
+}
+
+#[test]
 fn unmark_file_removes_only_the_saved_marks_in_input_order() {
     let (db, unrelated) = shortlist("unmark-file", "o/r#2");
     let output = command(&db)

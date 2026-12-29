@@ -162,7 +162,7 @@ pub struct Location {
 }
 
 impl Location {
-    fn in_array(number: usize, raw: &RawValue) -> Self {
+    fn in_array(number: usize, raw: &RawValue, locate: fn(&str) -> Result<Target>) -> Self {
         // A bad sibling field may have stopped deserialization before the target.
         #[derive(Deserialize)]
         struct Key {
@@ -171,7 +171,7 @@ impl Location {
         let target = if raw.get().starts_with('{') {
             serde_json::from_str::<Key>(raw.get())
                 .ok()
-                .and_then(|key| key.target.parse::<Target>().ok())
+                .and_then(|key| locate(&key.target).ok())
         } else {
             None
         };
@@ -193,8 +193,7 @@ impl std::fmt::Display for Location {
     }
 }
 
-fn batch_target(text: &str, seen: &mut HashSet<Target>) -> Result<Target> {
-    let target: Target = text.parse()?;
+fn batch_target(target: Target, seen: &mut HashSet<Target>) -> Result<Target> {
     if !seen.insert(target.clone()) {
         bail!("duplicate target {target}");
     }
@@ -203,7 +202,7 @@ fn batch_target(text: &str, seen: &mut HashSet<Target>) -> Result<Target> {
 
 fn entry(raw: &RawValue, seen: &mut HashSet<Target>) -> Result<(Target, Change)> {
     let entry: Entry = serde_json::from_str(raw.get())?;
-    let target = batch_target(&entry.target, seen)?;
+    let target = batch_target(entry.target.parse()?, seen)?;
     let status = entry.status.parse()?;
     let mut change = if entry.keep_details {
         if entry.note.is_some() || entry.tags.is_some() {
@@ -228,7 +227,7 @@ fn entry(raw: &RawValue, seen: &mut HashSet<Target>) -> Result<(Target, Change)>
 
 pub fn read_batch(path: Option<&Path>) -> Result<Vec<(Target, Change)>> {
     let mut seen = HashSet::new();
-    read_array(path, |number, raw| {
+    read_array(path, str::parse, |number, raw| {
         let (target, mut change) = entry(raw, &mut seen)?;
         change.entry = Some(number);
         Ok((target, change))
@@ -238,9 +237,11 @@ pub fn read_batch(path: Option<&Path>) -> Result<Vec<(Target, Change)>> {
 /// Each saved mark supplies both the target and the exact value to remove.
 pub fn read_removals(path: &Path) -> Result<Vec<(Target, Expected)>> {
     let mut seen = HashSet::new();
-    read_array(Some(path), |_, raw| {
+    // A pasted URL can identify a bad entry but cannot stand in for a saved key.
+    let locate = |text: &str| Target::from_key(text).or_else(|_| text.parse());
+    read_array(Some(path), locate, |_, raw| {
         let mark: Mark = serde_json::from_str(raw.get())?;
-        let target = batch_target(&mark.target, &mut seen)?;
+        let target = batch_target(Target::from_key(&mark.target)?, &mut seen)?;
         let expected = Expected::snapshot("--file", mark, &target)?;
         Ok((target, expected))
     })
@@ -249,6 +250,7 @@ pub fn read_removals(path: &Path) -> Result<Vec<(Target, Expected)>> {
 /// Read a nonempty array from a file or stdin, locating errors in individual marks.
 fn read_array<T>(
     path: Option<&Path>,
+    locate: fn(&str) -> Result<Target>,
     mut decode: impl FnMut(usize, &RawValue) -> Result<T>,
 ) -> Result<Vec<T>> {
     let (text, source) = match path {
@@ -274,7 +276,7 @@ fn read_array<T>(
             } else {
                 Err(anyhow::anyhow!("expected a mark object"))
             }
-            .with_context(|| Location::in_array(number, raw))
+            .with_context(|| Location::in_array(number, raw, locate))
             .with_context(|| source.clone())
         })
         .collect()

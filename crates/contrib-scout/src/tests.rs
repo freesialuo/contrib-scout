@@ -1046,6 +1046,9 @@ fn unmark_file_requires_a_complete_distinct_mark_for_each_target() {
         (first.clone(), Some("o/r#1")),
         (saved("O/R#1"), Some("o/r#1")),
         (saved("O/R#2"), Some("o/r#2")),
+        (saved("https://github.com/o/r/issues/2"), Some("o/r#2")),
+        (saved("o/r.git#02"), Some("o/r.git#2")),
+        (json!({"target":"o/r.git#2"}), Some("o/r.git#2")),
         (saved("o/r#0"), None),
         (json!({"target":"o/r#2","status":"wip"}), Some("o/r#2")),
         (
