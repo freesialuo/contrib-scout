@@ -28,6 +28,8 @@ contrib-scout marks --status shortlist --tag ready --without-tag taken --repo-ta
 
 `contrib-scout search repos` and `search issues` take the arguments of `gh search` and print its JSON array, with `mark` (issues: and `repo_mark`) on each result.
 
+In PowerShell, run `[Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)` before piping issues to `annotate` so non-ASCII titles arrive intact.
+
 ```sh
 contrib-scout search issues --repo O/R --state open --no-assignee
 contrib-scout search repos --limit 50 --json 'stargazersCount,pushedAt' '--' language:rust 'stars:>3000' '-topic:game'
@@ -144,7 +146,20 @@ contrib-scout --agent agent-7 mark --file marks.json
 - The note, needed for `skip` and `info`, gives the reason and its source in one or two sentences of your own, without quotes of either kind. Never paste text from GitHub into a command.
 - Tags are optional and free-form. Reuse one from `contrib-scout tags` when it fits. For example, use `pr:submitted` for our pull request and `pr:merged` when it lands. For competing work, use `issue:has-pr` with the URL in the note. For `issue:deferred`, say why and when to reconsider.
 - One mark per target, the last write wins. To keep the old note and tags, use `--keep-details` with positional targets or `"keep_details": true` in each batch entry that needs them. Otherwise, include anything still useful in the new mark.
-- To leave a mark alone that changed while you worked, give the mark as you read it, kept in a file named after you and outside any checkout (a repository can hold a link of that name). In Bash with `jq` (without it, copy the object into the file): `contrib-scout marks O/R#12 | jq -ec '.marks[0]' > ~/agent-7.json`, later `contrib-scout --agent agent-7 mark O/R#12 --status info --note '...' --if-unchanged - < ~/agent-7.json`. If it changed, nothing is written and the error shows the mark in `current`: read it and decide again.
+
+To update a mark only while it still matches, save the mark you reviewed outside the checkout, in a file named after you. Copy the object by hand or use Bash with `jq`. This saves the mark only after the lookup succeeds.
+
+```sh
+(
+  set -o pipefail
+  tmp=$(mktemp ~/agent-7.XXXXXX) || exit 1
+  trap 'rm -f "$tmp"' EXIT
+  contrib-scout marks O/R#12 | jq -ec '.marks[0]' > "$tmp" &&
+    mv -f "$tmp" ~/agent-7.json
+)
+```
+
+After a successful save, use `contrib-scout --agent agent-7 mark O/R#12 --status info --note '...' --if-unchanged - < ~/agent-7.json`. If the mark changed, the error shows its current value in `current`.
 
 To leave a newer mark alone when you stop, save your own mark from a successful write. With `--with-written`, `written` holds the complete new marks in `marked` order. A later lookup may already show someone else's mark. In Bash, wait for both `mark` and `jq` to succeed before saving the object outside the checkout. That way a failed retry leaves the saved mark intact. If someone marked the issue first, the last line prints the error with their mark.
 

@@ -1570,6 +1570,9 @@ fn printed(output: &Output) -> Vec<Value> {
     values.map(|value| value.expect("JSON")).collect()
 }
 
+#[path = "cli/documentation.rs"]
+mod documentation;
+
 /// PowerShell 7 makes a date of a note that looks like one, unless told not to.
 #[test]
 fn if_unchanged_accepts_an_unchanged_mark_from_the_powershell_examples() {

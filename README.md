@@ -217,11 +217,21 @@ All these checks run in the write transaction and compare every field, so even a
 
 ### Remove a group of marks together
 
-To withdraw a handoff only while both marks still match, save the `.marks` array when you review them. Check the targets and writers before using the file. In Bash with `jq`, this saves a pair only if both marks were found.
+To withdraw a handoff only while both marks still match, save the `.marks` array when you review them. In Bash with `jq`, this replaces the saved pair only after both marks have been found and written successfully.
 
 ```sh
-contrib-scout marks owner/repo#12 owner/repo#14 | jq -e '.marks | select(length == 2)' > ~/agent-7-handoff.json
-# Later, if you cancel the handoff
+(
+  set -o pipefail
+  tmp=$(mktemp ~/agent-7-handoff.XXXXXX) || exit 1
+  trap 'rm -f "$tmp"' EXIT
+  contrib-scout marks owner/repo#12 owner/repo#14 | jq -e '.marks | select(length == 2)' > "$tmp" &&
+    mv -f "$tmp" ~/agent-7-handoff.json
+)
+```
+
+Later, if you cancel the handoff, check the targets and writers in the saved file before removing the marks.
+
+```sh
 contrib-scout unmark --file ~/agent-7-handoff.json
 ```
 
