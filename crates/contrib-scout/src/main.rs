@@ -106,9 +106,16 @@ enum Command {
         tags: Vec<String>,
     },
     /// Remove marks, anyone's: the answer lists them.
+    #[command(
+        override_usage = "contrib-scout unmark [OPTIONS] <TARGETS>...\n       contrib-scout unmark --file <FILE>"
+    )]
     Unmark {
-        #[arg(required = true)]
+        #[arg(required_unless_present = "file")]
         targets: Vec<Target>,
+        /// Read a nonempty UTF-8 JSON array of complete marks. Remove them
+        /// together only if every mark still matches.
+        #[arg(long, conflicts_with_all = ["targets", "if_unchanged"])]
+        file: Option<PathBuf>,
         /// Remove the mark on one target only if it still matches this complete
         /// JSON object from marks or search. Use - to read the object from stdin.
         #[arg(long, value_name = "MARK")]
@@ -310,6 +317,16 @@ fn run(cli: Cli) -> Result<String> {
             let out = json!({ "marked": marked, "agent": agent, "replaced": replaced });
             Ok(serde_json::to_string_pretty(&out)?)
         }
+        Command::Unmark {
+            file: Some(file), ..
+        } => {
+            let entries = mark::read_removals(file)?;
+            let removed = Store::open(&path)?
+                .unmark_batch(&entries)
+                .map_err(explain)?;
+            let out = json!({ "removed": removed });
+            Ok(serde_json::to_string_pretty(&out)?)
+        }
         _ => execute(Store::open(&path)?, cli.command, agent).map_err(explain),
     }
 }
@@ -383,6 +400,7 @@ fn execute(mut store: Store, command: Command, agent: Option<&str>) -> Result<St
         Command::Unmark {
             targets,
             if_unchanged,
+            ..
         } => {
             let expected = if_unchanged
                 .map(|input| mark::if_unchanged(input, &targets))

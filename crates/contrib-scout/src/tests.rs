@@ -1028,6 +1028,87 @@ fn if_unmarked_is_for_one_target_and_no_other_check() {
 }
 
 #[test]
+fn unmark_file_requires_a_complete_distinct_mark_for_each_target() {
+    let path = db_path("invalid-removals");
+    let file = path.with_file_name("saved.json");
+    let args = ["unmark", "--file", file.to_str().unwrap()];
+    let saved = |target: &str| {
+        json!({
+            "target": target, "status": "wip", "note": "", "tags": [],
+            "agent": "a", "marked_at": "2026-01-02T03:04:05Z"
+        })
+    };
+    let first = saved("o/r#1");
+    let mut object_status = saved("o/r#2");
+    object_status["status"] = json!({"wip": null});
+    for (bad, target) in [
+        (object_status, Some("o/r#2")),
+        (first.clone(), Some("o/r#1")),
+        (saved("O/R#1"), Some("o/r#1")),
+        (saved("O/R#2"), Some("o/r#2")),
+        (saved("o/r#0"), None),
+        (json!({"target":"o/r#2","status":"wip"}), Some("o/r#2")),
+        (
+            json!(["o/r#2", "wip", "", [], "a", "2026-01-02T03:04:05Z"]),
+            None,
+        ),
+        (Value::Null, None),
+    ] {
+        std::fs::write(&file, json!([first, bad]).to_string()).unwrap();
+        let error = call(&path, &args).unwrap_err();
+        let location = error.downcast_ref::<mark::Location>().unwrap();
+        assert_eq!(location.entry, Some(2));
+        assert_eq!(location.target.as_deref(), target);
+    }
+    for bytes in [&b"[]"[..], b"{}", b"[", b"[\xff]"] {
+        std::fs::write(&file, bytes).unwrap();
+        assert!(call(&path, &args).is_err());
+    }
+    assert!(!path.exists(), "invalid input opened the board");
+}
+
+#[test]
+fn unmark_file_cannot_be_combined_with_positional_removal() {
+    for extra in [&["o/r"][..], &["--if-unchanged", "-"]] {
+        let argv = [&["cs", "unmark", "--file", "saved.json"][..], extra].concat();
+        assert_eq!(
+            parse(&argv).err().unwrap().kind(),
+            ErrorKind::ArgumentConflict
+        );
+    }
+    assert_eq!(
+        parse(&["cs", "unmark"]).err().unwrap().kind(),
+        ErrorKind::MissingRequiredArgument
+    );
+}
+
+#[test]
+fn unmark_file_rolls_back_after_a_database_error() {
+    let path = db_path("rollback-removals");
+    call(&path, &["mark", "o/r", "o/r#2", "--status", "wip"]).unwrap();
+    let before = call(&path, &["marks"]).unwrap();
+    let file = path.with_file_name("saved.json");
+    std::fs::write(&file, before["marks"].to_string()).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_second BEFORE DELETE ON marks
+             WHEN OLD.number = 2 AND NOT EXISTS (SELECT 1 FROM marks WHERE number = 0)
+             BEGIN SELECT RAISE(ABORT, 'second delete failed'); END;",
+        )
+        .unwrap();
+    let error = call(&path, &["unmark", "--file", file.to_str().unwrap()]).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("second delete failed"),
+        "{error:#}"
+    );
+    let location = error.downcast_ref::<mark::Location>().unwrap();
+    assert_eq!(location.entry, Some(2));
+    assert_eq!(location.target.as_deref(), Some("o/r#2"));
+    assert_eq!(call(&path, &["marks"]).unwrap(), before);
+}
+
+#[test]
 fn if_unchanged_does_not_treat_unreadable_tags_as_empty() {
     let path = db_path("broken-tags");
     call(&path, &["mark", "o/r", "--status", "shortlist"]).unwrap();
@@ -1039,10 +1120,13 @@ fn if_unchanged_does_not_treat_unreadable_tags_as_empty() {
     let file = path.with_file_name("marks.json");
     let entry = format!(r#"[{{"target":"o/r","status":"wip","if_unchanged":{saved}}}]"#);
     std::fs::write(&file, entry).unwrap();
+    let removals = path.with_file_name("saved.json");
+    std::fs::write(&removals, format!("[{saved}]")).unwrap();
     for args in [
         &["mark", "o/r", "--status", "wip", "--if-unchanged", &saved][..],
         &["mark", "--file", file.to_str().unwrap()],
         &["unmark", "o/r", "--if-unchanged", &saved],
+        &["unmark", "--file", removals.to_str().unwrap()],
     ] {
         let error = call(&path, args).unwrap_err();
         assert!(format!("{error:#}").contains("invalid tags"), "{error:#}");

@@ -81,6 +81,10 @@ impl Expected {
         }
         let mark: Mark =
             serde_json::from_str(text).with_context(|| format!("invalid {option} mark"))?;
+        Self::snapshot(option, mark, target)
+    }
+
+    fn snapshot(option: &str, mark: Mark, target: &Target) -> Result<Self> {
         if mark.target != target.to_string() {
             bail!("{option} expects the mark for {target}");
         }
@@ -189,15 +193,17 @@ impl std::fmt::Display for Location {
     }
 }
 
-fn entry(raw: &RawValue, seen: &mut HashSet<Target>) -> Result<(Target, Change)> {
-    if !raw.get().starts_with('{') {
-        bail!("expected a mark object");
-    }
-    let entry: Entry = serde_json::from_str(raw.get())?;
-    let target: Target = entry.target.parse()?;
+fn batch_target(text: &str, seen: &mut HashSet<Target>) -> Result<Target> {
+    let target: Target = text.parse()?;
     if !seen.insert(target.clone()) {
         bail!("duplicate target {target}");
     }
+    Ok(target)
+}
+
+fn entry(raw: &RawValue, seen: &mut HashSet<Target>) -> Result<(Target, Change)> {
+    let entry: Entry = serde_json::from_str(raw.get())?;
+    let target = batch_target(&entry.target, seen)?;
     let status = entry.status.parse()?;
     let mut change = if entry.keep_details {
         if entry.note.is_some() || entry.tags.is_some() {
@@ -229,6 +235,17 @@ pub fn read_batch(path: Option<&Path>) -> Result<Vec<(Target, Change)>> {
     })
 }
 
+/// Each saved mark supplies both the target and the exact value to remove.
+pub fn read_removals(path: &Path) -> Result<Vec<(Target, Expected)>> {
+    let mut seen = HashSet::new();
+    read_array(Some(path), |_, raw| {
+        let mark: Mark = serde_json::from_str(raw.get())?;
+        let target = batch_target(&mark.target, &mut seen)?;
+        let expected = Expected::snapshot("--file", mark, &target)?;
+        Ok((target, expected))
+    })
+}
+
 /// Read a nonempty array from a file or stdin, locating errors in individual marks.
 fn read_array<T>(
     path: Option<&Path>,
@@ -251,9 +268,14 @@ fn read_array<T>(
         .enumerate()
         .map(|(i, raw)| {
             let number = i + 1;
-            decode(number, raw)
-                .with_context(|| Location::in_array(number, raw))
-                .with_context(|| source.clone())
+            // Serde can also deserialize a struct from a positional array.
+            if raw.get().starts_with('{') {
+                decode(number, raw)
+            } else {
+                Err(anyhow::anyhow!("expected a mark object"))
+            }
+            .with_context(|| Location::in_array(number, raw))
+            .with_context(|| source.clone())
         })
         .collect()
 }
