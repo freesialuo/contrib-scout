@@ -62,7 +62,7 @@ With Cargo (Rust 1.95 or later and a C compiler, for SQLite; builds `main`):
 cargo install --locked --git https://github.com/freesialuo/contrib-scout contrib-scout
 ```
 
-Without Node.js: download the archive for your system from the [Releases page](https://github.com/freesialuo/contrib-scout/releases), unpack it, and put the program in a folder on your `PATH`. If macOS blocks it, run `xattr -d com.apple.quarantine contrib-scout` in that folder.
+Without Node.js, download the archive for your system from the [Releases page](https://github.com/freesialuo/contrib-scout/releases). For releases after v0.10.0, you can [verify the build attestation](https://github.com/freesialuo/contrib-scout/blob/main/docs/releasing.md#verify-a-download) before unpacking. Put the program in a folder on your `PATH`. If macOS blocks it, run `xattr -d com.apple.quarantine contrib-scout` in that folder.
 
 This page and the [agent skill](skills/contrib-scout/SKILL.md) describe `main`, which can be ahead of the npm package. For an installed version, read both at its [tag](https://github.com/freesialuo/contrib-scout/tags). A skill from another version may name options that your version does not have.
 
