@@ -92,7 +92,37 @@ jobs:
           echo "MSRV=$msrv" >> "$GITHUB_ENV"
       - run: cargo "+$MSRV" check --locked --workspace --all-targets
 
+  policy:
+    name: Licenses, bans, and sources
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          clean: false
+      - uses: ./.github/actions/setup-cargo-deny
+      - run: cargo "+$RUST_TOOLCHAIN" deny --locked check licenses bans sources
+
   native:
     name: Native tests and npm smoke
     if: ${{ !inputs.skip-native }}
     uses: ./.github/workflows/native-build.yml
+
+  required:
+    name: CI passed
+    needs: [quality, msrv, policy, native]
+    # A skipped required job would count as passing. Inspect every result instead.
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          clean: false
+      - name: Require successful jobs and every shipped platform
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          RELEASE_BUILDS_NATIVE: ${{ github.ref_type == 'tag' && inputs.skip-native }}
+        run: node scripts/check-ci.mjs

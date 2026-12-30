@@ -6,6 +6,10 @@ on:
       release:
         type: boolean
         default: false
+    outputs:
+      tested:
+        description: Native targets that completed their tests and npm smoke checks
+        value: ${{ toJSON(jobs.native.outputs) }}
 
 permissions:
   contents: read
@@ -18,6 +22,13 @@ jobs:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    # Matrix jobs merge distinct nonempty outputs in any completion order.
+    outputs:
+      linux-x64: ${{ steps.done.outputs.linux-x64 }}
+      linux-arm64: ${{ steps.done.outputs.linux-arm64 }}
+      darwin-x64: ${{ steps.done.outputs.darwin-x64 }}
+      darwin-arm64: ${{ steps.done.outputs.darwin-arm64 }}
+      win32-x64: ${{ steps.done.outputs.win32-x64 }}
     strategy:
       fail-fast: false
       matrix:
@@ -184,3 +195,8 @@ jobs:
           # The release pack job downloads these; keep them as long as the release's other artifacts.
           retention-days: 30
           overwrite: true
+      - name: Report the tested target
+        id: done
+        env:
+          TARGET: ${{ matrix.target }}
+        run: '"$env:TARGET=passed" >> $env:GITHUB_OUTPUT'
