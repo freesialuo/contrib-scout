@@ -68,10 +68,14 @@ jobs:
         run: |
           sysroot="$RUNNER_TEMP/sysroot"
           mkdir "$sysroot"
+          # Resolve absolute loader and pthread symlinks inside the container.
           docker run --rm --network none \
             buildpack-deps:bullseye@sha256:30d62be8c0d1960899261429cd3960bccffbd075f324adae967c79f410bde24f \
-            bash -eo pipefail -c 'dpkg-query -L libc6 libc6-dev linux-libc-dev | tar --no-recursion -cf - -T -' |
+            bash -eo pipefail -c 'dpkg-query -L libc6 libc6-dev linux-libc-dev libgcc-s1 | tar --dereference --no-recursion -cf - -T -' |
             tar -xf - -C "$sysroot"
+          # Rust requests -lgcc_s. The runner's own libgcc_s needs newer glibc.
+          triple=$(gcc -print-multiarch)
+          ln -s "$sysroot/lib/$triple/libgcc_s.so.1" "$sysroot/usr/lib/$triple/libgcc_s.so"
           cat > "$RUNNER_TEMP/linux-cc" <<'EOF'
           #!/bin/bash
           root="$RUNNER_TEMP/sysroot"
