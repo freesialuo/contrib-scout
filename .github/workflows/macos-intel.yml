@@ -1,0 +1,59 @@
+name: Intel Mac migration rehearsal
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/macos-intel.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  rosetta:
+    name: Test the Intel build on Apple silicon
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      CARGO_TARGET_DIR: target
+      TARGET: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Both --host-only staging and the installed launcher select by Node architecture.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          architecture: x64
+          package-manager-cache: false
+      - name: Check that x64 Node runs under Rosetta
+        run: |
+          test "$RUNNER_ARCH" = ARM64
+          test "$(node -p 'process.platform + "-" + process.arch')" = darwin-x64
+      - name: Cross-compile and run the Intel release tests
+        run: |
+          toolchain=$(sed -n 's/^channel = "\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"[[:space:]]*$/\1/p' .github/rust-toolchain/rust-toolchain.toml)
+          test -n "$toolchain"
+          rustup toolchain install "$toolchain" --profile minimal --target "$TARGET" --no-self-update
+          cargo "+$toolchain" test --locked --workspace --release --target "$TARGET"
+          cargo "+$toolchain" build --locked --release --target "$TARGET" -p contrib-scout --bin contrib-scout
+      - name: Pack, install and run the Intel CLI offline
+        run: |
+          binary="$CARGO_TARGET_DIR/$TARGET/release/contrib-scout"
+          test "$(lipo -archs "$binary")" = x86_64
+          stage="$RUNNER_TEMP/npm-stage"
+          prefix="$RUNNER_TEMP/npm-install"
+          node scripts/stage-npm.mjs "$stage" "$binary" --host-only
+          tarball=$(npm pack "$stage" --offline --ignore-scripts --silent --pack-destination "$RUNNER_TEMP")
+          npm install --global --prefix "$prefix" --ignore-scripts --offline --no-audit --no-fund "$RUNNER_TEMP/$tarball"
+          package=$(node -p "require('./npm/package.json').name")
+          cmp "$binary" "$prefix/lib/node_modules/$package/native/darwin-x64/contrib-scout"
+          cli="$prefix/bin/contrib-scout"
+          version=$(node -p "require('./npm/package.json').version")
+          actual=$("$cli" --version)
+          test "$actual" = "contrib-scout $version"
+          "$cli" --help
+          status=0
+          "$cli" unknown-command 2>/dev/null || status=$?
+          test "$status" = 2

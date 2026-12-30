@@ -1,0 +1,20 @@
+name: Set up cargo-deny
+description: Install the pinned toolchain for cargo metadata and a verified cargo-deny binary
+runs:
+  using: composite
+  steps:
+    - name: Install pinned Rust
+      shell: bash
+      run: |
+        toolchain=$(sed -n 's/^channel = "\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"[[:space:]]*$/\1/p' .github/rust-toolchain/rust-toolchain.toml)
+        if [ -z "$toolchain" ]; then
+          echo '::error::.github/rust-toolchain/rust-toolchain.toml must set channel = "X.Y.Z"'
+          exit 1
+        fi
+        rustup toolchain install "$toolchain" --profile minimal --no-self-update
+        echo "RUST_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+    # Use only binaries whose checksums are listed in this pinned action's manifest.
+    - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+      with:
+        tool: cargo-deny@0.22.1
+        fallback: none

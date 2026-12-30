@@ -1,5 +1,5 @@
 # cargo-deny policy: https://embarkstudios.github.io/cargo-deny/
-# CI runs `cargo deny check` on every pull request, on main, and weekly (.github/workflows/cargo-deny.yml).
+# ci.yml requires the static policy. cargo-deny.yml reports advisories and rechecks everything weekly.
 
 [graph]
 # Check the dependency graph of the five targets that ship (see native-build.yml), not every

@@ -1,6 +1,5 @@
-# Supply-chain policy for the Cargo dependency graph (deny.toml): RustSec advisories, licenses,
-# banned or wildcard dependencies, and crate sources. The weekly run notices a new advisory
-# against the locked dependencies even when nothing is pushed.
+# New advisories can affect an unchanged lockfile. Report them independently
+# on PRs, require them on release, and recheck the whole policy weekly.
 name: cargo-deny
 
 on:
@@ -20,40 +19,16 @@ concurrency:
 
 jobs:
   deny:
-    name: ${{ matrix.name }}
+    name: Advisories
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    # A new RustSec advisory can affect an unchanged lockfile. Report it separately
-    # so PRs can require the static checks while releases still require both.
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Licenses, bans, and sources
-            checks: licenses bans sources
-          - name: Advisories
-            checks: advisories
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           clean: false
-      # cargo-deny reads the graph through `cargo metadata`; use the pinned toolchain from
-      # .github/rust-toolchain/rust-toolchain.toml (shared with ci.yml and native-build.yml).
-      - name: Install pinned Rust
-        run: |
-          toolchain=$(sed -n 's/^channel = "\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"[[:space:]]*$/\1/p' .github/rust-toolchain/rust-toolchain.toml)
-          if [ -z "$toolchain" ]; then
-            echo '::error::.github/rust-toolchain/rust-toolchain.toml must set channel = "X.Y.Z"'
-            exit 1
-          fi
-          rustup toolchain install "$toolchain" --profile minimal --no-self-update
-          echo "RUST_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
-      # Prebuilt release binary, verified against the checksum recorded in the pinned action.
-      # fallback: none refuses an unverified cargo-binstall or cargo install fallback.
-      # Bump the cargo-deny version by hand; it must be listed in that action version's manifest.
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
-        with:
-          tool: cargo-deny@0.22.1
-          fallback: none
-      - run: cargo "+$RUST_TOOLCHAIN" deny --locked check ${{ matrix.checks }}
+      - uses: ./.github/actions/setup-cargo-deny
+      - run: cargo "+$RUST_TOOLCHAIN" deny --locked check advisories
+      - name: Recheck the static policy weekly
+        if: ${{ !cancelled() && github.event_name == 'schedule' }}
+        run: cargo "+$RUST_TOOLCHAIN" deny --locked check licenses bans sources

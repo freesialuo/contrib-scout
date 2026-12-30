@@ -75,6 +75,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       integrity: ${{ steps.verify.outputs.integrity }}
+      checksums_sha256: ${{ steps.recovery.outputs.checksums_sha256 }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
       TARBALL: ${{ needs.version.outputs.tarball }}
@@ -130,6 +131,21 @@ jobs:
           tar -xzf "$name.tar.gz" -C "$RUNNER_TEMP"
           test "$("$RUNNER_TEMP/$name/contrib-scout" --version)" = "contrib-scout $VERSION"
           unzip -tq "contrib-scout-$GITHUB_REF_NAME-win32-x64.zip"
+      - name: Record release recovery details
+        id: recovery
+        working-directory: ${{ runner.temp }}/release-assets
+        env:
+          INTEGRITY: ${{ steps.verify.outputs.integrity }}
+        run: |
+          digest=$(sha256sum SHA256SUMS | cut -d ' ' -f 1)
+          echo "checksums_sha256=$digest" >> "$GITHUB_OUTPUT"
+          {
+            echo '### Save these details before approving npm publication'
+            echo "- Tag \`$GITHUB_REF_NAME\` at \`$GITHUB_SHA\`"
+            echo "- Build run \`$GITHUB_RUN_ID\`, attempt \`$GITHUB_RUN_ATTEMPT\`"
+            echo "- SHA-256 of \`SHA256SUMS\` \`$digest\`"
+            echo "- npm integrity \`$INTEGRITY\`"
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload GitHub Release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -139,9 +155,39 @@ jobs:
           retention-days: 30
           overwrite: true
 
+  attest:
+    name: Attest the tested release assets
+    needs: pack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/release-assets
+      - name: Verify the downloaded release assets
+        working-directory: ${{ runner.temp }}/release-assets
+        env:
+          CHECKSUMS_SHA256: ${{ needs.pack.outputs.checksums_sha256 }}
+        run: |
+          printf '%s  SHA256SUMS\n' "$CHECKSUMS_SHA256" | sha256sum --check --strict -
+          sha256sum --check --strict SHA256SUMS
+          # Reject extra files before attesting everything, including SHA256SUMS itself.
+          shopt -s dotglob
+          files=(*)
+          test "${#files[@]}" -eq "$(( $(wc -l < SHA256SUMS) + 1 ))"
+      - name: Attest all release assets
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release-assets/*
+
   draft:
     name: Stage the GitHub Release as a draft
-    needs: pack
+    needs: [pack, attest]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -173,9 +219,9 @@ jobs:
         if: ${{ vars.NPM_TRUSTED_PUBLISHING_ENABLED != 'true' }}
         run: |
           {
-            echo "npm trusted publishing is disabled (\`NPM_TRUSTED_PUBLISHING_ENABLED\` is not \`true\`), so nothing was made public."
-            echo "The GitHub Release for \`$GITHUB_REF_NAME\` stays a **draft** holding the tested assets; the verified tarball is also in the \`npm-package\` artifact."
-            echo 'Enable the variable and re-run all jobs of this workflow to publish npm and the GitHub Release together.'
+            echo "The workflow skipped npm and GitHub Release publication because \`NPM_TRUSTED_PUBLISHING_ENABLED\` is not \`true\`."
+            echo "Build attestations for \`$GITHUB_REF_NAME\` are available. Keep the original \`release-assets\` artifact and recovery details."
+            echo "Follow \`docs/releasing.md\` for first publication or recovery. Re-running all jobs replaces the tested artifacts."
           } >> "$GITHUB_STEP_SUMMARY"
 
   publish:
