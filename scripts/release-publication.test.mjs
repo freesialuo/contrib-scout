@@ -105,19 +105,27 @@ test('requires the tested assets in the draft and matching npm integrity before 
       console.log('EDIT');
       release.draft = false;
     };
+    require('node:timers/promises').setTimeout = async ms => {
+      console.log('WAIT', ms);
+      if (process.env.CHANGE_DRAFT === 'true') release.assets.pop();
+    };
     require('node:module').syncBuiltinESMExports();
+    const replies = JSON.parse(process.env.REPLIES);
     global.fetch = async () => {
       console.log('LOOKUP');
-      const integrity = process.env.INTEGRITY;
+      const integrity = replies.length > 1 ? replies.shift() : replies[0];
+      if (integrity === 'missing') return new Response(null, { status: 404 });
       if (integrity === 'error') return new Response(null, { status: 503 });
       const versions = integrity ? { '${version}': { dist: { integrity } } } : {};
       return Response.json({ versions, 'dist-tags': {} });
     };
   `);
-  const run = (value, { draft = true, assets = remote } = {}) => spawnSync(process.execPath,
+  const run = (value, { draft = true, assets = remote, changeDraft = false } = {}) => spawnSync(process.execPath,
     ['--require', preload, 'scripts/github-release.mjs', 'publish', tag, directory],
-    { cwd: new URL('../', import.meta.url), encoding: 'utf8',
-      env: { INTEGRITY: value, DRAFT: String(draft), ASSETS: JSON.stringify(assets) } });
+    { cwd: new URL('../', import.meta.url), encoding: 'utf8', timeout: 10_000,
+      env: { REPLIES: JSON.stringify([value].flat()), DRAFT: String(draft),
+        ASSETS: JSON.stringify(assets), CHANGE_DRAFT: String(changeDraft) } });
+  const events = result => result.stdout.match(/LOOKUP|WAIT \d+|EDIT/g);
   const [archive, ...rest] = remote;
   for (const assets of [rest, [{ ...archive, digest: `sha256:${'0'.repeat(64)}` }, ...rest]]) {
     const result = run(integrity, { assets });
@@ -125,15 +133,30 @@ test('requires the tested assets in the draft and matching npm integrity before 
     assert.match(result.stderr, /must hold the tested assets/);
     assert.doesNotMatch(result.stdout, /LOOKUP|EDIT/);
   }
-  for (const [value, message] of [['', /not published/], ['different', /different tarball/], ['error', /HTTP 503/]]) {
+  const delayed = run(['missing', '', integrity]);
+  assert.equal(delayed.status, 0, delayed.stderr);
+  assert.deepEqual(events(delayed), ['LOOKUP', 'WAIT 30000', 'LOOKUP', 'WAIT 30000', 'LOOKUP', 'EDIT']);
+  const unavailable = run('');
+  assert.equal(unavailable.status, 1, unavailable.stderr);
+  assert.match(unavailable.stderr, /not published/);
+  assert.deepEqual(events(unavailable), ['LOOKUP', ...Array(10).fill(['WAIT 30000', 'LOOKUP']).flat()]);
+  const conflict = run(['', 'different', integrity]);
+  assert.equal(conflict.status, 1, conflict.stderr);
+  assert.match(conflict.stderr, /different tarball/);
+  assert.deepEqual(events(conflict), ['LOOKUP', 'WAIT 30000', 'LOOKUP']);
+  const changedDraft = run(['', integrity], { changeDraft: true });
+  assert.equal(changedDraft.status, 1, changedDraft.stderr);
+  assert.match(changedDraft.stderr, /must hold the tested assets/);
+  assert.doesNotMatch(changedDraft.stdout, /EDIT/);
+  for (const [value, message] of [['different', /different tarball/], ['error', /HTTP 503/]]) {
     const result = run(value);
     assert.equal(result.status, 1, result.stderr);
     assert.match(result.stderr, message);
-    assert.doesNotMatch(result.stdout, /EDIT/);
+    assert.deepEqual(events(result), ['LOOKUP']);
   }
   const matching = run(integrity);
   assert.equal(matching.status, 0, matching.stderr);
-  assert.match(matching.stdout, /LOOKUP.*EDIT/s);
+  assert.deepEqual(events(matching), ['LOOKUP', 'EDIT']);
   const published = run('', { draft: false });
   assert.equal(published.status, 0, published.stderr);
   assert.doesNotMatch(published.stdout, /LOOKUP|EDIT/);

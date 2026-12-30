@@ -5,6 +5,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   archiveName, checksumsName, expectedAssetNames, formatChecksums, makeLatest, planRelease, sameAssets,
 } from './github-release-decisions.mjs';
@@ -117,19 +118,37 @@ function latestReleaseTag() {
   }
 }
 
+async function verifiedDraft(tag, local) {
+  const plan = planRelease({ tag, releases: await remoteReleases(tag), local });
+  if (plan.action !== 'none') throw new Error(`GitHub Release ${tag} must hold the tested assets before publishing`);
+  return plan.draft;
+}
+
+async function readyToPublish(tag, directory, local) {
+  if (!await verifiedDraft(tag, local)) return false;
+
+  // npm can accept a publish before the exact version appears in the registry.
+  const integrity = await tarballIntegrity(join(directory, tarball));
+  const packageVersion = `${manifest.name}@${manifest.version}`;
+  const maxRetries = 10;
+  const intervalSeconds = 30;
+  for (let retry = 0; retry <= maxRetries; retry++) {
+    if (retry > 0) {
+      console.log(`Waiting for ${packageVersion} on npm. Retrying in ${intervalSeconds}s (${retry}/${maxRetries}).`);
+      await delay(intervalSeconds * 1000);
+    }
+    if (await checkTarball(manifest, integrity) === 'already-published') {
+      // The draft may have changed while we waited for npm.
+      return retry === 0 || verifiedDraft(tag, local);
+    }
+  }
+  throw new Error(`${packageVersion} is not published on npm after ${maxRetries} retries`);
+}
+
 async function publish(tag, version, directory) {
   const { prerelease } = version;
   const local = await localAssets(tag, directory);
-  const releases = await remoteReleases(tag);
-  const plan = planRelease({ tag, releases, local });
-  if (plan.action !== 'none') throw new Error(`GitHub Release ${tag} must hold the tested assets before publishing`);
-
-  if (plan.draft) {
-    // A retry can reuse a successful npm job even after the version has been withdrawn.
-    const integrity = await tarballIntegrity(join(directory, tarball));
-    if (await checkTarball(manifest, integrity) === 'unpublished') {
-      throw new Error(`${manifest.name}@${manifest.version} is not published on npm`);
-    }
+  if (await readyToPublish(tag, directory, local)) {
     const latest = makeLatest(version, latestReleaseTag());
     console.log(`Publishing ${tag} with --latest=${latest}.`);
     gh(['release', 'edit', tag, '--tag', tag, '--verify-tag', '--draft=false', `--prerelease=${prerelease}`, `--latest=${latest}`], { stdio: 'inherit' });
