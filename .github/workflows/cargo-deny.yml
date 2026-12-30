@@ -20,9 +20,19 @@ concurrency:
 
 jobs:
   deny:
-    name: Advisories, licenses, bans, and sources
+    name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # A new RustSec advisory can affect an unchanged lockfile. Report it separately
+    # so PRs can require the static checks while releases still require both.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Licenses, bans, and sources
+            checks: licenses bans sources
+          - name: Advisories
+            checks: advisories
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,4 +56,4 @@ jobs:
         with:
           tool: cargo-deny@0.22.1
           fallback: none
-      - run: cargo "+$RUST_TOOLCHAIN" deny --locked check
+      - run: cargo "+$RUST_TOOLCHAIN" deny --locked check ${{ matrix.checks }}

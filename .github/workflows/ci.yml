@@ -30,11 +30,18 @@ jobs:
         with:
           persist-credentials: false
           clean: false
+      - name: Lint GitHub Actions workflows
+        run: |
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           package-manager-cache: false
-      - name: Test release decisions offline
+      - name: Test launchers and release decisions offline
         run: node --test scripts/*.test.mjs
       # The pinned toolchain lives in .github/rust-toolchain/rust-toolchain.toml (shared with
       # native-build.yml), so a new stable release cannot break lint on an unrelated change.

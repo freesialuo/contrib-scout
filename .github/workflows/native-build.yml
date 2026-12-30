@@ -23,9 +23,9 @@ jobs:
       matrix:
         include:
           - target: linux-x64
-            runner: ubuntu-22.04
+            runner: ubuntu-24.04
           - target: linux-arm64
-            runner: ubuntu-22.04-arm
+            runner: ubuntu-24.04-arm
           - target: darwin-x64
             runner: macos-15-intel
           - target: darwin-arm64
@@ -60,6 +60,30 @@ jobs:
           $toolchain = $match.Matches[0].Groups[1].Value
           rustup toolchain install $toolchain --profile minimal --no-self-update
           "RUST_TOOLCHAIN=$toolchain" >> $env:GITHUB_ENV
+      # Ubuntu 24.04 links against glibc 2.39. Use Debian 11's headers and libraries
+      # for bundled SQLite and the Rust linker, keeping the tests on the native runner.
+      - name: Set up the Linux build sysroot
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sysroot="$RUNNER_TEMP/sysroot"
+          mkdir "$sysroot"
+          # Resolve absolute loader and pthread symlinks inside the container.
+          docker run --rm --network none \
+            buildpack-deps:bullseye@sha256:30d62be8c0d1960899261429cd3960bccffbd075f324adae967c79f410bde24f \
+            bash -eo pipefail -c 'dpkg-query -L libc6 libc6-dev linux-libc-dev libgcc-s1 | tar --dereference --no-recursion -cf - -T -' |
+            tar -xf - -C "$sysroot"
+          # Rust requests -lgcc_s. The runner's own libgcc_s needs newer glibc.
+          triple=$(gcc -print-multiarch)
+          ln -s "$sysroot/lib/$triple/libgcc_s.so.1" "$sysroot/usr/lib/$triple/libgcc_s.so"
+          cat > "$RUNNER_TEMP/linux-cc" <<'EOF'
+          #!/bin/bash
+          root="$RUNNER_TEMP/sysroot"
+          exec gcc --sysroot="$root" -B"$root/usr/lib/$(gcc -print-multiarch)/" "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/linux-cc"
+          echo "CC=$RUNNER_TEMP/linux-cc" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-C linker=$RUNNER_TEMP/linux-cc" >> "$GITHUB_ENV"
       # Tests run a stand-in for gh; none of them reaches GitHub.
       - name: Run fixture-based tests
         if: ${{ !inputs.release }}
@@ -73,6 +97,20 @@ jobs:
       - name: Build optimized binary
         if: ${{ inputs.release }}
         run: cargo "+$env:RUST_TOOLCHAIN" build --locked --release -p contrib-scout --bin contrib-scout
+      - name: Check the Linux binary on glibc 2.34
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          PROFILE: ${{ inputs.release && 'release' || 'debug' }}
+        run: |
+          binary="$PWD/target/$PROFILE/contrib-scout"
+          highest=$(readelf --version-info --wide "$binary" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -Vu | tail -n 1)
+          echo "Highest glibc requirement: $highest"
+          dpkg --compare-versions "${highest#GLIBC_}" le 2.34
+          # Run the exact binary on both architectures at the documented minimum.
+          docker run --rm --network none --volume "$binary:/contrib-scout:ro" \
+            almalinux:9-minimal@sha256:4af44be4e5e2a369bec919a213a7c372207f5532f33fff29634ea272ec85b46e \
+            /contrib-scout --version
       # The runner has these DLLs and a fresh Windows does not, so running the program proves nothing.
       - name: Check that Windows needs no Visual C++ Redistributable
         if: ${{ matrix.target == 'win32-x64' }}

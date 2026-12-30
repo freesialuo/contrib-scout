@@ -1,16 +1,20 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { constants, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { resolveTarget } from '../npm/bin/contrib-scout.cjs';
 
-function stageLauncher(t, { withBinary = true } = {}) {
+function stageDirectory(t) {
   const stage = mkdtempSync(join(tmpdir(), 'contrib-scout-launcher-'));
   t.after(() => rmSync(stage, { recursive: true, force: true }));
-  mkdirSync(join(stage, 'bin'));
+  return stage;
+}
+
+function stageLauncher(t, { withBinary = true, stage = stageDirectory(t) } = {}) {
+  mkdirSync(join(stage, 'bin'), { recursive: true });
   const launcher = join(stage, 'bin', 'contrib-scout.cjs');
   copyFileSync(new URL('../npm/bin/contrib-scout.cjs', import.meta.url), launcher);
   copyFileSync(new URL('../npm/targets.json', import.meta.url), join(stage, 'targets.json'));
@@ -45,6 +49,32 @@ test('passes through native exit codes', t => {
     assert.equal(result.status, code, result.stderr?.toString());
   }
 });
+
+for (const install of ['global', '_npx']) {
+  test(`short name forwards arguments and exit status (${install})`, t => {
+    const manifest = JSON.parse(readFileSync(new URL('../npm-alias/package.json', import.meta.url), 'utf8'));
+    assert.equal(manifest.dependencies['contrib-scout-program'], 'npm:@freesialuo/contrib-scout@latest');
+    const modules = join(stageDirectory(t), install, 'node_modules');
+    const program = join(modules, 'contrib-scout-program');
+    stageLauncher(t, { stage: program });
+    copyFileSync(new URL('../npm/package.json', import.meta.url), join(program, 'package.json'));
+    const bin = manifest.bin['contrib-scout'];
+    const alias = join(modules, manifest.name, bin);
+    mkdirSync(dirname(alias));
+    copyFileSync(new URL(`../npm-alias/${bin}`, import.meta.url), alias);
+
+    const stub = 'console.log(JSON.stringify(process.argv.slice(1))); process.exitCode = 7';
+    const args = ['search', '--query', 'two words', '--', ''];
+    const result = spawnSync(process.execPath, [...launcherArgs(alias), '-e', stub, '--', ...args], { encoding: 'utf8' });
+    assert.equal(result.status, 7, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), args);
+    if (install === '_npx') {
+      assert.match(result.stderr, /npx does not update this copy.*npx @freesialuo\/contrib-scout@latest/);
+    } else {
+      assert.equal(result.stderr, '');
+    }
+  });
+}
 
 test('reports an unsupported target', t => {
   const launcher = stageLauncher(t);
