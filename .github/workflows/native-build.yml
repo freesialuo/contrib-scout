@@ -23,9 +23,9 @@ jobs:
       matrix:
         include:
           - target: linux-x64
-            runner: ubuntu-22.04
+            runner: ubuntu-24.04
           - target: linux-arm64
-            runner: ubuntu-22.04-arm
+            runner: ubuntu-24.04-arm
           - target: darwin-x64
             runner: macos-15-intel
           - target: darwin-arm64
@@ -73,6 +73,20 @@ jobs:
       - name: Build optimized binary
         if: ${{ inputs.release }}
         run: cargo "+$env:RUST_TOOLCHAIN" build --locked --release -p contrib-scout --bin contrib-scout
+      - name: Check the Linux binary on glibc 2.34
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          PROFILE: ${{ inputs.release && 'release' || 'debug' }}
+        run: |
+          binary="$PWD/target/$PROFILE/contrib-scout"
+          highest=$(readelf --version-info --wide "$binary" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -Vu | tail -n 1)
+          echo "Highest glibc requirement: $highest"
+          dpkg --compare-versions "${highest#GLIBC_}" le 2.34
+          # Run the exact binary on both architectures at the documented minimum.
+          docker run --rm --network none --volume "$binary:/contrib-scout:ro" \
+            almalinux:9-minimal@sha256:4af44be4e5e2a369bec919a213a7c372207f5532f33fff29634ea272ec85b46e \
+            /contrib-scout --version
       # The runner has these DLLs and a fresh Windows does not, so running the program proves nothing.
       - name: Check that Windows needs no Visual C++ Redistributable
         if: ${{ matrix.target == 'win32-x64' }}

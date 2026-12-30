@@ -71,7 +71,7 @@ jobs:
   pack:
     name: Assemble and verify release tarball
     needs: [version, checks, deny, native]
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       integrity: ${{ steps.verify.outputs.integrity }}

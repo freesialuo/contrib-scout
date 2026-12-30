@@ -5,7 +5,7 @@ Tag pushes matching `vX.Y.Z` or `vX.Y.Z-<prerelease>` (no build metadata) trigge
 ## Pipeline
 
 1. **version** fails unless the tagged commit is on `main` and the tag, `npm/package.json`, and every Cargo workspace package agree.
-2. **checks** runs rustfmt, clippy, rustdoc, the MSRV check, the license notices, and the Node script tests. **deny** checks the locked dependencies against the cargo-deny policy. In parallel, **native** builds and tests release binaries for all five targets with the pinned toolchain from [`.github/rust-toolchain/rust-toolchain.toml`](../.github/rust-toolchain/rust-toolchain.toml).
+2. **checks** runs actionlint, rustfmt, clippy, rustdoc, the MSRV check, the license notices, and the Node script tests. **deny** requires both cargo-deny checks to pass, including advisories. In parallel, **native** builds and tests release binaries for all five targets with the pinned toolchain from [`.github/rust-toolchain/rust-toolchain.toml`](../.github/rust-toolchain/rust-toolchain.toml). It checks both Linux binaries for newer glibc symbols and runs them on glibc 2.34.
 3. Once all three jobs pass, **pack** stages and packs `@freesialuo/contrib-scout`, verifies its contents and SHA-512 integrity, smoke-installs it offline, then builds the GitHub Release assets from the same binaries: `contrib-scout-vX.Y.Z-<target>.tar.gz` (`.zip` for `win32-x64`, each holding the binary, README, and licenses), the exact npm tarball, and `SHA256SUMS`.
 4. **draft** refuses to continue if npm already holds this version with a different tarball, then creates the GitHub Release as a **draft** with those assets and generated notes (marked prerelease when the tag has a `-` suffix).
 5. **publish** publishes the tarball through npm trusted publishing (OIDC, with provenance). Prereleases go to `next`. A stable version goes to `latest` if that tag is absent or the version is at least as recent as the current `latest`. An older stable version goes to `release-<major>.<minor>` (for example, `0.4.1` goes to `release-0.4` when `latest` is `0.5.0`). If `next` or the selected `release-<major>.<minor>` already points to a newer version, the tarball is published under `version-<full-version>` so installs from the channel keep getting the newer build. The `npm` environment requires a maintainer's approval under **Review deployments**.
@@ -53,11 +53,13 @@ Only commits on `main` can be released, so releasing a fix for an older minor ve
 The release needs, once per repository:
 
 - An npm trusted publisher for `@freesialuo/contrib-scout`: GitHub Actions, this repository, workflow `release.yml`, environment `npm`, with direct `npm publish` allowed. Configurations created after Sep 3, 2026 allow only `npm stage publish` by default, and the **publish** job runs `npm publish`.
-- A GitHub environment named `npm` with required reviewers. If you are the only maintainer, leave self-review allowed so you can approve your own release.
+- A GitHub environment named `npm` with required reviewers and a deployment rule allowing only tags matching `v*`. If you are the only maintainer, leave self-review allowed so you can approve your own release.
 - The repository variable `NPM_TRUSTED_PUBLISHING_ENABLED` set to `true`.
 - The default workflow permissions left read-only. Only the **draft** and **release** jobs request `contents: write`, and only **publish** requests `id-token: write`.
 
-`@freesialuo/contrib-scout` has been set up this way since v0.1.0. The steps below are only needed again for a new package name, or if the trusted publisher is revoked.
+The repository also requires full commit SHAs for actions and enforces immutable releases. GitHub locks the tag and attachments when a new release is published. Drafts can still be repaired.
+
+The steps below are only needed again for a new package name, or if the trusted publisher is revoked.
 
 ## The short name on npm
 
@@ -106,11 +108,13 @@ npm only accepts a trusted publisher for a package that already exists, so publi
    npm trust github @freesialuo/contrib-scout --repo freesialuo/contrib-scout --file release.yml --env npm --allow-publish
    ```
 
-5. Create the `npm` environment and set the variable:
+5. If the `npm` environment does not exist, create it and its tag rule. Then set the variable.
 
    ```sh
-   echo "{\"reviewers\":[{\"type\":\"User\",\"id\":$(gh api user --jq .id)}],\"prevent_self_review\":false}" \
+   echo "{\"reviewers\":[{\"type\":\"User\",\"id\":$(gh api user --jq .id)}],\"prevent_self_review\":false,
+     \"deployment_branch_policy\":{\"protected_branches\":false,\"custom_branch_policies\":true}}" \
      | gh api -X PUT repos/freesialuo/contrib-scout/environments/npm --input -
+   gh api -X POST repos/freesialuo/contrib-scout/environments/npm/deployment-branch-policies -f type=tag -f 'name=v*'
    gh variable set NPM_TRUSTED_PUBLISHING_ENABLED --body true
    ```
 
