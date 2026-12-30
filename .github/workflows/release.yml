@@ -173,7 +173,7 @@ jobs:
         if: ${{ vars.NPM_TRUSTED_PUBLISHING_ENABLED != 'true' }}
         run: |
           {
-            echo 'npm trusted publishing is disabled (`NPM_TRUSTED_PUBLISHING_ENABLED` is not `true`), so nothing was made public.'
+            echo "npm trusted publishing is disabled (\`NPM_TRUSTED_PUBLISHING_ENABLED\` is not \`true\`), so nothing was made public."
             echo "The GitHub Release for \`$GITHUB_REF_NAME\` stays a **draft** holding the tested assets; the verified tarball is also in the \`npm-package\` artifact."
             echo 'Enable the variable and re-run all jobs of this workflow to publish npm and the GitHub Release together.'
           } >> "$GITHUB_STEP_SUMMARY"

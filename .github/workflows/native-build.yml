@@ -60,6 +60,26 @@ jobs:
           $toolchain = $match.Matches[0].Groups[1].Value
           rustup toolchain install $toolchain --profile minimal --no-self-update
           "RUST_TOOLCHAIN=$toolchain" >> $env:GITHUB_ENV
+      # Ubuntu 24.04 links against glibc 2.39. Use Debian 11's headers and libraries
+      # for bundled SQLite and the Rust linker, keeping the tests on the native runner.
+      - name: Set up the Linux build sysroot
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sysroot="$RUNNER_TEMP/sysroot"
+          mkdir "$sysroot"
+          docker run --rm --network none \
+            buildpack-deps:bullseye@sha256:30d62be8c0d1960899261429cd3960bccffbd075f324adae967c79f410bde24f \
+            bash -eo pipefail -c 'dpkg-query -L libc6 libc6-dev linux-libc-dev | tar --no-recursion -cf - -T -' |
+            tar -xf - -C "$sysroot"
+          cat > "$RUNNER_TEMP/linux-cc" <<'EOF'
+          #!/bin/bash
+          root="$RUNNER_TEMP/sysroot"
+          exec gcc --sysroot="$root" -B"$root/usr/lib/$(gcc -print-multiarch)/" "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/linux-cc"
+          echo "CC=$RUNNER_TEMP/linux-cc" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-C linker=$RUNNER_TEMP/linux-cc" >> "$GITHUB_ENV"
       # Tests run a stand-in for gh; none of them reaches GitHub.
       - name: Run fixture-based tests
         if: ${{ !inputs.release }}
